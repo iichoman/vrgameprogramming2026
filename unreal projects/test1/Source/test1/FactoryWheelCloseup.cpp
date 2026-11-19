@@ -1,0 +1,129 @@
+#include "FactoryRuntime.h"
+#include "AutonomousAssemblyLine.h"
+#include "WheelAssemblyCell.h"
+#include "CamryAssembly.h"
+#include "Components/SceneCaptureComponent2D.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "Styling/SlateBrush.h"
+
+namespace
+{
+const TCHAR* WheelName(int32 Index)
+{
+    static const TCHAR* Names[]={TEXT("왼쪽 앞"),TEXT("왼쪽 뒤"),TEXT("오른쪽 앞"),TEXT("오른쪽 뒤")};
+    return Index>=0&&Index<4?Names[Index]:TEXT("대기");
+}
+const TCHAR* WheelStageName(EWheelStage Stage)
+{
+    switch(Stage)
+    {
+    case EWheelStage::ApproachPickup: return TEXT("부품 접근");
+    case EWheelStage::Grip: return TEXT("파지");
+    case EWheelStage::Lift: return TEXT("들어 올리기");
+    case EWheelStage::Transfer: return TEXT("운반");
+    case EWheelStage::RecheckHub: return TEXT("허브 재검사");
+    case EWheelStage::ApproachMount: return TEXT("장착 위치 접근");
+    case EWheelStage::Align: return TEXT("허브 정렬");
+    case EWheelStage::Fasten: return TEXT("가상 체결");
+    case EWheelStage::Release: return TEXT("그리퍼 해제");
+    case EWheelStage::Retract: return TEXT("팔 후퇴");
+    case EWheelStage::WaitSupply: return TEXT("부품 공급 대기");
+    case EWheelStage::WaitPose: return TEXT("위치 측정 대기");
+    case EWheelStage::Fault: return TEXT("문제 감지");
+    default: return TEXT("작업 대기");
+    }
+}
+bool InWheelWork(EWheelStage Stage)
+{
+    return Stage!=EWheelStage::Idle&&Stage!=EWheelStage::Complete
+        &&Stage!=EWheelStage::Fault&&Stage!=EWheelStage::Stopped;
+}
+}
+
+int32 AFactoryRuntime::WheelCloseupActiveIndex() const
+{
+    if(WheelCloseupIndex>=0&&WheelCloseupIndex<4)return WheelCloseupIndex;
+    const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
+    if(!IsValid(Cell))return INDEX_NONE;
+    int32 Best=INDEX_NONE,BestRank=-1;
+    for(int32 LaneIndex=0;LaneIndex<4;++LaneIndex)
+    {
+        const auto* Lane=Cell->LaneSnapshot(LaneIndex);
+        if(!Lane||Lane->WheelIndex<0||Lane->WheelIndex>=4||!InWheelWork(Lane->Stage))continue;
+        const int32 Rank=Lane->Stage==EWheelStage::Align||Lane->Stage==EWheelStage::Fasten
+            ||Lane->Stage==EWheelStage::Release||Lane->Stage==EWheelStage::ApproachMount?3
+            :Lane->Stage==EWheelStage::Grip||Lane->Stage==EWheelStage::Lift
+            ||Lane->Stage==EWheelStage::Transfer?2:1;
+        if(Rank>BestRank){Best=Lane->WheelIndex;BestRank=Rank;}
+    }
+    return Best==INDEX_NONE?0:Best;
+}
+
+FString AFactoryRuntime::WheelCloseupStatus() const
+{
+    const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
+    if(!IsValid(Cell))return TEXT("휠 공정 연결 대기");
+    const int32 Index=WheelCloseupActiveIndex();
+    const FWheelLane* Lane=Cell->LaneForWheel(Index);
+    FString Result=FString::Printf(TEXT("%s · %s · %s"),WheelCloseupIndex==INDEX_NONE?TEXT("자동 추적"):TEXT("고정 보기"),
+        WheelName(Index),Lane?WheelStageName(Lane->Stage):TEXT("작업 대기"));
+    if(Index>=0&&Index<4&&Cell->PartPhysics[Index].Time>0)
+    {
+        const auto& Body=Cell->PartPhysics[Index];
+        Result+=FString::Printf(TEXT("\n접촉 %d개 · 전달력 %.0f N · 마찰 용량 %.0f N"),
+            Body.GripContacts,Body.GripForce.Size(),Body.GripFrictionCapacityN);
+    }
+    return Result;
+}
+
+void AFactoryRuntime::ToggleWheelCloseup()
+{
+    if(bWheelCloseupVisible){bWheelCloseupVisible=false;bNeedsPanel=true;return;}
+    if(!bUseAssemblyIntegration||!IsValid(TestAssemblyLine)||!IsValid(TestAssemblyLine->WheelCell))
+    {Status=TEXT("근접 카메라: 휠 조립 라인 연결이 필요합니다.");return;}
+    if(!IsValid(WheelCloseupCapture))
+    {
+        WheelCloseupTarget=NewObject<UTextureRenderTarget2D>(this,TEXT("WheelCloseupFeed"));
+        WheelCloseupTarget->RenderTargetFormat=RTF_RGBA8;
+        WheelCloseupTarget->ClearColor=FLinearColor::Black;
+        WheelCloseupTarget->InitAutoFormat(640,360);
+        WheelCloseupTarget->UpdateResourceImmediate(true);
+        WheelCloseupCapture=NewObject<USceneCaptureComponent2D>(this,TEXT("WheelCloseupCapture"));
+        AddInstanceComponent(WheelCloseupCapture);
+        WheelCloseupCapture->SetupAttachment(RootComponent);
+        WheelCloseupCapture->bCaptureEveryFrame=false;
+        WheelCloseupCapture->bCaptureOnMovement=false;
+        WheelCloseupCapture->CaptureSource=SCS_FinalColorLDR;
+        WheelCloseupCapture->FOVAngle=46.f;
+        WheelCloseupCapture->TextureTarget=WheelCloseupTarget;
+        WheelCloseupCapture->RegisterComponent();
+        WheelCloseupBrush=MakeShared<FSlateBrush>();
+        WheelCloseupBrush->DrawAs=ESlateBrushDrawType::Image;
+        WheelCloseupBrush->ImageSize=FVector2D(640,360);
+        WheelCloseupBrush->SetResourceObject(WheelCloseupTarget);
+    }
+    bWheelCloseupVisible=true;
+    WheelCloseupCaptureDelay=0;
+    UpdateWheelCloseup(0);
+    bNeedsPanel=true;
+}
+
+void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
+{
+    if(!bWheelCloseupVisible||!IsValid(WheelCloseupCapture)||!IsValid(TestAssemblyLine))return;
+    auto* Cell=TestAssemblyLine->WheelCell.Get();
+    if(!IsValid(Cell))return;
+    WheelCloseupCaptureDelay-=FMath::Max(0.f,DeltaSeconds);
+    if(WheelCloseupCaptureDelay>0)return;
+    WheelCloseupCaptureDelay=.1f; // 10 Hz keeps the extra render pass bounded.
+    const int32 Index=WheelCloseupActiveIndex();
+    if(Index<0||Index>=4)return;
+    const FVector Wheel=Cell->GetWheelWorld(Index).GetLocation();
+    const FVector Hub=Cell->GetMountTargetWorld(Index).GetLocation();
+    const FVector Focus=FVector::Distance(Wheel,Hub)<100?(Wheel+Hub)*.5:Wheel;
+    const FQuat BodyRotation=IsValid(Cell->Assembly)?Cell->Assembly->GetBodyFrame()->GetComponentQuat():FQuat::Identity;
+    const double Side=Index<2?-1.:1.;
+    const FVector Camera=Focus+BodyRotation.RotateVector(FVector(-70,Side*165,65));
+    WheelCloseupCapture->SetWorldLocationAndRotation(Camera,(Focus-Camera).Rotation());
+    WheelCloseupCapture->CaptureScene();
+}

@@ -9,6 +9,7 @@
 #include "FactoryProcessRunner.h"
 #include "FactoryMotionController.h"
 #include "Components/SceneComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/InputComponent.h"
 #include "Camera/CameraActor.h"
@@ -173,6 +174,10 @@ void AFactoryRuntime::EndPlay(const EEndPlayReason::Type Reason)
 {
     if(GEngine && GEngine->GameViewport && Panel.IsValid())GEngine->GameViewport->RemoveViewportWidgetContent(Panel.ToSharedRef());
     Panel.Reset();PanelScroll.Reset();
+    WheelCloseupBrush.Reset();
+    if(IsValid(WheelCloseupCapture))
+    {WheelCloseupCapture->TextureTarget=nullptr;WheelCloseupCapture->DestroyComponent();WheelCloseupCapture=nullptr;}
+    WheelCloseupTarget=nullptr;
     if(bInputConfigured)if(auto* PC=UGameplayStatics::GetPlayerController(this,0))
     {PC->SetIgnoreMoveInput(false);PC->SetIgnoreLookInput(false);PC->bShowMouseCursor=false;PC->SetInputMode(FInputModeGameOnly());}
     if(InspectionState)
@@ -216,6 +221,7 @@ void AFactoryRuntime::Tick(float Dt)
         while(SimRemainder>=FixedStep && Budget-->0 && (Active(RunState)||bUseAssemblyIntegration))
         {SimRemainder-=FixedStep;StepSimulation(FixedStep);}
     }
+    UpdateWheelCloseup(Dt);
     if(bNeedsPanel && bInputConfigured && !bDragging && !bDraggingPart){CreatePanel();bNeedsPanel=false;}
     if(bCapturing)CaptureRuntime(Dt);
 }

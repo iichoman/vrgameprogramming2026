@@ -20,6 +20,9 @@ class SWidget;
 class SScrollBox;
 class USceneComponent;
 class UStaticMeshComponent;
+class USceneCaptureComponent2D;
+class UTextureRenderTarget2D;
+struct FSlateBrush;
 
 USTRUCT()
 struct FFactoryVisualOverride
@@ -139,6 +142,10 @@ public:
     bool bNeedsPanel = false;
     uint64 PanelGeneration = 0;
     void CreatePanel();
+    void ToggleWheelCloseup();
+    void UpdateWheelCloseup(float DeltaSeconds);
+    int32 WheelCloseupActiveIndex() const;
+    FString WheelCloseupStatus() const;
     FFactoryInspectionModel& Inspection();
     FString CurrentObjectId() const;
     FString ObjectName(const FString& Id) const;
@@ -242,6 +249,12 @@ private:
     UPROPERTY() TObjectPtr<USceneComponent> VehicleRoot;
     UPROPERTY() TObjectPtr<USceneComponent> WheelRoot;
     UPROPERTY() TObjectPtr<ACameraActor> ViewCamera;
+    UPROPERTY(Transient) TObjectPtr<USceneCaptureComponent2D> WheelCloseupCapture;
+    UPROPERTY(Transient) TObjectPtr<UTextureRenderTarget2D> WheelCloseupTarget;
+    TSharedPtr<FSlateBrush> WheelCloseupBrush;
+    bool bWheelCloseupVisible=false;
+    int32 WheelCloseupIndex=INDEX_NONE; // INDEX_NONE follows the active wheel task.
+    float WheelCloseupCaptureDelay=0;
     TSharedPtr<SWidget> Panel;
     TSharedPtr<FFactoryInspectionModel> InspectionState;
     TSharedPtr<SScrollBox> PanelScroll;

@@ -24,12 +24,37 @@
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SScrollBox.h"
+#include "Widgets/Images/SImage.h"
+#include "Rendering/DrawElementTypes.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SOverlay.h"
 #include "Widgets/Text/STextBlock.h"
 
 namespace
 {
+// SceneCapture's final-color target can carry zero alpha even when RGB is valid.
+// Draw the camera feed as an opaque image so Slate does not hide the scene.
+class SFactoryOpaqueCapture final : public SLeafWidget
+{
+public:
+    SLATE_BEGIN_ARGS(SFactoryOpaqueCapture) {}
+        SLATE_ARGUMENT(const FSlateBrush*, Image)
+    SLATE_END_ARGS()
+
+    void Construct(const FArguments& Args) { Brush=Args._Image; }
+    virtual FVector2D ComputeDesiredSize(float) const override
+    { return Brush?Brush->ImageSize:FVector2D::ZeroVector; }
+    virtual int32 OnPaint(const FPaintArgs&,const FGeometry& Geometry,const FSlateRect&,
+        FSlateWindowElementList& Elements,int32 Layer,const FWidgetStyle& Style,bool) const override
+    {
+        if(Brush)FSlateDrawElement::MakeBox(Elements,Layer,Geometry.ToPaintGeometry(),Brush,
+            ESlateDrawEffect::IgnoreTextureAlpha,Style.GetColorAndOpacityTint());
+        return Layer;
+    }
+private:
+    const FSlateBrush* Brush=nullptr;
+};
+
 // Scoped to this live factory UI, before the editor's Ctrl+Z command routing.
 // No UObject layout changes: safe to install through Live Coding and restart Play.
 class FFactoryShortcutInput final : public IInputProcessor, public TSharedFromThis<FFactoryShortcutInput>
@@ -168,6 +193,8 @@ void AFactoryRuntime::CreatePanel()
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("다시 실행"),[this](){RedoEdit();},TAttribute<bool>::CreateLambda([this](){return CanRedo();}))];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("공장·저장"),[this](){OpenDetails(EFactoryDetailTab::Layout);})];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("상황 시연"),[this](){OpenDetails(EFactoryDetailTab::Demo);})];
+    if(bUseAssemblyIntegration)Top->AddSlot().AutoWidth().Padding(3,0)
+        [Button(bWheelCloseupVisible?TEXT("휠 근접창 닫기"):TEXT("휠 근접 보기"),[this](){ToggleWheelCloseup();})];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("상세 정보"),[this](){Inspection().PanelOpen=!Inspection().PanelOpen;bNeedsPanel=true;})];
 
     if(Model.Tab==EFactoryDetailTab::Selection)
@@ -357,6 +384,30 @@ void AFactoryRuntime::CreatePanel()
     Overlay->AddSlot().HAlign(HAlign_Fill).VAlign(VAlign_Top).Padding(10)[Card(Top)];
     Overlay->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(10,76,0,0)[SNew(SBox).WidthOverride(330)[Card(Chip)]];
     Overlay->AddSlot().HAlign(HAlign_Fill).VAlign(VAlign_Bottom).Padding(10)[Card(Palette)];
+    if(bWheelCloseupVisible&&WheelCloseupBrush.IsValid())
+    {
+        auto Closeup=SNew(SVerticalBox);
+        Closeup->AddSlot().AutoHeight().Padding(0,0,0,5)
+            [SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Blue)
+                .Text(FText::FromString(TEXT("휠 조립 근접 영상 · 시각화 전용")))];
+        Closeup->AddSlot().AutoHeight().Padding(0,0,0,6)
+            [SNew(STextBlock).Font(Small).ColorAndOpacity(Text).AutoWrapText(true)
+                .Text_Lambda([this](){return FText::FromString(WheelCloseupStatus());})];
+        Closeup->AddSlot().AutoHeight()
+            [SNew(SBox).WidthOverride(480).HeightOverride(270)
+                [SNew(SFactoryOpaqueCapture).Image(WheelCloseupBrush.Get())]];
+        auto Targets=SNew(SHorizontalBox);
+        Targets->AddSlot().FillWidth(1).Padding(0,5,3,0)
+            [Button(TEXT("자동"),[this](){WheelCloseupIndex=INDEX_NONE;WheelCloseupCaptureDelay=0;})];
+        const TCHAR* WheelLabels[]={TEXT("앞왼"),TEXT("뒤왼"),TEXT("앞오"),TEXT("뒤오")};
+        for(int32 Index=0;Index<4;++Index)
+            Targets->AddSlot().FillWidth(1).Padding(3,5,0,0)
+                [Button(WheelLabels[Index],[this,Index](){WheelCloseupIndex=Index;WheelCloseupCaptureDelay=0;})];
+        Closeup->AddSlot().AutoHeight()[Targets];
+        Overlay->AddSlot().HAlign(HAlign_Center).VAlign(VAlign_Bottom)
+            .Padding(0,0,0,Model.PaletteOpen?150:95)
+            [SNew(SBox).WidthOverride(504)[Card(Closeup)]];
+    }
     if(Model.PanelOpen)
     {
         auto PanelBody=SNew(SVerticalBox);auto Tabs=SNew(SWrapBox).UseAllottedSize(true);
