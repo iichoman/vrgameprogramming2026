@@ -1,4 +1,5 @@
 #include "FactoryProcessRunner.h"
+#include "FactoryChaosSimulation.h"
 #include "AutonomousAssemblyLine.h"
 #include "WheelAssemblyCell.h"
 #include "DoorAssemblyCell.h"
@@ -34,6 +35,7 @@ bool UFactoryAssemblyProcessRunner::Validate(FString& Error) const
 }
 bool UFactoryAssemblyProcessRunner::Start()
 {
+    if(auto* R=Runtime(this);R&&R->ChaosSimulation)return R->ChaosSimulation->Start();
     auto* R=Runtime(this);if(!R||!R->CanEdit())return false;
     R->CancelEdit();FString Error;
     if(!Validate(Error)){R->Status=Error;return false;}
@@ -45,6 +47,7 @@ bool UFactoryAssemblyProcessRunner::Start()
 }
 bool UFactoryAssemblyProcessRunner::SkipToNextProcess()
 {
+    if(auto* R=Runtime(this);R&&R->ChaosSimulation){R->Status=TEXT("Chaos 실행은 실제 이송·장착을 생략하지 않습니다. 다음 공정 건너뛰기는 비활성화했습니다.");return false;}
     auto* R=Runtime(this);auto* L=R?R->TestAssemblyLine.Get():nullptr;
     if(!IsValid(L)||!L->CanSkipToNextProcess())return false;
     FString Error;if(!Validate(Error)){R->Status=Error;return false;}
@@ -57,12 +60,14 @@ bool UFactoryAssemblyProcessRunner::SkipToNextProcess()
 }
 void UFactoryAssemblyProcessRunner::Stop()
 {
+    if(auto* R=Runtime(this);R&&R->ChaosSimulation){R->ChaosSimulation->Stop();return;}
     auto* R=Runtime(this);if(!R||!Running(R)||!IsValid(R->TestAssemblyLine))return;
     R->TestAssemblyLine->StopLine();R->RunState=EFactoryRunState::Stopped;R->Status=TEXT("정지 명령 · 반입 중에는 감속 후 정지 / 편집 복귀로 초기화");
 }
 void UFactoryAssemblyProcessRunner::Reset()
 {
     auto* R=Runtime(this);if(!R)return;
+    if(R->ChaosSimulation)R->ChaosSimulation->Clear();
     R->SimulationSeconds=R->TravelCm=R->AlignmentMm=R->SimRemainder=0;
     auto* L=R->TestAssemblyLine.Get();
     if(!IsValid(L)){R->RunState=EFactoryRunState::Fault;R->Status=TEXT("통합 테스트 라인이 연결되지 않았습니다.");return;}
@@ -75,6 +80,7 @@ void UFactoryAssemblyProcessRunner::Reset()
 }
 void UFactoryAssemblyProcessRunner::Step(double Dt)
 {
+    if(auto* R=Runtime(this);R&&R->ChaosSimulation)return;
     auto* R=Runtime(this);auto* L=R?R->TestAssemblyLine.Get():nullptr;
     if(!IsValid(L)||!IsValid(L->WheelCell)||!IsValid(L->WheelCell->LeftRobot)||!IsValid(L->WheelCell->RightRobot)||!IsValid(L->DoorCell)||!IsValid(L->DoorCell->Robot))return;
     // All phases, including sensor warm-up and braking, use the one factory clock.
@@ -91,6 +97,7 @@ void UFactoryAssemblyProcessRunner::Step(double Dt)
 }
 FString AFactoryRuntime::AssemblyMetrics() const
 {
+    if(ChaosSimulation)return ChaosSimulation->IsPrepared()?ChaosSimulation->Summary():TEXT("Chaos 강체 실행 준비 · 실행 시 물리 바디 생성");
     auto* L=TestAssemblyLine.Get();if(!IsValid(L))return TEXT("통합 라인 연결 없음");
     const auto* W=L->WheelCell.Get();const auto* D=L->DoorCell.Get();
     FString Sensor=W?W->GetLeftSensorSummary():TEXT("휠 센서 없음");

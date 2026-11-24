@@ -1,4 +1,5 @@
 ﻿#include "RobotArm.h"
+#include "RobotChaosPhysics.h"
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/BoxComponent.h"
@@ -25,6 +26,7 @@ bool SynchronousMotionTest()
 ARobotArm::ARobotArm()
 {
 	PrimaryActorTick.bCanEverTick = false;
+    ChaosPhysics=CreateDefaultSubobject<URobotChaosPhysics>(TEXT("ChaosArticulation"));
 	ArmRoot = CreateDefaultSubobject<USceneComponent>(TEXT("RobotBase"));
 	SetRootComponent(ArmRoot);
 	ArmRoot->SetMobility(EComponentMobility::Movable);
@@ -59,7 +61,8 @@ void ARobotArm::BeginPlay() { Super::BeginPlay(); if (!bInitialized) InitializeA
 
 bool ARobotArm::InitializeArm()
 {
-	bInitialized = false;
+	if(ChaosPhysics)ChaosPhysics->Clear();
+    bInitialized = false;
     PendingMotion.Reset();ActiveTrajectory=FRobotMotionTrajectory();
     MotionPath.Reset();MotionDurations.Reset();MotionIndex=0;MotionScene=FRobotMotionScene();SceneAge=0;
     MotionPart.Reset(); bMotionHolding=false; bMotionBlocked=false; PreferredIKSeedDegrees.Reset();
@@ -165,8 +168,12 @@ void ARobotArm::SetDroppedWheelCollision(bool bEnabled)
 bool ARobotArm::SetInitialAngles(const TArray<double>& Values)
 { InitialAnglesDegrees=Values; return InitializeArm(); }
 
+bool ARobotArm::PrepareChaos(){return bInitialized&&ChaosPhysics&&ChaosPhysics->Build(this,JointNodes);}
+void ARobotArm::ReleaseChaos(){if(ChaosPhysics)ChaosPhysics->Clear();}
+
 FTransform ARobotArm::GetTCPWorld() const
 {
+    if(ChaosPhysics&&ChaosPhysics->Active())return ChaosPhysics->TCPWorld();
 	FTransform Local;
 	return bInitialized && FRobotKinematics::ForwardKinematics(Definitions,Angles,ToolInLastJointCm,Local)
 		? Local*GetActorTransform() : GetActorTransform();
@@ -206,6 +213,8 @@ bool ARobotArm::StepControl(double Dt)
 	if (!bInitialized || !FMath::IsFinite(Dt) || Dt<=0 || Dt>0.1
 		|| !FMath::IsFinite(Kp) || !FMath::IsFinite(Ki) || !FMath::IsFinite(Kd) || Kp<0 || Ki<0 || Kd<0
 		|| !FMath::IsFinite(MotorResponseSeconds) || MotorResponseSeconds<=0) return false;
+    if(ChaosPhysics&&ChaosPhysics->Active())
+    {TArray<double> V;ChaosPhysics->ReadState(Angles,V);for(int I=0;I<6;++I){Controllers[I].AngleRadians=Angles[I];Controllers[I].VelocityRadians=V[I];}AppliedJointTorqueNm=ChaosPhysics->TorqueNm;}
     if(bMotionBlocked)return false;
     SceneAge+=Dt;
     if(SceneAge>=.1){MotionScene.Capture(*this,MotionPart.Get(),bMotionHolding);SceneAge=0;}
@@ -220,7 +229,21 @@ bool ARobotArm::StepControl(double Dt)
     SegmentElapsed+=Dt;
     TArray<double> Reference=Targets,Feed;Feed.Init(0,Targets.Num());
     if(ActiveTrajectory.Samples.Num()>1)ActiveTrajectory.Reference(SegmentElapsed,Reference,Feed);
-	FRobotJointControllerSettings Settings; Settings.Kp=Kp; Settings.Ki=Ki; Settings.Kd=Kd; Settings.VelocityResponseSeconds=MotorResponseSeconds;
+	if(ChaosPhysics&&ChaosPhysics->Active())
+    {
+        if(!ActiveTrajectory.InCorridor(GetTCPWorld()))
+        {
+            Halt();bMotionBlocked=true;
+            LastStatus=TEXT("실제 TCP가 삽입 직선/각도 허용 오차를 벗어남 · 구동 정지");
+            return false;
+        }
+        ChaosPhysics->SetReference(Reference,Feed);
+        CurrentAnglesDegrees.Reset();TargetAnglesDegrees.Reset();
+        for(int I=0;I<6;++I){CurrentAnglesDegrees.Add(FMath::RadiansToDegrees(Angles[I]));TargetAnglesDegrees.Add(FMath::RadiansToDegrees(Targets[I]));}
+        // Actual motion belongs to Chaos. Never roll back a physical pose when a planner rejects a goal.
+        return true;
+    }
+    FRobotJointControllerSettings Settings; Settings.Kp=Kp; Settings.Ki=Ki; Settings.Kd=Kd; Settings.VelocityResponseSeconds=MotorResponseSeconds;
     TArray<FTransform> JointFrames;FTransform TCP;
     if(bTorqueDynamics&&!FRobotKinematics::ForwardKinematics(Definitions,Angles,ToolInLastJointCm,TCP,&JointFrames))return false;
     AppliedJointTorqueNm.SetNumZeroed(6);
@@ -263,6 +286,7 @@ bool ARobotArm::StepControl(double Dt)
 
 void ARobotArm::Halt()
 {
+    if(ChaosPhysics&&ChaosPhysics->Active()){TArray<double> V;ChaosPhysics->ReadState(Angles,V);TArray<double> Zero;Zero.Init(0,6);ChaosPhysics->SetReference(Angles,Zero);}
     PendingMotion.Reset();ActiveTrajectory=FRobotMotionTrajectory();
 	MotionPath.Reset();
     Targets=Angles; SegmentStart=Angles; SegmentDuration=0; SegmentElapsed=0;
@@ -292,6 +316,7 @@ bool ARobotArm::SegmentSettled(double ToleranceDegrees) const
 
 void ARobotArm::UpdateVisuals()
 {
+    if(ChaosPhysics&&ChaosPhysics->Active())return;
 	CurrentAnglesDegrees.Reset(); TargetAnglesDegrees.Reset();
 	for (int32 i=0;i<Angles.Num();++i)
 	{

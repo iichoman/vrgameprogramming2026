@@ -259,6 +259,7 @@ void FRobotMotionScene::Capture(ARobotArm& Arm,USceneComponent* Part,bool Held)
         Shapes.Add({B.Mesh->GetBoundingBox(),B.RelativePoseCm,B.JointIndex,false,B.Mesh.Get()});
     for(TActorIterator<AActor> It(Arm.GetWorld());It;++It)
     {
+        if(It->ActorHasTag(TEXT("FactoryPhysicsProxy")))continue;
         if(*It==&Arm)continue;
         TInlineComponentArray<UPrimitiveComponent*> Primitives(*It);
         for(auto* C:Primitives)if(!Cast<UStaticMeshComponent>(C)&&C->IsQueryCollisionEnabled()
@@ -380,6 +381,7 @@ bool FRobotMotionScene::Clear(const ARobotArm& Arm,const TArray<double>& Q,FStri
         Arm.GetWorld()->OverlapMultiByObjectType(Hits,BoxPose.GetLocation(),BoxPose.GetRotation(),Objects,FCollisionShape::MakeBox(Extent),Params);
         for(const auto& Hit:Hits)if(auto* C=Hit.GetComponent())
             if(!Cast<UStaticMeshComponent>(C)&&C->GetCollisionResponseToChannel(ECC_PhysicsBody)==ECR_Block
+                &&!C->GetOwner()->ActorHasTag(TEXT("FactoryPhysicsProxy"))
                 &&!C->ComponentHasTag(TEXT("MotionIgnore"))&&!InPart(C,Contact.Get()))
             {Reason=TEXT("지형/충돌 볼륨 간섭: ")+C->GetOwner()->GetName();return false;}
     }

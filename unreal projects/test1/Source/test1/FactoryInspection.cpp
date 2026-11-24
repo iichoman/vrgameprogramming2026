@@ -1,4 +1,5 @@
 #include "FactoryInspection.h"
+#include "FactoryChaosSimulation.h"
 #include "FactoryRuntime.h"
 #include "FactoryAssemblyEquipment.h"
 #include "FactoryEquipment.h"
@@ -125,6 +126,14 @@ void AFactoryRuntime::FocusIssue(const FString& Id)
 }
 void AFactoryRuntime::RefreshInspection()
 {
+    if(bUseAssemblyIntegration&&ChaosSimulation)
+    {
+        auto& Model=Inspection();FString Before;for(const auto& I:Model.Issues)Before+=I.Id;const int Channels=Model.Sensors.Num();Model.Issues.Reset();
+        if(Model.InteractionIssue.IsSet())Model.Issues.Add(Model.InteractionIssue.GetValue());
+        if(!Model.StartError.IsEmpty()){FFactoryIssue I;I.Id=TEXT("start");I.Summary=TEXT("실행 조건 확인");I.Detail=Model.StartError;I.Objects={TEXT("vehicle_1")};Model.Issues.Add(I);}
+        FString BindingError;if(!ValidateAssemblyBindings(BindingError)){FFactoryIssue I;I.Id=TEXT("binding");I.Summary=TEXT("작업 할당 확인");I.Detail=BindingError;Model.Issues.Add(I);}
+        ChaosSimulation->PublishInspection();FString After;for(const auto& I:Model.Issues)After+=I.Id;if(Before!=After||Channels!=Model.Sensors.Num())bNeedsPanel=true;return;
+    }
     auto& M=Inspection();FString Previous;for(const auto& I:M.Issues)Previous+=I.Id;
     M.Issues.Reset();
     auto Issue=[&](FString Id,FString Summary,FString Detail,FString Remedy,FString Robot,FString Part,FString Task,TArray<FString> Objects,EFactoryIssueLevel Level=EFactoryIssueLevel::Error)
@@ -259,6 +268,7 @@ void AFactoryRuntime::UpdateObjectHighlights()
 }
 FString AFactoryRuntime::ProcessDetails() const
 {
+    if(bUseAssemblyIntegration&&ChaosSimulation)return ChaosSimulation->Summary();
     FString Out=StateText()+TEXT("\n\n차체 반입 → 휠 4개 → 구역 이송 → 차문 4개\n\n");
     const auto* W=TestAssemblyLine?TestAssemblyLine->WheelCell.Get():nullptr;
     if(TestAssemblyLine)Out+=TestAssemblyLine->SkippedProcessSummary();
@@ -281,6 +291,7 @@ FString AFactoryRuntime::ProcessDetails() const
 }
 FString AFactoryRuntime::ResultDetails() const
 {
+    if(bUseAssemblyIntegration&&ChaosSimulation)return ChaosSimulation->Summary();
     if(!bUseAssemblyIntegration)return FString::Printf(TEXT("%s\n경과 %.2f초\n이동 거리 %.2fm\n정렬 오차 %.2fmm"),*StateText(),SimulationSeconds,TravelCm/100,AlignmentMm);
     FString Out=FString::Printf(TEXT("%s · %.2f초\n"),*StateText(),SimulationSeconds);
     if(TestAssemblyLine){if(TestAssemblyLine->DoorCell)Out+=TestAssemblyLine->DoorCell->PartDamageSummary();

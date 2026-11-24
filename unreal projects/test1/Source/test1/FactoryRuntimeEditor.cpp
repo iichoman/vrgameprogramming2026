@@ -59,7 +59,7 @@ void AFactoryRuntime::AddRegisteredItem(const FString& Id,const FVector2D& Point
     Item.TypeId=Id;Item.NameKo=D->NameKo;Item.NameEn=D->NameEn;Item.Size=D->FootprintCm;
     FFactoryLayout::ParseKind(D->Kind,Item.Kind);Item.Position=Point;
     if(bSnap){Item.Position.X=FMath::GridSnap(Item.Position.X,SnapCm);Item.Position.Y=FMath::GridSnap(Item.Position.Y,SnapCm);}
-    if(const auto* T=AssemblyRobotTemplate(Id))Item.Yaw=T->GetActorRotation().Yaw;
+    if(const auto* T=AssemblyCalibration(Id))Item.Yaw=T->BaseWorld.Rotator().Yaw;
     Layout.Items.Add(Item);SelectedId=Item.Id;bHallSelected=false;Rebuild();EndEdit();
     Status=D->NameKo+TEXT(" 추가 완료 · 로봇을 클릭하고 장착 지점 → 부품 순서로 연결하세요.");
 }

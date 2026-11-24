@@ -9,6 +9,7 @@
 #include "WheelContactSettings.h"
 #include "RobotArm.generated.h"
 
+class URobotChaosPhysics;
 class UStaticMesh;
 class UStaticMeshComponent;
 
@@ -42,6 +43,9 @@ class TEST1_API ARobotArm : public AActor
 	GENERATED_BODY()
 public:
 	ARobotArm();
+    UPROPERTY(VisibleAnywhere, Category="Robot|Chaos") TObjectPtr<URobotChaosPhysics> ChaosPhysics;
+    bool PrepareChaos();
+    void ReleaseChaos();
 	UPROPERTY(EditAnywhere, Category="Robot|Calibration") TArray<FRobotJointSetup> Joints;
 	UPROPERTY(EditAnywhere, Category="Robot|Calibration") TArray<FRobotMeshBinding> MeshBindings;
 	UPROPERTY(EditAnywhere, Category="Robot|Calibration") FTransform ToolInLastJointCm = FTransform::Identity;

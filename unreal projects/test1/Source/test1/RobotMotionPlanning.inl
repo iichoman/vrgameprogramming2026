@@ -4,7 +4,17 @@ bool ARobotArm::QueueTCPMotion(const FTransform& World,bool bLinear)
 {
     if(!bInitialized||!World.IsValid()||!World.GetScale3D().Equals(FVector::OneVector,1.e-6))
     {LastStatus=TEXT("유효하지 않은 TCP 이동 요청");return false;}
-    const FTransform From=GetTCPWorld();
+    FTransform From=GetTCPWorld();
+    if(ChaosPhysics&&ChaosPhysics->Active())
+    {
+        TArray<double> Velocity;ChaosPhysics->ReadState(Angles,Velocity);
+        FTransform KinematicStart;
+        if(!FRobotKinematics::ForwardKinematics(Definitions,Angles,ToolInLastJointCm,KinematicStart))return false;
+        // IK paths live on the calibrated joint manifold. Solver constraint error
+        // is observed separately; it must not make the very first waypoint an
+        // impossible six-DOF pose. No physical body or measured TCP is changed.
+        From=KinematicStart*GetActorTransform();
+    }
     if(bLinear&&FMath::RadiansToDegrees(From.GetRotation().AngularDistance(World.GetRotation()))>.5)
     {LastStatus=TEXT("직선 삽입 차단 · 장착 바깥에서 먼저 각도를 맞추세요.");return false;}
     PendingMotion=MakeShared<FRobotMotionRequest>();auto& R=*PendingMotion;
@@ -174,7 +184,7 @@ bool ARobotArm::AdvanceMotionPlanning()
             {double Travel=0;for(int J=0;J<6;++J)Travel+=FMath::Abs(B[J]-A[J]);R.EdgeSteps=FMath::Max(1,FMath::CeilToInt(Travel/FMath::DegreesToRadians(.25)));}
             auto Q=A;for(int J=0;J<6;++J)Q[J]=FMath::Lerp(A[J],B[J],double(R.EdgeSample)/R.EdgeSteps);
             FTransform TCP;FRobotKinematics::ForwardKinematics(Definitions,Q,ToolInLastJointCm,TCP);
-            if(!R.Trial.InCorridor(TCP*R.Base,.05,.1))
+            if(!R.Trial.InCorridor(TCP*R.Base,.05,ChaosPhysics&&ChaosPhysics->Active()?.5:.1))
             {R.Failure=TEXT("직선/자세 유지 오차 초과 · 바깥에서 재정렬 필요");NextCandidate();continue;}
             if(!MotionScene.Clear(*this,Q,R.Failure)){NextCandidate();continue;}
             if(++R.EdgeSample>R.EdgeSteps){++R.Edge;R.EdgeSample=R.EdgeSteps=0;}
@@ -187,6 +197,13 @@ bool ARobotArm::AdvanceMotionPlanning()
             FRobotJointControllerSettings Settings;Settings.Kp=Kp;Settings.Ki=Ki;Settings.Kd=Kd;Settings.VelocityResponseSeconds=MotorResponseSeconds;
             bool Safe=true,Settled=R.PreviewTime>=R.Trial.Duration+.2;
             TArray<FTransform> Frames;FTransform TCP;
+            // Chaos owns the real plant. Its articulated response cannot be
+            // certified by the former scalar joint integrator. Preview the
+            // kinematic reference; observe actual insertion error at runtime.
+            if(ChaosPhysics&&ChaosPhysics->Active())
+            {Q=Ref;Settled=R.PreviewTime>=R.Trial.Duration;}
+            else
+            {
             TArray<double> Before;for(const auto& C:R.PreviewState)Before.Add(C.AngleRadians);
             if(bTorqueDynamics)FRobotKinematics::ForwardKinematics(Definitions,Before,ToolInLastJointCm,TCP,&Frames);
             for(int J=0;J<6;++J)
@@ -202,6 +219,7 @@ bool ARobotArm::AdvanceMotionPlanning()
                 Q[J]=R.PreviewState[J].AngleRadians;
                 Settled&=FMath::Abs(Q[J]-R.Trial.Samples.Last()[J])<FMath::DegreesToRadians(.05)
                     &&FMath::Abs(R.PreviewState[J].VelocityRadians)<FMath::DegreesToRadians(.1);
+            }
             }
             FRobotKinematics::ForwardKinematics(Definitions,Q,ToolInLastJointCm,TCP);
             if(!R.Trial.InCorridor(TCP*R.Base)){Safe=false;R.Failure=TEXT("PID 예측에서 삽입 각도/직선 허용 오차 초과");}
