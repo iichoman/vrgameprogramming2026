@@ -73,6 +73,10 @@ FString AFactoryRuntime::WheelCloseupStatus() const
         Result+=FString::Printf(TEXT("\n접촉 %d개 · 전달력 %.0f N · 마찰 용량 %.0f N"),
             Body.GripContacts,Body.GripForce.Size(),Body.GripFrictionCapacityN);
     }
+    if(Index==0)
+        Result+=TEXT("\n")+Cell->GetLaserInspectionSummary();
+    else
+        Result+=TEXT("\n레이저 3단계 검사: 현재 왼쪽 앞 휠만 지원");
     return Result;
 }
 
@@ -120,7 +124,11 @@ void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
     if(Index<0||Index>=4)return;
     const FVector Wheel=Cell->GetWheelWorld(Index).GetLocation();
     const FVector Hub=Cell->GetMountTargetWorld(Index).GetLocation();
-    const FVector Focus=FVector::Distance(Wheel,Hub)<100?(Wheel+Hub)*.5:Wheel;
+    const FWheelLane* Lane=Cell->LaneForWheel(Index);
+    const bool bWatchingHubScan=Index==0&&Cell->bLaserScanFrontLeftHub&&Lane
+        &&(Lane->Stage==EWheelStage::Idle||Lane->Stage==EWheelStage::ApproachPickup
+            ||Lane->Stage==EWheelStage::RecheckHub);
+    const FVector Focus=bWatchingHubScan?Hub:(FVector::Distance(Wheel,Hub)<100?(Wheel+Hub)*.5:Wheel);
     const FQuat BodyRotation=IsValid(Cell->Assembly)?Cell->Assembly->GetBodyFrame()->GetComponentQuat():FQuat::Identity;
     const double Side=Index<2?-1.:1.;
     const FVector Camera=Focus+BodyRotation.RotateVector(FVector(-70,Side*165,65));
