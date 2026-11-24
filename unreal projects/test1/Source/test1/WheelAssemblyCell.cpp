@@ -1628,6 +1628,28 @@ void AWheelAssemblyCell::Tick(float DeltaSeconds)
 
 	if(bShowSensorVisualization&&GetWorld()&&(GetWorld()->WorldType==EWorldType::PIE||GetWorld()->WorldType==EWorldType::Game))
 	{
+		// Replay the five rays recorded by the actual scan; this does not resample or change the verdict.
+		const FWheelHubScanReading* Latest=nullptr;
+		for(const FWheelHubScanReading* Candidate:{&FrontLeftDockScan,&FrontLeftPreMountScan,&FrontLeftFinalWheelScan})
+			if(Candidate->MeasuredAt>=0&&Candidate->RayEndsWorld.Num()>0
+				&&(!Latest||Candidate->MeasuredAt>=Latest->MeasuredAt))Latest=Candidate;
+		if(bLaserScanFrontLeftHub&&Latest)
+		{
+			const double Age=SimulationTimeSeconds-Latest->MeasuredAt;
+			if(Age>=0&&Age<1.5)
+			{
+				const int32 ActiveRay=FMath::Clamp(FMath::FloorToInt(Age/1.5*Latest->RayEndsWorld.Num()),0,Latest->RayEndsWorld.Num()-1);
+				for(int32 Ray=0;Ray<=ActiveRay;++Ray)
+				{
+					const FColor Color=Ray==ActiveRay?FColor::Cyan:FColor(25,95,120);
+					DrawDebugLine(GetWorld(),Latest->ScanOriginWorld,Latest->RayEndsWorld[Ray],Color,false,0.f,SDPG_Foreground,Ray==ActiveRay?2.5f:1.f);
+					if(Ray==ActiveRay)DrawDebugPoint(GetWorld(),Latest->RayEndsWorld[Ray],8.f,FColor::Yellow,false,0.f,SDPG_Foreground);
+				}
+				DrawDebugString(GetWorld(),Latest->ScanOriginWorld+FVector(0,0,18),
+					FString::Printf(TEXT("LASER RAY %d/%d - RECORDED SCAN"),ActiveRay+1,Latest->RayEndsWorld.Num()),
+					nullptr,FColor::Cyan,0.f,false,1.f);
+			}
+		}
 		if(bDemoChassisShiftApplied && FrontLeftDockScan.bValid && FrontLeftHubScan.bValid)
 		{
 			const FVector Before=FrontLeftDockScan.MeasuredWorld.GetLocation();
@@ -1669,8 +1691,9 @@ void AWheelAssemblyCell::Tick(float DeltaSeconds)
 		if(FrontLeftWheelMeasuredDiameterCm>0&&!bFrontLeftWheelSizePassed)
 		{
 			const FVector Center=GetWheelWorld(0).GetLocation();
-			AssemblyDebugVisualization::SensorSphere(GetWorld(),Center,33,24,FColor::Green);
-			AssemblyDebugVisualization::SensorSphere(GetWorld(),Center,33*FrontLeftWheelSizeScale,24,FColor::Red);
+			const FVector Axis=BodyAtStart.TransformVectorNoScale(FVector(0,1,0));
+			DrawDebugLine(GetWorld(),Center-Axis*33*FrontLeftWheelSizeScale,
+				Center+Axis*33*FrontLeftWheelSizeScale,FColor::Red,false,0.f,SDPG_Foreground,2.f);
 			DrawDebugString(GetWorld(),Center+FVector(0,0,120),
 				FString::Printf(TEXT("SIZE REJECT: %.1f cm / 66.0 +/- 1.0 cm"),FrontLeftWheelMeasuredDiameterCm),
 				nullptr,FColor::Red,0.08f,false,1.f);
