@@ -40,9 +40,10 @@ class SFactoryOpaqueCapture final : public SLeafWidget
 public:
     SLATE_BEGIN_ARGS(SFactoryOpaqueCapture) {}
         SLATE_ARGUMENT(const FSlateBrush*, Image)
+        SLATE_ARGUMENT(AFactoryRuntime*, Runtime)
     SLATE_END_ARGS()
 
-    void Construct(const FArguments& Args) { Brush=Args._Image; }
+    void Construct(const FArguments& Args) { Brush=Args._Image; Runtime=Args._Runtime; }
     virtual FVector2D ComputeDesiredSize(float) const override
     { return Brush?Brush->ImageSize:FVector2D::ZeroVector; }
     virtual int32 OnPaint(const FPaintArgs&,const FGeometry& Geometry,const FSlateRect&,
@@ -50,10 +51,20 @@ public:
     {
         if(Brush)FSlateDrawElement::MakeBox(Elements,Layer,Geometry.ToPaintGeometry(),Brush,
             ESlateDrawEffect::IgnoreTextureAlpha,Style.GetColorAndOpacityTint());
-        return Layer;
+        const float Progress=Runtime?Runtime->WheelCloseupScanProgress():-1.f;
+        if(Progress>=0)
+        {
+            const FVector2f Size(Geometry.GetLocalSize());
+            const float X=Size.X*(.15f+.7f*Progress);
+            TArray<FVector2f> Beam={FVector2f(X,Size.Y*.08f),FVector2f(X,Size.Y*.92f)};
+            FSlateDrawElement::MakeLines(Elements,Layer+1,Geometry.ToPaintGeometry(),MoveTemp(Beam),
+                ESlateDrawEffect::None,FLinearColor(.05f,.95f,1.f,.95f),true,3.f);
+        }
+        return Layer+1;
     }
 private:
     const FSlateBrush* Brush=nullptr;
+    AFactoryRuntime* Runtime=nullptr;
 };
 
 // Scoped to this live factory UI, before the editor's Ctrl+Z command routing.
@@ -409,7 +420,7 @@ void AFactoryRuntime::CreatePanel()
                 .Text_Lambda([this](){return FText::FromString(WheelCloseupStatus());})];
         Closeup->AddSlot().AutoHeight()
             [SNew(SBox).WidthOverride(480).HeightOverride(270)
-                [SNew(SFactoryOpaqueCapture).Image(WheelCloseupBrush.Get())]];
+                [SNew(SFactoryOpaqueCapture).Image(WheelCloseupBrush.Get()).Runtime(this)]];
         auto Targets=SNew(SHorizontalBox);
         Targets->AddSlot().FillWidth(1).Padding(0,5,3,0)
             [Button(TEXT("자동"),[this](){WheelCloseupIndex=INDEX_NONE;WheelCloseupCaptureDelay=0;})];

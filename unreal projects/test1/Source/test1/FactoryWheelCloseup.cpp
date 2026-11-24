@@ -74,10 +74,24 @@ FString AFactoryRuntime::WheelCloseupStatus() const
             Body.GripContacts,Body.GripForce.Size(),Body.GripFrictionCapacityN);
     }
     if(Index==0)
+    {
+        if(WheelCloseupScanProgress()>=0)Result+=TEXT("\n레이저 스캔 재생 중 · 청록색 선이 측정 영역을 훑습니다");
         Result+=TEXT("\n")+Cell->GetLaserInspectionSummary();
+    }
     else
         Result+=TEXT("\n레이저 3단계 검사: 현재 왼쪽 앞 휠만 지원");
     return Result;
+}
+
+float AFactoryRuntime::WheelCloseupScanProgress() const
+{
+    const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
+    if(!IsValid(Cell)||!Cell->bLaserScanFrontLeftHub||WheelCloseupActiveIndex()!=0)return -1.f;
+    double Latest=-1;
+    for(const FWheelHubScanReading* Reading:{&Cell->FrontLeftDockScan,&Cell->FrontLeftPreMountScan,&Cell->FrontLeftFinalWheelScan})
+        Latest=FMath::Max(Latest,Reading->MeasuredAt);
+    const double Age=Cell->SimulationTimeSeconds-Latest;
+    return Latest>=0&&Age>=0&&Age<4.0?FMath::Clamp(float(Age/4.0),0.f,1.f):-1.f;
 }
 
 void AFactoryRuntime::ToggleWheelCloseup()

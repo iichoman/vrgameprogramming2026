@@ -1636,9 +1636,9 @@ void AWheelAssemblyCell::Tick(float DeltaSeconds)
 		if(bLaserScanFrontLeftHub&&Latest)
 		{
 			const double Age=SimulationTimeSeconds-Latest->MeasuredAt;
-			if(Age>=0&&Age<1.5)
+			if(Age>=0&&Age<4.0)
 			{
-				const int32 ActiveRay=FMath::Clamp(FMath::FloorToInt(Age/1.5*Latest->RayEndsWorld.Num()),0,Latest->RayEndsWorld.Num()-1);
+				const int32 ActiveRay=FMath::Clamp(FMath::FloorToInt(Age/4.0*Latest->RayEndsWorld.Num()),0,Latest->RayEndsWorld.Num()-1);
 				for(int32 Ray=0;Ray<=ActiveRay;++Ray)
 				{
 					const FColor Color=Ray==ActiveRay?FColor::Cyan:FColor(25,95,120);
