@@ -24,6 +24,7 @@
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SScrollBox.h"
+#include "Widgets/Layout/SConstraintCanvas.h"
 #include "Widgets/Images/SImage.h"
 #include "Rendering/DrawElementTypes.h"
 #include "Widgets/SBoxPanel.h"
@@ -388,8 +389,21 @@ void AFactoryRuntime::CreatePanel()
     {
         auto Closeup=SNew(SVerticalBox);
         Closeup->AddSlot().AutoHeight().Padding(0,0,0,5)
-            [SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Blue)
-                .Text(FText::FromString(TEXT("휠 조립 근접 영상 · 시각화 전용")))];
+            [SAssignNew(WheelCloseupDragHandle,SBorder).Padding(4).Cursor(EMouseCursor::GrabHand)
+                .OnMouseButtonDown_Lambda([this](const FGeometry&,const FPointerEvent& E)
+                {if(E.GetEffectingButton()!=EKeys::LeftMouseButton)return FReply::Unhandled();
+                 bWheelCloseupDragging=true;return FReply::Handled().CaptureMouse(WheelCloseupDragHandle.ToSharedRef());})
+                .OnMouseMove_Lambda([this](const FGeometry& G,const FPointerEvent& E)
+                {if(!bWheelCloseupDragging)return FReply::Unhandled();
+                 WheelCloseupWindowOffset+=E.GetCursorDelta()/G.Scale;
+                 WheelCloseupWindowOffset.X=FMath::Clamp(WheelCloseupWindowOffset.X,-500.,500.);
+                 WheelCloseupWindowOffset.Y=FMath::Clamp(WheelCloseupWindowOffset.Y,-320.,320.);
+                 return FReply::Handled();})
+                .OnMouseButtonUp_Lambda([this](const FGeometry&,const FPointerEvent& E)
+                {if(E.GetEffectingButton()!=EKeys::LeftMouseButton)return FReply::Unhandled();
+                 bWheelCloseupDragging=false;return FReply::Handled().ReleaseMouseCapture();})
+                [SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Blue)
+                    .Text(FText::FromString(TEXT("휠 조립 근접 영상 · 제목을 끌어 이동")))]];
         Closeup->AddSlot().AutoHeight().Padding(0,0,0,6)
             [SNew(STextBlock).Font(Small).ColorAndOpacity(Text).AutoWrapText(true)
                 .Text_Lambda([this](){return FText::FromString(WheelCloseupStatus());})];
@@ -404,9 +418,23 @@ void AFactoryRuntime::CreatePanel()
             Targets->AddSlot().FillWidth(1).Padding(3,5,0,0)
                 [Button(WheelLabels[Index],[this,Index](){WheelCloseupIndex=Index;WheelCloseupCaptureDelay=0;})];
         Closeup->AddSlot().AutoHeight()[Targets];
-        Overlay->AddSlot().HAlign(HAlign_Center).VAlign(VAlign_Bottom)
-            .Padding(0,0,0,Model.PaletteOpen?150:95)
-            [SNew(SBox).WidthOverride(504)[Card(Closeup)]];
+        auto CameraControls=SNew(SHorizontalBox);
+        CameraControls->AddSlot().FillWidth(1)[Button(TEXT("←"),[this](){WheelCloseupYawDeg-=12;WheelCloseupCaptureDelay=0;})];
+        CameraControls->AddSlot().FillWidth(1)[Button(TEXT("→"),[this](){WheelCloseupYawDeg+=12;WheelCloseupCaptureDelay=0;})];
+        CameraControls->AddSlot().FillWidth(1)[Button(TEXT("↑"),[this](){WheelCloseupPitchDeg=FMath::Clamp(WheelCloseupPitchDeg+10,-50.f,50.f);WheelCloseupCaptureDelay=0;})];
+        CameraControls->AddSlot().FillWidth(1)[Button(TEXT("↓"),[this](){WheelCloseupPitchDeg=FMath::Clamp(WheelCloseupPitchDeg-10,-50.f,50.f);WheelCloseupCaptureDelay=0;})];
+        Closeup->AddSlot().AutoHeight().Padding(0,5,0,0)[CameraControls];
+        auto ViewControls=SNew(SHorizontalBox);
+        ViewControls->AddSlot().FillWidth(1)[Button(TEXT("확대"),[this](){WheelCloseupDistanceCm=FMath::Max(70.f,WheelCloseupDistanceCm-20);WheelCloseupCaptureDelay=0;})];
+        ViewControls->AddSlot().FillWidth(1)[Button(TEXT("축소"),[this](){WheelCloseupDistanceCm=FMath::Min(350.f,WheelCloseupDistanceCm+20);WheelCloseupCaptureDelay=0;})];
+        ViewControls->AddSlot().FillWidth(1)[Button(TEXT("시점 초기화"),[this](){WheelCloseupYawDeg=WheelCloseupPitchDeg=0;WheelCloseupDistanceCm=165;WheelCloseupCaptureDelay=0;})];
+        ViewControls->AddSlot().FillWidth(1)[Button(TEXT("창 중앙으로"),[this](){WheelCloseupWindowOffset=FVector2D::ZeroVector;})];
+        Closeup->AddSlot().AutoHeight().Padding(0,3,0,0)[ViewControls];
+        Overlay->AddSlot().HAlign(HAlign_Fill).VAlign(VAlign_Fill)
+            [SNew(SConstraintCanvas)
+                +SConstraintCanvas::Slot().Anchors(FAnchors(.5f,.5f)).Alignment(FVector2D(.5f,.5f)).AutoSize(true)
+                .Offset_Lambda([this](){return FMargin(WheelCloseupWindowOffset.X,WheelCloseupWindowOffset.Y,0,0);})
+                [SNew(SBox).WidthOverride(504)[Card(Closeup)]]];
     }
     if(Model.PanelOpen)
     {

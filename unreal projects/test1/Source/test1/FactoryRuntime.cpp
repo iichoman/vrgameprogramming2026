@@ -175,6 +175,7 @@ void AFactoryRuntime::EndPlay(const EEndPlayReason::Type Reason)
     if(GEngine && GEngine->GameViewport && Panel.IsValid())GEngine->GameViewport->RemoveViewportWidgetContent(Panel.ToSharedRef());
     Panel.Reset();PanelScroll.Reset();
     WheelCloseupBrush.Reset();
+    WheelCloseupDragHandle.Reset();
     if(IsValid(WheelCloseupCapture))
     {WheelCloseupCapture->TextureTarget=nullptr;WheelCloseupCapture->DestroyComponent();WheelCloseupCapture=nullptr;}
     WheelCloseupTarget=nullptr;

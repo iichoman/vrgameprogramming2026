@@ -18,6 +18,7 @@ class SFactoryViewport;
 class ACameraActor;
 class SWidget;
 class SScrollBox;
+class SBorder;
 class USceneComponent;
 class UStaticMeshComponent;
 class USceneCaptureComponent2D;
@@ -255,6 +256,12 @@ private:
     bool bWheelCloseupVisible=false;
     int32 WheelCloseupIndex=INDEX_NONE; // INDEX_NONE follows the active wheel task.
     float WheelCloseupCaptureDelay=0;
+    FVector2D WheelCloseupWindowOffset=FVector2D::ZeroVector;
+    bool bWheelCloseupDragging=false;
+    TSharedPtr<SBorder> WheelCloseupDragHandle;
+    float WheelCloseupYawDeg=0;
+    float WheelCloseupPitchDeg=0;
+    float WheelCloseupDistanceCm=165;
     TSharedPtr<SWidget> Panel;
     TSharedPtr<FFactoryInspectionModel> InspectionState;
     TSharedPtr<SScrollBox> PanelScroll;

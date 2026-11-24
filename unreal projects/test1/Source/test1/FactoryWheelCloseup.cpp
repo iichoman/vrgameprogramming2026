@@ -131,7 +131,9 @@ void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
     const FVector Focus=bWatchingHubScan?Hub:(FVector::Distance(Wheel,Hub)<100?(Wheel+Hub)*.5:Wheel);
     const FQuat BodyRotation=IsValid(Cell->Assembly)?Cell->Assembly->GetBodyFrame()->GetComponentQuat():FQuat::Identity;
     const double Side=Index<2?-1.:1.;
-    const FVector Camera=Focus+BodyRotation.RotateVector(FVector(-70,Side*165,65));
+    const FVector DefaultOffset(-70,Side*WheelCloseupDistanceCm,65);
+    const FQuat ManualRotation=FRotator(WheelCloseupPitchDeg,WheelCloseupYawDeg,0).Quaternion();
+    const FVector Camera=Focus+BodyRotation.RotateVector(ManualRotation.RotateVector(DefaultOffset));
     WheelCloseupCapture->SetWorldLocationAndRotation(Camera,(Focus-Camera).Rotation());
     WheelCloseupCapture->CaptureScene();
 }
