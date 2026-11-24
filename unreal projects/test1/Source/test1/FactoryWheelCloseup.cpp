@@ -75,7 +75,13 @@ FString AFactoryRuntime::WheelCloseupStatus() const
     }
     if(Index==0)
     {
-        if(WheelCloseupScanProgress()>=0)Result+=TEXT("\n레이저 스캔 재생 중 · 청록색 선이 측정 영역을 훑습니다");
+        if(WheelCloseupScanProgress()>=0)
+        {
+            const TCHAR* ScanNames[]={TEXT("차량 도착 허브"),TEXT("장착 직전 허브"),TEXT("장착 후 휠")};
+            const int32 Step=WheelCloseupScanStep();
+            Result+=FString::Printf(TEXT("\n빨간 레이저 훑기 %d/3 · %s · 기록된 검사 광선 재생"),
+                Step+1,ScanNames[FMath::Clamp(Step,0,2)]);
+        }
         Result+=TEXT("\n")+Cell->GetLaserInspectionSummary();
     }
     else
@@ -92,6 +98,17 @@ float AFactoryRuntime::WheelCloseupScanProgress() const
         Latest=FMath::Max(Latest,Reading->MeasuredAt);
     const double Age=Cell->SimulationTimeSeconds-Latest;
     return Latest>=0&&Age>=0&&Age<4.0?FMath::Clamp(float(Age/4.0),0.f,1.f):-1.f;
+}
+
+int32 AFactoryRuntime::WheelCloseupScanStep() const
+{
+    const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
+    if(!IsValid(Cell))return 0;
+    if(Cell->FrontLeftFinalWheelScan.MeasuredAt>=0&&Cell->FrontLeftFinalWheelScan.MeasuredAt>=Cell->FrontLeftPreMountScan.MeasuredAt)
+        return 2;
+    if(Cell->FrontLeftPreMountScan.MeasuredAt>=0&&Cell->FrontLeftPreMountScan.MeasuredAt>=Cell->FrontLeftDockScan.MeasuredAt)
+        return 1;
+    return 0;
 }
 
 void AFactoryRuntime::ToggleWheelCloseup()

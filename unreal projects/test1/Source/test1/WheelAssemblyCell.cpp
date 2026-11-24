@@ -1641,13 +1641,13 @@ void AWheelAssemblyCell::Tick(float DeltaSeconds)
 				const int32 ActiveRay=FMath::Clamp(FMath::FloorToInt(Age/4.0*Latest->RayEndsWorld.Num()),0,Latest->RayEndsWorld.Num()-1);
 				for(int32 Ray=0;Ray<=ActiveRay;++Ray)
 				{
-					const FColor Color=Ray==ActiveRay?FColor::Cyan:FColor(25,95,120);
-					DrawDebugLine(GetWorld(),Latest->ScanOriginWorld,Latest->RayEndsWorld[Ray],Color,false,0.f,SDPG_Foreground,Ray==ActiveRay?2.5f:1.f);
+					const FColor Color=Ray==ActiveRay?FColor::Red:FColor(120,20,20);
+					DrawDebugLine(GetWorld(),Latest->ScanOriginWorld,Latest->RayEndsWorld[Ray],Color,false,0.f,SDPG_Foreground,Ray==ActiveRay?6.f:2.f);
 					if(Ray==ActiveRay)DrawDebugPoint(GetWorld(),Latest->RayEndsWorld[Ray],8.f,FColor::Yellow,false,0.f,SDPG_Foreground);
 				}
 				DrawDebugString(GetWorld(),Latest->ScanOriginWorld+FVector(0,0,18),
 					FString::Printf(TEXT("LASER RAY %d/%d - RECORDED SCAN"),ActiveRay+1,Latest->RayEndsWorld.Num()),
-					nullptr,FColor::Cyan,0.f,false,1.f);
+					nullptr,FColor::Red,0.f,false,1.f);
 			}
 		}
 		if(bDemoChassisShiftApplied && FrontLeftDockScan.bValid && FrontLeftHubScan.bValid)

@@ -56,9 +56,21 @@ public:
         {
             const FVector2f Size(Geometry.GetLocalSize());
             const float X=Size.X*(.15f+.7f*Progress);
+            // A broad red scan plane is legible even when world debug lines are occluded.
+            for(int32 Trail=4;Trail>=1;--Trail)
+            {
+                const float TrailX=X-Size.X*.014f*Trail;
+                TArray<FVector2f> TrailLine={FVector2f(TrailX,Size.Y*.08f),FVector2f(TrailX,Size.Y*.92f)};
+                FSlateDrawElement::MakeLines(Elements,Layer+1,Geometry.ToPaintGeometry(),MoveTemp(TrailLine),
+                    ESlateDrawEffect::None,FLinearColor(1.f,.02f,.02f,.12f),true,8.f);
+            }
             TArray<FVector2f> Beam={FVector2f(X,Size.Y*.08f),FVector2f(X,Size.Y*.92f)};
             FSlateDrawElement::MakeLines(Elements,Layer+1,Geometry.ToPaintGeometry(),MoveTemp(Beam),
-                ESlateDrawEffect::None,FLinearColor(.05f,.95f,1.f,.95f),true,3.f);
+                ESlateDrawEffect::None,FLinearColor::Red,true,6.f);
+            TArray<FVector2f> ScanArea={FVector2f(Size.X*.15f,Size.Y*.08f),FVector2f(Size.X*.85f,Size.Y*.08f),
+                FVector2f(Size.X*.85f,Size.Y*.92f),FVector2f(Size.X*.15f,Size.Y*.92f),FVector2f(Size.X*.15f,Size.Y*.08f)};
+            FSlateDrawElement::MakeLines(Elements,Layer+1,Geometry.ToPaintGeometry(),MoveTemp(ScanArea),
+                ESlateDrawEffect::None,FLinearColor(1.f,.08f,.08f,.8f),true,2.f);
         }
         return Layer+1;
     }
@@ -414,7 +426,7 @@ void AFactoryRuntime::CreatePanel()
                 {if(E.GetEffectingButton()!=EKeys::LeftMouseButton)return FReply::Unhandled();
                  bWheelCloseupDragging=false;return FReply::Handled().ReleaseMouseCapture();})
                 [SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Blue)
-                    .Text(FText::FromString(TEXT("휠 조립 근접 영상 · 제목을 끌어 이동")))]];
+                    .Text(FText::FromString(TEXT("휠 근접 영상 · 빨간 스캔 v2 · 제목을 끌어 이동")))]];
         Closeup->AddSlot().AutoHeight().Padding(0,0,0,6)
             [SNew(STextBlock).Font(Small).ColorAndOpacity(Text).AutoWrapText(true)
                 .Text_Lambda([this](){return FText::FromString(WheelCloseupStatus());})];
