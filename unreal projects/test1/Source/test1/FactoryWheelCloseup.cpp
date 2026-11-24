@@ -45,6 +45,14 @@ int32 AFactoryRuntime::WheelCloseupActiveIndex() const
     if(WheelCloseupIndex>=0&&WheelCloseupIndex<4)return WheelCloseupIndex;
     const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
     if(!IsValid(Cell))return INDEX_NONE;
+    if(Cell->bLaserScanFrontLeftHub)
+    {
+        double Latest=-1;
+        for(const FWheelHubScanReading* Reading:{&Cell->FrontLeftDockScan,&Cell->FrontLeftPreMountScan,&Cell->FrontLeftFinalWheelScan})
+            Latest=FMath::Max(Latest,Reading->MeasuredAt);
+        const double Age=Cell->SimulationTimeSeconds-Latest;
+        if(Latest>=0&&Age>=0&&Age<4.0)return 0;
+    }
     int32 Best=INDEX_NONE,BestRank=-1;
     for(int32 LaneIndex=0;LaneIndex<4;++LaneIndex)
     {
@@ -116,6 +124,9 @@ void AFactoryRuntime::ToggleWheelCloseup()
     if(bWheelCloseupVisible){bWheelCloseupVisible=false;bNeedsPanel=true;return;}
     if(!bUseAssemblyIntegration||!IsValid(TestAssemblyLine)||!IsValid(TestAssemblyLine->WheelCell))
     {Status=TEXT("근접 카메라: 휠 조립 라인 연결이 필요합니다.");return;}
+    // The close-up is specifically a laser inspection view; enable its supported
+    // front-left scan before the next cycle so opening the view is sufficient.
+    TestAssemblyLine->WheelCell->bLaserScanFrontLeftHub=true;
     if(!IsValid(WheelCloseupCapture))
     {
         WheelCloseupTarget=NewObject<UTextureRenderTarget2D>(this,TEXT("WheelCloseupFeed"));
