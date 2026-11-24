@@ -30,7 +30,12 @@ bool ARobotArm::QueueTCPMotion(const FTransform& World,bool bLinear)
     {auto Seed=Angles;Seed[0]=FMath::Clamp(Seed[0]+Offset,Definitions[0].MinRadians,Definitions[0].MaxRadians);R.Seeds.Add(Seed);}
     if(bLinear)R.Phase=FRobotMotionRequest::EPhase::Build;
     MotionPath.Reset();MotionDurations.Reset();ActiveTrajectory=FRobotMotionTrajectory();
-    Targets=SegmentStart=Angles;SegmentDuration=SegmentElapsed=0;bMotionBlocked=false;
+    SegmentStart=Angles;
+    // Keep the previous motor position reference while the next path is being
+    // planned. Replacing it with measured angles changes the loaded servo's
+    // equilibrium and makes the TCP drift away from the captured path start.
+    if(!(ChaosPhysics&&ChaosPhysics->Active()))Targets=Angles;
+    SegmentDuration=SegmentElapsed=0;bMotionBlocked=false;
     PlannedWaypoints=0;PlannedMotionSeconds=0;LastIKIterations=0;
     MotionScene.Capture(*this,MotionPart.Get(),bMotionHolding);SceneAge=0;
     UE_LOG(LogTemp,Verbose,TEXT("MOTION_REQUEST %s base=%s from=%s goal=%s angle=%.2f joints=%s"),*GetName(),*GetActorLocation().ToString(),*From.GetLocation().ToString(),*World.GetLocation().ToString(),FMath::RadiansToDegrees(From.GetRotation().AngularDistance(World.GetRotation())),*FString::JoinBy(Angles,TEXT(","),[](double Q){return FString::Printf(TEXT("%.2f"),FMath::RadiansToDegrees(Q));}));
@@ -39,6 +44,12 @@ bool ARobotArm::QueueTCPMotion(const FTransform& World,bool bLinear)
 }
 bool ARobotArm::CommandTCPWorld(const FTransform& World){return QueueTCPMotion(World,false);}
 bool ARobotArm::CommandLinearTCPWorld(const FTransform& World){return QueueTCPMotion(World,true);}
+bool ARobotArm::CommandLinearTCPWorld(const FTransform& World,double PeakSpeedCmPerSecond)
+{
+    if(!FMath::IsFinite(PeakSpeedCmPerSecond)||PeakSpeedCmPerSecond<=0){LastStatus=TEXT("직선 이동 속도가 유효하지 않습니다.");return false;}
+    if(!QueueTCPMotion(World,true))return false;
+    PendingMotion->LinearPeakSpeedCmPerSecond=PeakSpeedCmPerSecond;return true;
+}
 bool ARobotArm::PlanJointMove(const TArray<double>& Goal)
 {
     FTransform TCP;
@@ -178,7 +189,14 @@ bool ARobotArm::AdvanceMotionPlanning()
         if(R.Phase==FRobotMotionRequest::EPhase::Check)
         {
             if(R.Edge+1>=R.Trial.Samples.Num())
-            {R.Trial.SetDuration(Definitions);R.NominalDuration=R.Trial.Duration;R.Scale=0;StartPreview();continue;}
+            {
+                R.Trial.SetDuration(Definitions);
+                // A measured assembly/withdrawal uses a conservative 50 mm/s
+                // peak TCP speed. Slower physical motion, unchanged tolerances.
+                if(R.bLinear&&ChaosPhysics&&ChaosPhysics->Active())
+                    R.Trial.Duration=FMath::Max(R.Trial.Duration,1.875*FVector::Distance(R.From.GetLocation(),R.Goal.GetLocation())/R.LinearPeakSpeedCmPerSecond);
+                R.NominalDuration=R.Trial.Duration;R.Scale=0;StartPreview();continue;
+            }
             const auto& A=R.Trial.Samples[R.Edge];const auto& B=R.Trial.Samples[R.Edge+1];
             if(!R.EdgeSteps)
             {double Travel=0;for(int J=0;J<6;++J)Travel+=FMath::Abs(B[J]-A[J]);R.EdgeSteps=FMath::Max(1,FMath::CeilToInt(Travel/FMath::DegreesToRadians(.25)));}

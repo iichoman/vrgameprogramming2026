@@ -2,6 +2,8 @@ param(
     [ValidateSet('Physics','Cycle','Lifecycle')][string]$Mode='Physics',
     [int]$TimeoutSeconds=600,
     [ValidateRange(15,240)][double]$ControlHz=120,
+    [switch]$WheelsOnly,
+    [ValidateSet('None','ImpulseRecovery','BrokenGrip')][string]$Disturbance='None',
     [string]$EngineRoot='C:\Program Files\Epic Games\UE_5.8'
 )
 $ErrorActionPreference='Stop'
@@ -10,6 +12,10 @@ $exe=Join-Path $EngineRoot 'Engine/Binaries/Win64/UnrealEditor-Cmd.exe'
 $flags=@{Physics='FactoryChaosTest';Cycle='FactoryChaosCycleTest';Lifecycle='FactoryRobotLifecycleTest'}
 $reports=@{Physics='FactoryChaosReport.json';Cycle='FactoryChaosCycleReport.json';Lifecycle='FactoryRobotLifecycleReport.json'}
 $arguments=@((Join-Path $project 'test1.uproject'),'/Game/DigitalTwin/Maps/factory_p1','-game',('-'+$flags[$Mode]),"-FactoryChaosHz=$ControlHz",'-nullrhi','-unattended','-nosplash','-nosound','-NoSourceControl',('-log=FactoryChaos'+$Mode+'.log'))
+if(($WheelsOnly -or $Disturbance -ne 'None') -and $Mode -ne 'Cycle'){throw 'WheelsOnly and Disturbance require -Mode Cycle.'}
+if($WheelsOnly){$arguments+='-FactoryChaosWheelsOnly'}
+if($Disturbance -eq 'ImpulseRecovery'){$arguments+='-FactoryChaosRecoveryTest'}
+if($Disturbance -eq 'BrokenGrip'){$arguments+='-FactoryChaosBreakGripTest'}
 $started=[DateTime]::UtcNow
 $quoted=@($arguments | ForEach-Object {'"'+$_+'"'})
 $process=Start-Process -FilePath $exe -ArgumentList $quoted -WorkingDirectory $project -WindowStyle Hidden -PassThru

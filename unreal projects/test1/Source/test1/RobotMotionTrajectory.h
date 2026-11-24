@@ -63,6 +63,7 @@ struct FRobotMotionRequest
     int SeedIndex=0,GoalIndex=0,Route=-1,Stop=0,Sample=1,Steps=0,Edge=0,EdgeSample=0,EdgeSteps=0,Scale=0;
     bool bLinear=false,bPreferStraight=false,bJointOnly=false;
     double PreviewTime=0,NominalDuration=0,ElapsedPlanning=0;
+    double LinearPeakSpeedCmPerSecond=5;
     TArray<FRobotJointState> PreviewState;
     TArray<double> PreviewGeometryAngles;
     FTransform PreviewGeometryTCP;

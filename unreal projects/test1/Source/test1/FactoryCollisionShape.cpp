@@ -32,14 +32,41 @@ void UFactoryCollisionShape::UpdateBodySetup()
     ShapeBodySetup->CreatePhysicsMeshes();bHullDirty=false;
 }
 
-bool UFactoryCollisionShape::UseSurfaceSections(USceneComponent* Visual,const FBox& LocalBounds)
+bool UFactoryCollisionShape::UseComponentHulls(USceneComponent* Visual,const FBox& LocalBounds)
 {
     if(!Visual||!LocalBounds.IsValid)return false;
-    // A wrapped bumper / running gear is concave. Clip triangles into 8 cm Y/Z sections
-    // before convex cooking, preserving wheel-arch space. 3 mm surface thickness
-    // is an explicit collision approximation, not a shell stress model.
-    constexpr double Cell=8,HalfThickness=.15;
-    TMap<FIntPoint,TMap<FIntVector,FVector>> Sections;
+    // For an end effector made from separate convex pads/plate/flange, retain
+    // each visible component's volume. A union AABB fills the empty space
+    // between fingers and spuriously traps a mounted part during withdrawal.
+    TArray<TArray<FVector>> Hulls;
+    TArray<USceneComponent*> Components;Visual->GetChildrenComponents(true,Components);Components.Add(Visual);
+    for(auto* Component:Components)if(auto* Mesh=Cast<UStaticMeshComponent>(Component))
+    {
+        if(!Mesh->GetStaticMesh()||!Mesh->IsVisible()||Mesh->bHiddenInGame)continue;
+        const auto* Render=Mesh->GetStaticMesh()->GetRenderData();if(!Render||Render->LODResources.IsEmpty())return false;
+        const auto& Positions=Render->LODResources[0].VertexBuffers.PositionVertexBuffer;
+        if(Positions.GetNumVertices()<4)return false;
+        const FMatrix IntoVisual=Mesh->GetComponentTransform().ToMatrixWithScale()*Visual->GetComponentTransform().ToInverseMatrixWithScale();
+        TMap<FIntVector,FVector> Unique;
+        for(uint32 I=0;I<Positions.GetNumVertices();++I)
+        {
+            const FVector P=IntoVisual.TransformPosition(FVector(Positions.VertexPosition(I)))-LocalBounds.GetCenter();
+            Unique.FindOrAdd(FIntVector(FMath::RoundToInt(P.X*100),FMath::RoundToInt(P.Y*100),FMath::RoundToInt(P.Z*100)))=P;
+        }
+        if(Unique.Num()>=4)Unique.GenerateValueArray(Hulls.AddDefaulted_GetRef());
+    }
+    if(Hulls.IsEmpty())return false;
+    ConvexHulls=MoveTemp(Hulls);bHullDirty=true;UpdateBodySetup();RecreatePhysicsState();return true;
+}
+
+bool UFactoryCollisionShape::UseSurfaceSections(USceneComponent* Visual,const FBox& LocalBounds,double Cell,bool SplitX,double HalfThickness)
+{
+    if(!Visual||!LocalBounds.IsValid||!FMath::IsFinite(Cell)||Cell<=0||!FMath::IsFinite(HalfThickness)||HalfThickness<=0)return false;
+    // A wrapped bumper / running gear is concave. Clip triangles into spatial
+    // cells before convex cooking; running gear also subdivides X to avoid
+    // spanning empty wheel-arch space. The two-sided numerical skin is a
+    // collision approximation, never material thickness or a shell stress model.
+    TMap<FIntVector,TMap<FIntVector,FVector>> Sections;
     auto Clip=[](const TArray<FVector>& Polygon,int Axis,double Limit,bool KeepAbove)
     {
         TArray<FVector> Result;if(Polygon.IsEmpty())return Result;
@@ -67,14 +94,18 @@ bool UFactoryCollisionShape::UseSurfaceSections(USceneComponent* Visual,const FB
             const FVector Normal=FVector::CrossProduct(Triangle[1]-Triangle[0],Triangle[2]-Triangle[0]).GetSafeNormal();if(Normal.IsNearlyZero())continue;
             const int Y0=FMath::FloorToInt((TriangleBounds.Min.Y-LocalBounds.Min.Y)/Cell),Y1=FMath::FloorToInt((TriangleBounds.Max.Y-LocalBounds.Min.Y)/Cell);
             const int Z0=FMath::FloorToInt((TriangleBounds.Min.Z-LocalBounds.Min.Z)/Cell),Z1=FMath::FloorToInt((TriangleBounds.Max.Z-LocalBounds.Min.Z)/Cell);
-            for(int Y=Y0;Y<=Y1;++Y)for(int Z=Z0;Z<=Z1;++Z)
+            const int X0=SplitX?FMath::FloorToInt((TriangleBounds.Min.X-LocalBounds.Min.X)/Cell):0;
+            const int X1=SplitX?FMath::FloorToInt((TriangleBounds.Max.X-LocalBounds.Min.X)/Cell):0;
+            for(int X=X0;X<=X1;++X)for(int Y=Y0;Y<=Y1;++Y)for(int Z=Z0;Z<=Z1;++Z)
             {
-                auto Polygon=Clip(Triangle,1,LocalBounds.Min.Y+Y*Cell,true);Polygon=Clip(Polygon,1,LocalBounds.Min.Y+(Y+1)*Cell,false);
+                auto Polygon=Triangle;
+                if(SplitX){Polygon=Clip(Polygon,0,LocalBounds.Min.X+X*Cell,true);Polygon=Clip(Polygon,0,LocalBounds.Min.X+(X+1)*Cell,false);}
+                Polygon=Clip(Polygon,1,LocalBounds.Min.Y+Y*Cell,true);Polygon=Clip(Polygon,1,LocalBounds.Min.Y+(Y+1)*Cell,false);
                 Polygon=Clip(Polygon,2,LocalBounds.Min.Z+Z*Cell,true);Polygon=Clip(Polygon,2,LocalBounds.Min.Z+(Z+1)*Cell,false);
                 if(Polygon.Num()<3)continue;
-                auto& Points=Sections.FindOrAdd(FIntPoint(Y,Z));
+                auto& Points=Sections.FindOrAdd(FIntVector(X,Y,Z));
                 for(FVector P:Polygon)for(double Sign:{-1.,1.})
-                {const FVector V=P-LocalBounds.GetCenter()+Normal*(Sign*HalfThickness);Points.FindOrAdd(FIntVector(FMath::RoundToInt(V.X*20),FMath::RoundToInt(V.Y*20),FMath::RoundToInt(V.Z*20)))=V;}
+                {const FVector V=P-LocalBounds.GetCenter()+Normal*(Sign*HalfThickness);Points.FindOrAdd(FIntVector(FMath::RoundToInt(V.X*1000),FMath::RoundToInt(V.Y*1000),FMath::RoundToInt(V.Z*1000)))=V;}
             }
         }
     }

@@ -9,7 +9,8 @@ class TEST1_API UFactoryCollisionShape : public UBoxComponent
     GENERATED_BODY()
 public:
     void UseWheelCylinder(FVector HalfExtent,double OutwardSign);
-    bool UseSurfaceSections(USceneComponent* Visual,const FBox& LocalBounds);
+    bool UseSurfaceSections(USceneComponent* Visual,const FBox& LocalBounds,double CellCm=8,bool SplitX=false,double HalfSkinCm=.15);
+    bool UseComponentHulls(USceneComponent* Visual,const FBox& LocalBounds);
     virtual void UpdateBodySetup() override;
 private:
     TArray<TArray<FVector>> ConvexHulls;

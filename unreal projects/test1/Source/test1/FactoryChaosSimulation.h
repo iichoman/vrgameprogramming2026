@@ -7,6 +7,7 @@ class AFactoryPhysicsBody;
 class AFactoryRuntime;
 class ARobotArm;
 class UPhysicsConstraintComponent;
+struct FRobotControlFeedback;
 
 struct FFactoryChaosPart
 {
@@ -28,6 +29,8 @@ struct FFactoryChaosJob
     int Stage=0;
     double Elapsed=0,Stable=0;
     bool bCommanded=false,bComplete=false;
+    int ResumeStage=-1,RecoveryAttempts=0;
+    FTransform RecoveryTarget;
 };
 
 /** Factory production path: world physics clock, observed state, no internal pose integrator. */
@@ -87,6 +90,7 @@ private:
     void StepJob(FFactoryChaosJob& Job,double Dt);
     void Fault(const FString& Reason,const FFactoryChaosJob* Job=nullptr);
     bool Move(FFactoryChaosJob& Job,const FTransform& Goal);
+    bool BeginRecovery(FFactoryChaosJob& Job,const FRobotControlFeedback& Feedback);
     void Sample();
     bool DriveCarriage(double Dt);
     int TestPhase=0;

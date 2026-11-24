@@ -176,6 +176,23 @@ void UFactoryChaosSimulation::Stop()
 void UFactoryChaosSimulation::Fault(const FString& Reason,const FFactoryChaosJob* Job)
 {
     if(Runtime()->RunState==EFactoryRunState::Fault&&!Failure.IsEmpty())return;
+    UE_LOG(LogTemp,Warning,TEXT("CHAOS_FAULT time=%.4f task=%s stage=%d stage_time=%.4f %s"),Clock,Job?*Job->Task.Id:TEXT("transport"),Job?Job->Stage:-1,Job?Job->Elapsed:PhaseTime,*Reason);
+    if(Job&&Job->Robot.IsValid())
+    {
+        TArray<double> Q,V;Job->Robot->ChaosPhysics->ReadState(Q,V);
+        for(int I=0;I<Q.Num();++I)UE_LOG(LogTemp,Warning,TEXT("CHAOS_FAULT_AXIS axis=%d actual_deg=%.4f target_deg=%.4f velocity_deg_s=%.4f demand_Nm=%.3f awake=%d contact=%s impulse_Ns=%s"),I,
+            FMath::RadiansToDegrees(Q[I]),Job->Robot->TargetAnglesDegrees.IsValidIndex(I)?Job->Robot->TargetAnglesDegrees[I]:0,
+            FMath::RadiansToDegrees(V[I]),Job->Robot->ChaosPhysics->TorqueNm[I],Job->Robot->ChaosPhysics->Links[I]->Body->IsAnyRigidBodyAwake(),
+            *Job->Robot->ChaosPhysics->Links[I]->LastContact,*Job->Robot->ChaosPhysics->Links[I]->LastImpulseNs.ToString());
+    }
+    if(Job)if(const auto* P=Parts.Find(Job->Task.PartId);P&&P->Rigid.IsValid())
+    {
+        auto* Grip=Cast<UFactoryPhysicsConstraint>(P->Grip);
+        if(Grip)Grip->ObserveIntegrity();
+        UE_LOG(LogTemp,Warning,TEXT("CHAOS_FAULT_PART id=%s mass_kg=%.3f grip=%d solver_break=%d anchor_cm=%.5f contact=%s impulse_Ns=%s speed_mps=%.4f"),
+            *P->Id,P->Rigid->MassKg,Grip!=nullptr,Grip?Grip->bSolverBroken:false,Grip?Grip->AnchorSeparationCm:0,
+            *P->Rigid->LastContact,*P->Rigid->LastImpulseNs.ToString(),P->SpeedMps);
+    }
     Stop();Failure=Reason;auto* R=Runtime();R->RunState=EFactoryRunState::Fault;
     R->Status=TEXT("Chaos 중단 · ")+Reason;
     FFactoryIssue I;I.Id=TEXT("chaos.failure");I.Summary=TEXT("물리 공정 중단");I.Detail=Reason;
@@ -189,13 +206,29 @@ bool UFactoryChaosSimulation::Move(FFactoryChaosJob& J,const FTransform& Goal)
     if(!J.bCommanded)
     {
         J.bCommanded=true;
-        const bool Accepted=(J.Stage==5||J.Stage==8)?J.Robot->CommandLinearTCPWorld(Goal):J.Robot->CommandTCPWorld(Goal);
+        const double PrecisionSpeed=5./FMath::Pow(2.,J.RecoveryAttempts);
+        const bool Accepted=(J.Stage==5||J.Stage==8||J.Stage==10)?J.Robot->CommandLinearTCPWorld(Goal,PrecisionSpeed):J.Robot->CommandTCPWorld(Goal);
         if(!Accepted){Fault(J.Task.Id+TEXT(" · 경로 계획 실패: ")+J.Robot->LastStatus,&J);return false;}
     }
     // A contact-limited pickup need not reach the unloaded joint target. The
     // pickup stage below instead requires actual TCP proximity and low speed.
     if(J.Stage==1)return !J.Robot->IsMotionPlanning();
     return J.Robot->IsAtJointTarget(J.Stage==4?.15:.5);
+}
+bool UFactoryChaosSimulation::BeginRecovery(FFactoryChaosJob& J,const FRobotControlFeedback& Feedback)
+{
+    if(!Feedback.bTrackingDeviation||(J.Stage!=5&&J.Stage!=8)||J.RecoveryAttempts>=2
+        ||Feedback.LateralErrorMm>5||Feedback.AngleErrorDegrees>2)return false;
+    auto* P=Parts.Find(J.Task.PartId);
+    if(!P||!P->Rigid.IsValid()||Clock-P->SampleTime>MaxSampleAge||P->SpeedMps>.5
+        ||P->Rigid->LastImpulseNs.Size()>10)return false;
+    if(UFactoryPhysicsConstraint::Broken(J.Stage==5?P->Grip:P->Mount))return false;
+    for(auto B:J.Robot->ChaosPhysics->Links)if(!B->HasFiniteState()||B->LastImpulseNs.Size()>10)return false;
+    J.ResumeStage=J.Stage;++J.RecoveryAttempts;J.Stage=9;J.Elapsed=J.Stable=0;J.bCommanded=false;
+    // Halt is a finite motor hold at observed angles, never a velocity reset.
+    J.Robot->Halt();J.Robot->bMotionBlocked=false;
+    UE_LOG(LogTemp,Display,TEXT("CHAOS_RECOVERY task=%s attempt=%d from_stage=%d error_mm=%.3f angle_deg=%.3f"),*J.Task.Id,J.RecoveryAttempts,J.ResumeStage,Feedback.LateralErrorMm,Feedback.AngleErrorDegrees);
+    return true;
 }
 void UFactoryChaosSimulation::Sample()
 {
@@ -229,7 +262,7 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
 {
     auto* P=Parts.Find(J.Task.PartId);
     if(!P||!P->Rigid.IsValid()||!J.Robot.IsValid()){Fault(TEXT("작업/부품/로봇 연결 소실"),&J);return;}
-    J.Robot->SetMotionPart(P->Rigid->Visual.Get(),J.Stage>=2&&J.Stage<=6);
+    J.Robot->SetMotionPart(P->Rigid->Visual.Get(),(J.Stage>=2&&J.Stage<=6)||(J.Stage>=9&&J.ResumeStage==5));
     J.Elapsed+=Dt;
     if(P->SampleTime<0||Clock-P->SampleTime>MaxSampleAge){if(J.Elapsed>MaxSampleAge)Fault(TEXT("부품 자세 센서 미수신/만료"),&J);return;}
     if(J.Elapsed>60){Fault(J.Task.Id+TEXT(" · 실제 동작 수렴 시간 초과"),&J);return;}
@@ -238,6 +271,27 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
     auto Next=[&](){++J.Stage;J.Elapsed=J.Stable=0;J.bCommanded=false;};
     FTransform Goal=P->TCPInPart*P->Measured;
     FVector Out=MeasuredVehicle.TransformVectorNoScale(FVector(0,J.Task.Id.EndsWith(TEXT("fl"))||J.Task.Id.EndsWith(TEXT("rl"))?-1:1,0));
+    if(J.Stage>=9)
+    {
+        if(UFactoryPhysicsConstraint::Broken(J.ResumeStage==5?P->Grip:P->Mount))
+        {Fault(TEXT("복구 중 부품 연결 소실 · 재시도 금지"),&J);return;}
+        if(J.Stage==9)
+        {
+            auto* Tool=J.Robot->ChaosPhysics->ToolBody();
+            const auto Actual=J.Robot->GetTCPWorld();
+            const bool Settled=Tool->GetPhysicsLinearVelocityAtPoint(Actual.GetLocation()).Size()<.2
+                &&Tool->GetPhysicsAngularVelocityInRadians().Size()<.01&&P->SpeedMps<.02;
+            J.Stable=Settled?J.Stable+Dt:0;
+            if(J.Stable>=.5)
+            {J.RecoveryTarget=Actual;J.RecoveryTarget.AddToTranslation(Out*10);J.Stage=10;J.Elapsed=J.Stable=0;J.bCommanded=false;}
+            else if(J.Elapsed>4)Fault(TEXT("흔들림 감쇠 실패 · 재시도 중단"),&J);
+        }
+        else if(Move(J,J.RecoveryTarget))
+        {
+            J.Robot->Halt();J.Stage=J.ResumeStage==5?4:8;J.ResumeStage=-1;J.Elapsed=J.Stable=0;J.bCommanded=false;
+        }
+        return;
+    }
     if(J.Stage==0){Goal.AddToTranslation(Out*25+FVector(0,0,20));if(Move(J,Goal))Next();}
     else if(J.Stage==1)
     {
@@ -269,7 +323,20 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
             if(J.Stage==3)Goal.AddToTranslation(Out*55+FVector(0,0,20));
             if(J.Stage==4)Goal.AddToTranslation(Out*25);
         }
-        if(Move(J,Goal))Next();
+        if(Move(J,Goal))
+        {
+            if(J.Stage==4)
+            {
+                const FTransform Actual=J.Robot->GetTCPWorld();
+                auto* Tool=J.Robot->ChaosPhysics->ToolBody();
+                const bool Aligned=FVector::Distance(Actual.GetLocation(),Goal.GetLocation())<.1
+                    &&Actual.GetRotation().AngularDistance(Goal.GetRotation())<FMath::DegreesToRadians(.25)
+                    &&Tool->GetPhysicsLinearVelocityAtPoint(Actual.GetLocation()).Size()<.2
+                    &&Tool->GetPhysicsAngularVelocityInRadians().Size()<.05;
+                J.Stable=Aligned?J.Stable+Dt:0;if(J.Stable<.3)return;
+            }
+            Next();
+        }
     }
     else if(J.Stage==6)
     {
@@ -282,13 +349,23 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
         P->Mount=AFactoryPhysicsBody::Connect(GetOwner(),P->Rigid->Body,Vehicle->Body,Mount,50000,5000);
         if(!P->Mount){Fault(TEXT("체결 구속 생성 실패"),&J);return;}
         P->Rigid->Body->SetCollisionObjectType(ECC_GameTraceChannel2);P->Rigid->Body->SetCollisionResponseToChannel(ECC_GameTraceChannel2,ECR_Ignore);
-        AFactoryPhysicsBody::Release(P->Grip);J.Robot->ChaosPhysics->SetPayload(nullptr,0);Next();
+        AFactoryPhysicsBody::Release(P->Grip);J.Robot->ChaosPhysics->SetPayload(nullptr,0);
+        // Insertion has physically completed. Hold the measured unloaded joint
+        // pose during retention inspection; do not reuse its old path corridor.
+        J.Robot->Halt();Next();
     }
     else if(J.Stage==7)
     {
         if(UFactoryPhysicsConstraint::Broken(P->Mount)){Fault(TEXT("체결 후 연결 소실"),&J);return;}
         const double Error=FVector::Distance(P->Measured.GetLocation(),Mount.GetLocation())*10;
         if(Error>5||P->Measured.GetRotation().AngularDistance(Mount.GetRotation())>FMath::DegreesToRadians(1.)||P->SpeedMps>.02){J.Stable=0;if(J.Elapsed>2)Fault(TEXT("그리퍼 해제 후 장착 자세 유지 실패"),&J);return;}
+        auto* Tool=J.Robot->ChaosPhysics->ToolBody();
+        // Contact can prevent the unloaded joint target from being exact. This
+        // is a stability inspection, so use actual tool speed rather than
+        // forcing an unreachable angle while the tool still touches the wheel.
+        if(Tool->GetPhysicsLinearVelocityAtPoint(J.Robot->GetTCPWorld().GetLocation()).Size()>.2
+            ||Tool->GetPhysicsAngularVelocityInRadians().Size()>.01)
+        {J.Stable=0;if(J.Elapsed>6)Fault(TEXT("하중 해제 후 툴 안정화 실패"),&J);return;}
         J.Stable+=Dt;if(J.Stable>.5){P->bMounted=true;Next();}
     }
     else if(J.Stage==8)
@@ -337,7 +414,16 @@ void UFactoryChaosSimulation::TickComponent(float Dt,ELevelTick Type,FActorCompo
         {
             if((Phase==1)!=(J.Task.PartType==TEXT("wheel"))||J.bComplete)continue;
             Done=false;if(Busy.Contains(J.Robot.Get()))continue;Busy.Add(J.Robot.Get());
-            if(!J.Robot.IsValid()||!J.Robot->StepControl(Dt)){Fault(J.Task.Id+TEXT(" · 로봇 제어 실패 · ")+(J.Robot.IsValid()?J.Robot->LastStatus:TEXT("로봇 없음")),&J);return;}
+            // Inspect the physical connection first so a dropped part is not
+            // misreported as a mere tracking error when both happen together.
+            if(auto* P=Parts.Find(J.Task.PartId);P&&J.Stage>=2&&J.Stage<=6&&UFactoryPhysicsConstraint::Broken(P->Grip))
+            {Fault(TEXT("파지 연결 이상 · 부품 유지 실패"),&J);return;}
+            FRobotControlFeedback Feedback;
+            if(!J.Robot.IsValid()||!J.Robot->StepControlWithFeedback(Dt,Feedback))
+            {
+                if(J.Robot.IsValid()&&BeginRecovery(J,Feedback))continue;
+                Fault(J.Task.Id+TEXT(" · 로봇 제어 실패 · ")+(J.Robot.IsValid()?J.Robot->LastStatus:TEXT("로봇 없음")),&J);return;
+            }
             StepJob(J,Dt);if(!bRunning)return;
         }
         if(Done)
@@ -354,11 +440,11 @@ FString UFactoryChaosSimulation::Summary() const
 {
     FString Out=FString::Printf(TEXT("Chaos 강체 %d개 · 작업 %d/%d · %.2f초\n차체 구동력 %.0f N · 진공 차압 %.0f Pa\n"),BodyCount,CompletedTasks,Jobs.Num(),Clock,AppliedTransportForceN,ActualVacuumPressurePa);
     if(!Failure.IsEmpty())Out+=Failure+TEXT("\n");
-    const TCHAR* Stages[]={TEXT("공급 접근"),TEXT("파지 자세 확인"),TEXT("들어 올리기"),TEXT("장착 구역 운반"),TEXT("장착 전 정렬"),TEXT("직선 삽입"),TEXT("안착 검사"),TEXT("연결 유지 검사"),TEXT("툴 복귀")};
+    const TCHAR* Stages[]={TEXT("공급 접근"),TEXT("파지 자세 확인"),TEXT("들어 올리기"),TEXT("장착 구역 운반"),TEXT("장착 전 정렬"),TEXT("직선 삽입"),TEXT("안착 검사"),TEXT("연결 유지 검사"),TEXT("툴 복귀"),TEXT("흔들림 감쇠"),TEXT("복구 후퇴")};
     for(const auto& J:Jobs)
     {
         const auto* Spec=FactoryTasks::Find(J.Task.Id);
-        Out+=FString::Printf(TEXT("%s · %s · %s\n"),*Runtime()->ObjectName(J.Task.RobotId),Spec?*Spec->Label:*J.Task.Id,J.bComplete?TEXT("연결 유지 확인 완료"):Stages[FMath::Clamp(J.Stage,0,8)]);
+        Out+=FString::Printf(TEXT("%s · %s · %s · 복구 %d/2\n"),*Runtime()->ObjectName(J.Task.RobotId),Spec?*Spec->Label:*J.Task.Id,J.bComplete?TEXT("연결 유지 확인 완료"):Stages[FMath::Clamp(J.Stage,0,10)],J.RecoveryAttempts);
     }
     return Out+TEXT("\n체결은 유한 강도 구속 모델입니다. 볼트 축력·접착 경화·응력 품질은 미평가. 물성/충돌 형상은 가정값입니다.");
 }

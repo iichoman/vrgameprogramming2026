@@ -209,7 +209,11 @@ FTransform ARobotArm::GetTargetTCPWorld() const
 }
 
 bool ARobotArm::StepControl(double Dt)
+{FRobotControlFeedback Feedback;return StepControlWithFeedback(Dt,Feedback);}
+
+bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedback)
 {
+    Feedback={};
 	if (!bInitialized || !FMath::IsFinite(Dt) || Dt<=0 || Dt>0.1
 		|| !FMath::IsFinite(Kp) || !FMath::IsFinite(Ki) || !FMath::IsFinite(Kd) || Kp<0 || Ki<0 || Kd<0
 		|| !FMath::IsFinite(MotorResponseSeconds) || MotorResponseSeconds<=0) return false;
@@ -233,8 +237,14 @@ bool ARobotArm::StepControl(double Dt)
     {
         if(!ActiveTrajectory.InCorridor(GetTCPWorld()))
         {
+            const FTransform Actual=GetTCPWorld();
+            const double ErrorMm=10*FVector::Distance(Actual.GetLocation(),FMath::ClosestPointOnSegment(Actual.GetLocation(),ActiveTrajectory.StartTCP.GetLocation(),ActiveTrajectory.GoalTCP.GetLocation()));
+            const double ErrorDegrees=FMath::RadiansToDegrees(Actual.GetRotation().AngularDistance(ActiveTrajectory.GoalTCP.GetRotation()));
+            Feedback.bTrackingDeviation=true;Feedback.LateralErrorMm=ErrorMm;Feedback.AngleErrorDegrees=ErrorDegrees;
+            const FString Detail=FString::Printf(TEXT("실제 TCP 직선 이동 이탈 · %.2f mm / %.3f도 (허용 2 mm / 0.5도)"),ErrorMm,ErrorDegrees);
+            UE_LOG(LogTemp,Warning,TEXT("MOTION_PHYSICS_STOP %s elapsed=%.4f duration=%.4f actual=%s start=%s goal=%s %s"),*GetName(),SegmentElapsed,SegmentDuration,*Actual.ToString(),*ActiveTrajectory.StartTCP.ToString(),*ActiveTrajectory.GoalTCP.ToString(),*Detail);
             Halt();bMotionBlocked=true;
-            LastStatus=TEXT("실제 TCP가 삽입 직선/각도 허용 오차를 벗어남 · 구동 정지");
+            LastStatus=Detail+TEXT(" · 구동 정지");
             return false;
         }
         ChaosPhysics->SetReference(Reference,Feed);

@@ -34,6 +34,10 @@ FBox AFactoryPhysicsBody::VisibleBounds(USceneComponent* Root)
 }
 void AFactoryPhysicsBody::ConfigureBox(const FTransform& Pose,FVector Extent,double Mass,bool Simulate)
 {
+    // UE 5.8 ignores per-body counts unless this override is enabled.
+    // Configure at runtime too, so Live Coding does not depend on an old CDO.
+    Body->BodyInstance.SetOverrideIterationCounts(true);
+    Body->BodyInstance.SetProjectionSolverIterationCount(0);
     Body->SetSimulatePhysics(false);SetActorTransform(Pose,false,nullptr,ETeleportType::TeleportPhysics);
     Body->SetBoxExtent(Extent.ComponentMax(FVector(.5)));MassKg=Mass;
     Material=NewObject<UPhysicalMaterial>(this);Material->Friction=.65f;Material->Restitution=.05f;
@@ -53,9 +57,17 @@ bool AFactoryPhysicsBody::Configure(USceneComponent* Root,const FString& Id,doub
         CastChecked<UFactoryCollisionShape>(Body)->UseWheelCylinder(Bounds.GetExtent(),Id.EndsWith(TEXT("fl"))||Id.EndsWith(TEXT("rl"))?-1:1);
         Body->SetMassOverrideInKg(NAME_None,Mass,true);
     }
-    if(Id.Contains(TEXT("Bumper_"))||Id.Contains(TEXT("RunningGear_"))||Id.Contains(TEXT("Cockpit"))||Id.Contains(TEXT("_Review")))
+    // A full rear-seat box fills the empty lower corners beside the wheel
+    // arches. Preserve the CAD surface there so a wheel does not hit a phantom
+    // bench volume; the seat remains a collidable, massive installed module.
+    if(Id.Contains(TEXT("Bumper_"))||Id.Contains(TEXT("RunningGear_"))||Id.Contains(TEXT("Cockpit"))||Id.Contains(TEXT("_Review"))||Id==TEXT("module:Seat_Rear")||Id==TEXT("module:ExhaustSystem"))
     {
-        if(!CastChecked<UFactoryCollisionShape>(Body)->UseSurfaceSections(Root,Bounds))return false;
+        // Wheel/hub interfaces need X subdivision too: a Y/Z-only hull spans
+        // front/back of the running gear and fills the empty wheel arch.
+        const bool DetailedInterface=Id.Contains(TEXT("RunningGear_"))||Id==TEXT("module:ExhaustSystem");
+        // These closed CAD interfaces already define their physical surfaces;
+        // a 1.5 mm outward skin artificially closes their assembly clearance.
+        if(!CastChecked<UFactoryCollisionShape>(Body)->UseSurfaceSections(Root,Bounds,DetailedInterface?4.:8.,DetailedInterface,DetailedInterface?.01:.15))return false;
         Body->SetMassOverrideInKg(NAME_None,Mass,true);
     }
     return true;

@@ -11,6 +11,8 @@
 #include "Serialization/JsonSerializer.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 
@@ -24,10 +26,42 @@ bool UFactoryChaosSimulation::TickCycleCheck()
         return true;
     }
     if(TestPhase==99)return true;
-    if(R->RunState==EFactoryRunState::Complete||R->RunState==EFactoryRunState::Fault||Clock>400)
+    const bool WheelsOnly=FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosWheelsOnly"));
+    const bool RecoveryTest=FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosRecoveryTest"));
+    const bool BreakTest=FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosBreakGripTest"));
+    for(auto& J:Jobs)if(J.Task.Id==TEXT("wheel_fr")&&bRunning)
     {
-        const bool OK=R->RunState==EFactoryRunState::Complete&&CompletedTasks==Jobs.Num()&&Jobs.Num()>0;
+        auto* P=Parts.Find(J.Task.PartId);
+        if(P&&P->Grip&&J.Stage==5&&J.bCommanded&&J.Elapsed>.5&&!J.Robot->IsMotionPlanning()&&!TestValues.Contains(TEXT("injected")))
+        {
+            if(RecoveryTest)
+            {
+                // A real external impulse, never a position/velocity overwrite.
+                P->Rigid->Body->AddImpulse(FVector(0,0,800)); // 8 N.s
+                TestValues.Add(TEXT("injected"),1);
+                TestValues.Add(TEXT("injection_time"),Clock);
+                TestValues.Add(TEXT("recoveries_before_injection"),J.RecoveryAttempts);
+            }
+            else if(BreakTest)
+            {P->Grip->BreakConstraint();TestValues.Add(TEXT("injected"),1);}
+        }
+    }
+    int WheelCount=0,WheelDone=0,RecoveryCount=0,RightFrontRecoveryCount=0;
+    for(const auto& J:Jobs){if(J.Task.PartType==TEXT("wheel")){++WheelCount;WheelDone+=J.bComplete?1:0;}RecoveryCount+=J.RecoveryAttempts;if(J.Task.Id==TEXT("wheel_fr"))RightFrontRecoveryCount=J.RecoveryAttempts;}
+    // A later, unrelated retry must not make the impulse test pass.
+    if(RecoveryTest&&TestValues.Contains(TEXT("injected"))&&Clock-TestValues[TEXT("injection_time")]<=2
+        &&RightFrontRecoveryCount>TestValues[TEXT("recoveries_before_injection")])TestValues.Add(TEXT("impulse_triggered_recovery"),1);
+    const bool WheelsFinished=WheelsOnly&&WheelCount==4&&WheelDone==4;
+    if(R->RunState==EFactoryRunState::Complete||R->RunState==EFactoryRunState::Fault||WheelsFinished||Clock>400)
+    {
+        bool OK=(R->RunState==EFactoryRunState::Complete&&CompletedTasks==Jobs.Num()&&Jobs.Num()>0)||(WheelsFinished&&R->RunState!=EFactoryRunState::Fault);
+        if(RecoveryTest)OK&=TestValues.Contains(TEXT("injected"))&&TestValues.Contains(TEXT("impulse_triggered_recovery"));
+        if(BreakTest)OK=TestValues.Contains(TEXT("injected"))&&R->RunState==EFactoryRunState::Fault&&Failure.Contains(TEXT("파지 연결"))&&RecoveryCount==0&&CompletedTasks==0;
         auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),OK);Report->SetStringField(TEXT("status"),R->Status);
+        Report->SetStringField(TEXT("test_case"),BreakTest?TEXT("broken_grip_must_stop"):RecoveryTest?TEXT("physical_impulse_recovery"):WheelsOnly?TEXT("four_wheels"):TEXT("full_cycle"));
+        Report->SetNumberField(TEXT("wheel_tasks_completed"),WheelDone);Report->SetNumberField(TEXT("recovery_attempts"),RecoveryCount);
+        Report->SetBoolField(TEXT("fault_injected"),TestValues.Contains(TEXT("injected")));
+        Report->SetBoolField(TEXT("impulse_triggered_recovery"),TestValues.Contains(TEXT("impulse_triggered_recovery")));
         Report->SetStringField(TEXT("summary"),Summary());Report->SetNumberField(TEXT("seconds"),Clock);
         TArray<TSharedPtr<FJsonValue>> RobotRows;
         for(auto Robot:Robots)if(Robot.IsValid())
@@ -42,6 +76,15 @@ bool UFactoryChaosSimulation::TickCycleCheck()
             O->SetStringField(TEXT("tool_impulse_Ns"),Robot->ChaosPhysics->Links.Last()->LastImpulseNs.ToString());
         }
         Report->SetArrayField(TEXT("robots"),RobotRows);
+        TArray<TSharedPtr<FJsonValue>> JobRows;
+        for(const auto& J:Jobs)
+        {
+            auto O=MakeShared<FJsonObject>();O->SetStringField(TEXT("task"),J.Task.Id);
+            O->SetNumberField(TEXT("stage"),J.Stage);O->SetNumberField(TEXT("elapsed"),J.Elapsed);
+            O->SetBoolField(TEXT("complete"),J.bComplete);O->SetNumberField(TEXT("recovery_attempts"),J.RecoveryAttempts);
+            JobRows.Add(MakeShared<FJsonValueObject>(O));
+        }
+        Report->SetArrayField(TEXT("jobs"),JobRows);
         TArray<TSharedPtr<FJsonValue>> Rows;
         for(const auto& P:Parts)
         {
@@ -86,6 +129,10 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         bool Dynamic=true;for(auto B:Bodies)Dynamic&=B.IsValid()&&B->Body->IsSimulatingPhysics();
         for(auto Robot:Robots)Dynamic&=Robot.IsValid()&&Robot->ChaosPhysics->Active();
         Check(TEXT("vehicle_parts_and_robot_links_simulate"),Dynamic);
+        bool Iterations=true;
+        for(auto B:Bodies)Iterations&=B.IsValid()&&B->Body->BodyInstance.GetPositionSolverIterationCount()>=16&&B->Body->BodyInstance.GetVelocitySolverIterationCount()>=8;
+        for(auto Robot:Robots)for(auto B:Robot->ChaosPhysics->Links)Iterations&=B->Body->BodyInstance.GetPositionSolverIterationCount()==32&&B->Body->BodyInstance.GetProjectionSolverIterationCount()==0;
+        Check(TEXT("per_body_solver_iteration_overrides_are_enabled"),Iterations);
         const auto& Part=Parts[TEXT("part_wheel_fl")];
         FTransform Distant=Part.Rigid->VisualPose();Distant.AddToTranslation(FVector(0,0,100));
         Check(TEXT("distant_contact_cannot_create_grip"),!Part.Rigid->InCaptureRegion(FTransform::Identity,Distant,1,3));
@@ -155,10 +202,15 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         const double SampleBefore=LastSample;bPublishMeasurements=false;Sample();
         Check(TEXT("sensor_dropout_does_not_refresh_timestamp"),LastSample==SampleBefore);
         TestPhase=3;TestTime=0;Stop();
+        TestValues.Add(TEXT("motor_scale_before_power_loss"),Robots[0]->TorqueLimitScale);
+        Robots[0]->TorqueLimitScale=0;
     }
     else if(TestPhase==3&&TestTime>=1)
     {
         Check(TEXT("stop_keeps_gravity_and_bodies_active"),Vehicle->Body->IsSimulatingPhysics()&&TestBodies[2]->Body->GetPhysicsLinearVelocity().Z<0);
+        bool NoMotorTorque=true;for(double Torque:Robots[0]->ChaosPhysics->TorqueNm)NoMotorTorque&=FMath::IsNearlyZero(Torque);
+        Check(TEXT("zero_motor_capacity_disables_drive_not_unlimited_force"),NoMotorTorque&&Robots[0]->ChaosPhysics->ToolBody()->IsSimulatingPhysics());
+        Robots[0]->TorqueLimitScale=TestValues[TEXT("motor_scale_before_power_loss")];
         const int Before=Bodies.Num();Clear();
         Check(TEXT("reset_releases_all_managed_bodies"),Before>0&&Bodies.IsEmpty()&&Parts.IsEmpty()&&Robots.IsEmpty());
         bPublishMeasurements=true;Runtime()->ResetCycle();
