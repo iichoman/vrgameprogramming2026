@@ -47,6 +47,8 @@ int32 AFactoryRuntime::WheelCloseupActiveIndex() const
     if(!IsValid(Cell))return INDEX_NONE;
     if(Cell->bLaserScanFrontLeftHub)
     {
+        const FWheelLane* Left=Cell->LaneForWheel(0);
+        if(Left&&(Left->Stage==EWheelStage::ScanDock||Left->Stage==EWheelStage::ScanPreMount||Left->Stage==EWheelStage::ScanFinal))return 0;
         double Latest=-1;
         for(const FWheelHubScanReading* Reading:{&Cell->FrontLeftDockScan,&Cell->FrontLeftPreMountScan,&Cell->FrontLeftFinalWheelScan})
             Latest=FMath::Max(Latest,Reading->MeasuredAt);
@@ -87,8 +89,8 @@ FString AFactoryRuntime::WheelCloseupStatus() const
         {
             const TCHAR* ScanNames[]={TEXT("차량 도착 허브"),TEXT("장착 직전 허브"),TEXT("장착 후 휠")};
             const int32 Step=WheelCloseupScanStep();
-            Result+=FString::Printf(TEXT("\n빨간 레이저 훑기 %d/3 · %s · 기록된 검사 광선 재생"),
-                Step+1,ScanNames[FMath::Clamp(Step,0,2)]);
+            Result+=FString::Printf(TEXT("\n빨간 레이저 훑기 %d/3 · %s · 광선 %d/5 측정 중"),
+                Step+1,ScanNames[FMath::Clamp(Step,0,2)],Cell->ScanRayIndex);
         }
         Result+=TEXT("\n")+Cell->GetLaserInspectionSummary();
     }
@@ -105,13 +107,19 @@ float AFactoryRuntime::WheelCloseupScanProgress() const
     for(const FWheelHubScanReading* Reading:{&Cell->FrontLeftDockScan,&Cell->FrontLeftPreMountScan,&Cell->FrontLeftFinalWheelScan})
         Latest=FMath::Max(Latest,Reading->MeasuredAt);
     const double Age=Cell->SimulationTimeSeconds-Latest;
-    return Latest>=0&&Age>=0&&Age<4.0?FMath::Clamp(float(Age/4.0),0.f,1.f):-1.f;
+    const FWheelLane* Lane=Cell->LaneForWheel(0);
+    if(Lane&&(Lane->Stage==EWheelStage::ScanDock||Lane->Stage==EWheelStage::ScanPreMount||Lane->Stage==EWheelStage::ScanFinal))
+        return float(Cell->ScanRayIndex+Cell->ScanRayElapsed/.2)/5.f;
+    return -1.f;
 }
 
 int32 AFactoryRuntime::WheelCloseupScanStep() const
 {
     const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
     if(!IsValid(Cell))return 0;
+    const FWheelLane* Lane=Cell->LaneForWheel(0);
+    if(Lane&&Lane->Stage==EWheelStage::ScanFinal)return 2;
+    if(Lane&&Lane->Stage==EWheelStage::ScanPreMount)return 1;
     if(Cell->FrontLeftFinalWheelScan.MeasuredAt>=0&&Cell->FrontLeftFinalWheelScan.MeasuredAt>=Cell->FrontLeftPreMountScan.MeasuredAt)
         return 2;
     if(Cell->FrontLeftPreMountScan.MeasuredAt>=0&&Cell->FrontLeftPreMountScan.MeasuredAt>=Cell->FrontLeftDockScan.MeasuredAt)
@@ -169,7 +177,8 @@ void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
     const FWheelLane* Lane=Cell->LaneForWheel(Index);
     const bool bWatchingHubScan=Index==0&&Cell->bLaserScanFrontLeftHub&&Lane
         &&(Lane->Stage==EWheelStage::Idle||Lane->Stage==EWheelStage::ApproachPickup
-            ||Lane->Stage==EWheelStage::RecheckHub);
+            ||Lane->Stage==EWheelStage::RecheckHub||Lane->Stage==EWheelStage::ScanDock
+            ||Lane->Stage==EWheelStage::ScanPreMount);
     const FVector Focus=bWatchingHubScan?Hub:(FVector::Distance(Wheel,Hub)<100?(Wheel+Hub)*.5:Wheel);
     const FQuat BodyRotation=IsValid(Cell->Assembly)?Cell->Assembly->GetBodyFrame()->GetComponentQuat():FQuat::Identity;
     const double Side=Index<2?-1.:1.;

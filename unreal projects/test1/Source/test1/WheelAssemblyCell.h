@@ -111,7 +111,7 @@ enum class EWheelControlMode : uint8 { Basic, IndependentVerification };
 UENUM(BlueprintType)
 enum class EWheelOutcome : uint8 { NotEvaluated, Pass, QualityFail, Blocked, Stopped };
 UENUM(BlueprintType)
-enum class EWheelStage : uint8 { Idle, ApproachPickup, Grip, Lift, Transfer, RecheckHub, ApproachMount, Align, Fasten, Release, Retract, Reposition, WaitSupply, WaitPose, Complete, Fault, Stopped };
+enum class EWheelStage : uint8 { Idle, ApproachPickup, Grip, Lift, Transfer, RecheckHub, ApproachMount, Align, Fasten, Release, Retract, Reposition, WaitSupply, WaitPose, Complete, Fault, Stopped, ScanDock, ScanPreMount, ScanFinal };
 
 // A read-only assessment boundary. Geometric demo checks are never promoted to physical quality.
 enum class EWheelControlAssessment : uint8 { Waiting, Running, Completed, Failed };
@@ -375,6 +375,13 @@ public:
 	UFUNCTION() FTransform GetMountWorld(int32 Index) const;
 	FTransform GetMountTargetWorld(int32 Index) const;
 	bool ScanFrontLeftHub(bool bScanWheel=false);
+	void StartProgressiveScan(EWheelStage Stage);
+	void AdvanceProgressiveScan(double Dt);
+	int32 ScanRayIndex=0;
+	double ScanRayElapsed=0;
+	FVector ScanNominalCenter=FVector::ZeroVector;
+	TArray<FVector> ScanCenterSamples;
+	bool bDockScanReady=false,bPreMountScanReady=false,bFinalScanReady=false;
 	bool ScanFrontLeftHubOnce(bool bScanWheel);
 	int32 LaserTransientBlocksRemaining = 0;
 	FVector DroppedWheelOmega=FVector::ZeroVector;
