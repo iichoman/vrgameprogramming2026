@@ -1694,7 +1694,7 @@ void AWheelAssemblyCell::Tick(float DeltaSeconds)
 
 	if(bShowSensorVisualization&&GetWorld()&&(GetWorld()->WorldType==EWorldType::PIE||GetWorld()->WorldType==EWorldType::Game))
 	{
-		// Visualize the wheel-sized scan coverage; the five narrow proxy hits still determine the verdict.
+		// One narrow scan line crosses the wheel-sized area while five samples are acquired in sequence.
 		const FWheelHubScanReading* Latest=nullptr;
 		const bool bScanning=Lanes[0].Stage==EWheelStage::ScanDock||Lanes[0].Stage==EWheelStage::ScanPreMount||Lanes[0].Stage==EWheelStage::ScanFinal;
 		if(bScanning)Latest=Lanes[0].Stage==EWheelStage::ScanFinal?&FrontLeftFinalWheelScan:&FrontLeftHubScan;
@@ -1709,24 +1709,19 @@ void AWheelAssemblyCell::Tick(float DeltaSeconds)
 				const FVector SideAxis=BodyAtStart.TransformVectorNoScale(FVector(0,-1,0));
 				const FVector XAxis=BodyAtStart.TransformVectorNoScale(FVector(1,0,0));
 				const FVector ZAxis=BodyAtStart.TransformVectorNoScale(FVector(0,0,1));
-				for(int32 Trail=0;Trail<5;++Trail)
+				FVector Previous=FVector::ZeroVector;
+				bool bPrevious=false;
+				for(int32 Row=0;Row<=48;++Row)
 				{
-					FVector Previous=FVector::ZeroVector;
-					bool bPrevious=false;
-					for(int32 Row=0;Row<=48;++Row)
+					const double Height=-32.0+64.0*Row/48.0;
+					const double Across=-32.0+64.0*Sweep;
+					if(Across*Across+Height*Height<=33.0*33.0)
 					{
-						const double Height=-32.0+64.0*Row/48.0;
-						const double Wave=.8*FMath::Sin(Row*.35+SimulationTimeSeconds*6);
-						const double Across=-32.0+64.0*Sweep-Trail*2.2+Wave;
-						if(Across*Across+Height*Height<=33.0*33.0)
-						{
-							const FVector Point=ScanNominalCenter+XAxis*Across+ZAxis*Height+SideAxis*10;
-							if(bPrevious)DrawDebugLine(GetWorld(),Previous,Point,
-								Trail==0?FColor::Red:FColor(150,25,25),false,0.f,SDPG_Foreground,.7f);
-							Previous=Point;bPrevious=true;
-						}
-						else bPrevious=false;
+						const FVector Point=ScanNominalCenter+XAxis*Across+ZAxis*Height+SideAxis*10;
+						if(bPrevious)DrawDebugLine(GetWorld(),Previous,Point,FColor::Red,false,0.f,SDPG_Foreground,.7f);
+						Previous=Point;bPrevious=true;
 					}
+					else bPrevious=false;
 				}
 			}
 		}
