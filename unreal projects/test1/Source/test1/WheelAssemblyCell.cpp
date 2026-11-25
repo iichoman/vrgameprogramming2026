@@ -389,9 +389,9 @@ void AWheelAssemblyCell::AdvanceProgressiveScan(double Dt)
     const bool bFinal=Stage==EWheelStage::ScanFinal;
     FWheelHubScanReading& Reading=bFinal?FrontLeftFinalWheelScan:FrontLeftHubScan;
     ScanRayElapsed+=Dt;
-    if(ScanRayElapsed<.2)return;
+    if(ScanRayElapsed<.4)return;
     ScanRayElapsed=0;
-    const FVector2D Offsets[]={{-3,-3},{-1.5,-1.5},{0,0},{1.5,1.5},{3,3}};
+    const FVector2D Offsets[]={{-3,0},{-1.5,0},{0,0},{1.5,0},{3,0}};
     const FVector2D Offset=Offsets[ScanRayIndex];
     const FVector Origin=Reading.ScanOriginWorld;
     const FVector Direction=(ScanNominalCenter+FVector(Offset.X,0,Offset.Y)-Origin).GetSafeNormal();
@@ -1694,7 +1694,7 @@ void AWheelAssemblyCell::Tick(float DeltaSeconds)
 
 	if(bShowSensorVisualization&&GetWorld()&&(GetWorld()->WorldType==EWorldType::PIE||GetWorld()->WorldType==EWorldType::Game))
 	{
-		// Show only rays already sampled by the running scan.
+		// Draw a moving, narrow scan curtain on the same collision proxy used by the samples.
 		const FWheelHubScanReading* Latest=nullptr;
 		const bool bScanning=Lanes[0].Stage==EWheelStage::ScanDock||Lanes[0].Stage==EWheelStage::ScanPreMount||Lanes[0].Stage==EWheelStage::ScanFinal;
 		if(bScanning)Latest=Lanes[0].Stage==EWheelStage::ScanFinal?&FrontLeftFinalWheelScan:&FrontLeftHubScan;
@@ -1703,19 +1703,36 @@ void AWheelAssemblyCell::Tick(float DeltaSeconds)
 				&&(!Latest||Candidate->MeasuredAt>=Latest->MeasuredAt))Latest=Candidate;
 		if(bLaserScanFrontLeftHub&&Latest)
 		{
-			const double Age=SimulationTimeSeconds-Latest->MeasuredAt;
-			if(bScanning&&Latest->RayEndsWorld.Num()>0)
+			if(bScanning)
 			{
-				const int32 ActiveRay=Latest->RayEndsWorld.Num()-1;
-				for(int32 Ray=0;Ray<=ActiveRay;++Ray)
+				const double Sweep=FMath::Clamp((ScanRayIndex+ScanRayElapsed/.4)/5.0,0.0,1.0);
+				const FVector SideAxis=BodyAtStart.TransformVectorNoScale(FVector(0,-1,0));
+				const FVector XAxis=BodyAtStart.TransformVectorNoScale(FVector(1,0,0));
+				const FVector ZAxis=BodyAtStart.TransformVectorNoScale(FVector(0,0,1));
+				for(int32 Trail=0;Trail<4;++Trail)
 				{
-					const FColor Color=Ray==ActiveRay?FColor::Red:FColor(120,20,20);
-					DrawDebugLine(GetWorld(),Latest->ScanOriginWorld,Latest->RayEndsWorld[Ray],Color,false,0.f,SDPG_Foreground,Ray==ActiveRay?6.f:2.f);
-					if(Ray==ActiveRay)DrawDebugPoint(GetWorld(),Latest->RayEndsWorld[Ray],8.f,FColor::Yellow,false,0.f,SDPG_Foreground);
+					FVector Previous=FVector::ZeroVector;
+					bool bPrevious=false;
+					for(int32 Row=0;Row<=16;++Row)
+					{
+						const double Height=-7.0+14.0*Row/16.0;
+						const double Wave=.45*FMath::Sin(Row*.8+SimulationTimeSeconds*8);
+						const double Across=-6.0+12.0*Sweep-Trail*.55+Wave;
+						const FVector Aim=ScanNominalCenter+XAxis*Across+ZAxis*Height;
+						const FVector Start=Aim+SideAxis*45;
+						FHitResult Surface;
+						const bool bSurface=FrontLeftHubProxy->LineTraceComponent(Surface,Start,Aim-SideAxis*25,
+							FCollisionQueryParams(SCENE_QUERY_STAT(HubLaserVisual),false));
+						if(bSurface)
+						{
+							const FVector Point=Surface.ImpactPoint+SideAxis*.3;
+							if(bPrevious)DrawDebugLine(GetWorld(),Previous,Point,
+								Trail==0?FColor::Red:FColor(180,35,35),false,0.f,SDPG_Foreground,Trail==0?2.5f:1.f);
+							Previous=Point;bPrevious=true;
+						}
+						else bPrevious=false;
+					}
 				}
-				DrawDebugString(GetWorld(),Latest->ScanOriginWorld+FVector(0,0,18),
-					FString::Printf(TEXT("LASER SAMPLE %d/5"),ActiveRay+1),
-					nullptr,FColor::Red,0.f,false,1.f);
 			}
 		}
 		if(bDemoChassisShiftApplied && FrontLeftDockScan.bValid && FrontLeftHubScan.bValid)
