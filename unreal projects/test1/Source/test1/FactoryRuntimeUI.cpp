@@ -43,7 +43,7 @@ public:
         SLATE_ARGUMENT(AFactoryRuntime*, Runtime)
     SLATE_END_ARGS()
 
-    void Construct(const FArguments& Args) { Brush=Args._Image; Runtime=Args._Runtime; }
+    void Construct(const FArguments& Args) { Brush=Args._Image; Runtime=Args._Runtime; ForceVolatile(true); }
     virtual FVector2D ComputeDesiredSize(float) const override
     { return Brush?Brush->ImageSize:FVector2D::ZeroVector; }
     virtual int32 OnPaint(const FPaintArgs&,const FGeometry& Geometry,const FSlateRect&,
@@ -51,7 +51,37 @@ public:
     {
         if(Brush)FSlateDrawElement::MakeBox(Elements,Layer,Geometry.ToPaintGeometry(),Brush,
             ESlateDrawEffect::IgnoreTextureAlpha,Style.GetColorAndOpacityTint());
-        return Layer;
+        FVector2D Center,Across,Up;int32 Samples=0;
+        if(Runtime&&Runtime->WheelCloseupScanFrame(Center,Across,Up,Samples))
+        {
+            const FVector2f Size(Geometry.GetLocalSize());
+            auto Pixel=[&](const FVector2D& P){return FVector2f(P.X*Size.X,P.Y*Size.Y);};
+            const float Progress=FMath::Clamp(Runtime->WheelCloseupScanProgress(),0.f,1.f);
+            const double ScanX=-.96+1.92*Progress;
+            const double HalfHeight=FMath::Sqrt(FMath::Max(0.,1.-ScanX*ScanX));
+            TArray<FVector2f> Outline;
+            for(int32 I=0;I<=64;++I)
+            {
+                const double Angle=2*PI*I/64;
+                Outline.Add(Pixel(Center+Across*FMath::Cos(Angle)+Up*FMath::Sin(Angle)));
+            }
+            FSlateDrawElement::MakeLines(Elements,Layer+1,Geometry.ToPaintGeometry(),MoveTemp(Outline),
+                ESlateDrawEffect::None,FLinearColor(1.f,.12f,.12f,.48f),true,1.f);
+            TArray<FVector2f> Beam={Pixel(Center+Across*ScanX-Up*HalfHeight),
+                Pixel(Center+Across*ScanX+Up*HalfHeight)};
+            FSlateDrawElement::MakeLines(Elements,Layer+2,Geometry.ToPaintGeometry(),Beam,
+                ESlateDrawEffect::None,FLinearColor(1.f,.08f,.08f,.22f),true,7.f);
+            FSlateDrawElement::MakeLines(Elements,Layer+3,Geometry.ToPaintGeometry(),MoveTemp(Beam),
+                ESlateDrawEffect::None,FLinearColor(1.f,.3f,.22f,1.f),true,1.25f);
+            for(int32 I=0;I<5;++I)
+            {
+                const float X=Size.X*(.29f+.105f*I);
+                TArray<FVector2f> Mark={FVector2f(X,Size.Y*.92f),FVector2f(X+Size.X*.075f,Size.Y*.92f)};
+                FSlateDrawElement::MakeLines(Elements,Layer+2,Geometry.ToPaintGeometry(),MoveTemp(Mark),
+                    ESlateDrawEffect::None,I<Samples?FLinearColor(1.f,.25f,.2f,1.f):FLinearColor(1.f,.25f,.2f,.25f),true,2.f);
+            }
+        }
+        return Layer+3;
     }
 private:
     const FSlateBrush* Brush=nullptr;
@@ -405,7 +435,7 @@ void AFactoryRuntime::CreatePanel()
                 {if(E.GetEffectingButton()!=EKeys::LeftMouseButton)return FReply::Unhandled();
                  bWheelCloseupDragging=false;return FReply::Handled().ReleaseMouseCapture();})
                 [SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Blue)
-                    .Text(FText::FromString(TEXT("휠 근접 영상 · 단일 순차 스캔 v7 · 제목을 끌어 이동")))]];
+                    .Text(FText::FromString(TEXT("휠 근접 영상 · 표면 스캔 HUD v8 · 제목을 끌어 이동")))]];
         Closeup->AddSlot().AutoHeight().Padding(0,0,0,6)
             [SNew(STextBlock).Font(Small).ColorAndOpacity(Text).AutoWrapText(true)
                 .Text_Lambda([this](){return FText::FromString(WheelCloseupStatus());})];

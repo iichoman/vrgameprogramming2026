@@ -109,8 +109,31 @@ float AFactoryRuntime::WheelCloseupScanProgress() const
     const double Age=Cell->SimulationTimeSeconds-Latest;
     const FWheelLane* Lane=Cell->LaneForWheel(0);
     if(Lane&&(Lane->Stage==EWheelStage::ScanDock||Lane->Stage==EWheelStage::ScanPreMount||Lane->Stage==EWheelStage::ScanFinal))
-        return float(Cell->ScanRayIndex+Cell->ScanRayElapsed/.2)/5.f;
+        return float(Cell->ScanRayIndex+Cell->ScanRayElapsed/.4)/5.f;
     return -1.f;
+}
+
+bool AFactoryRuntime::WheelCloseupScanFrame(FVector2D& Center,FVector2D& Across,FVector2D& Up,int32& Samples) const
+{
+    const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
+    if(!IsValid(Cell)||!IsValid(WheelCloseupCapture)||WheelCloseupScanProgress()<0)return false;
+    const FQuat Body=IsValid(Cell->Assembly)?Cell->Assembly->GetBodyFrame()->GetComponentQuat():FQuat::Identity;
+    const FVector C=Cell->ScanNominalCenter+Body.RotateVector(FVector(0,-10,0));
+    const FVector X=Body.RotateVector(FVector(33,0,0));
+    const FVector Z=Body.RotateVector(FVector(0,0,33));
+    const FTransform Camera=WheelCloseupCapture->GetComponentTransform();
+    const double TanHalf=FMath::Tan(FMath::DegreesToRadians(WheelCloseupCapture->FOVAngle*.5));
+    auto Project=[&](const FVector& World,FVector2D& Out)
+    {
+        const FVector Local=Camera.InverseTransformPosition(World);
+        if(Local.X<10)return false;
+        Out=FVector2D(.5+Local.Y/(2*Local.X*TanHalf),.5-Local.Z/(2*Local.X*TanHalf/(16.0/9.0)));
+        return true;
+    };
+    FVector2D Right,Top;
+    if(!Project(C,Center)||!Project(C+X,Right)||!Project(C+Z,Top))return false;
+    Across=Right-Center;Up=Top-Center;Samples=Cell->ScanRayIndex;
+    return true;
 }
 
 int32 AFactoryRuntime::WheelCloseupScanStep() const

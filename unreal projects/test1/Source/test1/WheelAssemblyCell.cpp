@@ -1694,37 +1694,6 @@ void AWheelAssemblyCell::Tick(float DeltaSeconds)
 
 	if(bShowSensorVisualization&&GetWorld()&&(GetWorld()->WorldType==EWorldType::PIE||GetWorld()->WorldType==EWorldType::Game))
 	{
-		// One narrow scan line crosses the wheel-sized area while five samples are acquired in sequence.
-		const FWheelHubScanReading* Latest=nullptr;
-		const bool bScanning=Lanes[0].Stage==EWheelStage::ScanDock||Lanes[0].Stage==EWheelStage::ScanPreMount||Lanes[0].Stage==EWheelStage::ScanFinal;
-		if(bScanning)Latest=Lanes[0].Stage==EWheelStage::ScanFinal?&FrontLeftFinalWheelScan:&FrontLeftHubScan;
-		for(const FWheelHubScanReading* Candidate:{&FrontLeftDockScan,&FrontLeftPreMountScan,&FrontLeftFinalWheelScan})
-			if(!bScanning&&Candidate->MeasuredAt>=0&&Candidate->RayEndsWorld.Num()>0
-				&&(!Latest||Candidate->MeasuredAt>=Latest->MeasuredAt))Latest=Candidate;
-		if(bLaserScanFrontLeftHub&&Latest)
-		{
-			if(bScanning)
-			{
-				const double Sweep=FMath::Clamp((ScanRayIndex+ScanRayElapsed/.4)/5.0,0.0,1.0);
-				const FVector SideAxis=BodyAtStart.TransformVectorNoScale(FVector(0,-1,0));
-				const FVector XAxis=BodyAtStart.TransformVectorNoScale(FVector(1,0,0));
-				const FVector ZAxis=BodyAtStart.TransformVectorNoScale(FVector(0,0,1));
-				FVector Previous=FVector::ZeroVector;
-				bool bPrevious=false;
-				for(int32 Row=0;Row<=48;++Row)
-				{
-					const double Height=-32.0+64.0*Row/48.0;
-					const double Across=-32.0+64.0*Sweep;
-					if(Across*Across+Height*Height<=33.0*33.0)
-					{
-						const FVector Point=ScanNominalCenter+XAxis*Across+ZAxis*Height+SideAxis*10;
-						if(bPrevious)DrawDebugLine(GetWorld(),Previous,Point,FColor::Red,false,0.f,SDPG_Foreground,.7f);
-						Previous=Point;bPrevious=true;
-					}
-					else bPrevious=false;
-				}
-			}
-		}
 		if(bDemoChassisShiftApplied && FrontLeftDockScan.bValid && FrontLeftHubScan.bValid)
 		{
 			const FVector Before=FrontLeftDockScan.MeasuredWorld.GetLocation();

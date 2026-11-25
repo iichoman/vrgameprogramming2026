@@ -148,6 +148,7 @@ public:
     int32 WheelCloseupActiveIndex() const;
     FString WheelCloseupStatus() const;
     float WheelCloseupScanProgress() const;
+    bool WheelCloseupScanFrame(FVector2D& Center,FVector2D& Across,FVector2D& Up,int32& Samples) const;
     int32 WheelCloseupScanStep() const;
     FFactoryInspectionModel& Inspection();
     FString CurrentObjectId() const;
