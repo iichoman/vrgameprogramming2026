@@ -1694,7 +1694,7 @@ void AWheelAssemblyCell::Tick(float DeltaSeconds)
 
 	if(bShowSensorVisualization&&GetWorld()&&(GetWorld()->WorldType==EWorldType::PIE||GetWorld()->WorldType==EWorldType::Game))
 	{
-		// Draw a moving, narrow scan curtain on the same collision proxy used by the samples.
+		// Visualize the wheel-sized scan coverage; the five narrow proxy hits still determine the verdict.
 		const FWheelHubScanReading* Latest=nullptr;
 		const bool bScanning=Lanes[0].Stage==EWheelStage::ScanDock||Lanes[0].Stage==EWheelStage::ScanPreMount||Lanes[0].Stage==EWheelStage::ScanFinal;
 		if(bScanning)Latest=Lanes[0].Stage==EWheelStage::ScanFinal?&FrontLeftFinalWheelScan:&FrontLeftHubScan;
@@ -1709,25 +1709,20 @@ void AWheelAssemblyCell::Tick(float DeltaSeconds)
 				const FVector SideAxis=BodyAtStart.TransformVectorNoScale(FVector(0,-1,0));
 				const FVector XAxis=BodyAtStart.TransformVectorNoScale(FVector(1,0,0));
 				const FVector ZAxis=BodyAtStart.TransformVectorNoScale(FVector(0,0,1));
-				for(int32 Trail=0;Trail<4;++Trail)
+				for(int32 Trail=0;Trail<5;++Trail)
 				{
 					FVector Previous=FVector::ZeroVector;
 					bool bPrevious=false;
-					for(int32 Row=0;Row<=16;++Row)
+					for(int32 Row=0;Row<=48;++Row)
 					{
-						const double Height=-7.0+14.0*Row/16.0;
-						const double Wave=.45*FMath::Sin(Row*.8+SimulationTimeSeconds*8);
-						const double Across=-6.0+12.0*Sweep-Trail*.55+Wave;
-						const FVector Aim=ScanNominalCenter+XAxis*Across+ZAxis*Height;
-						const FVector Start=Aim+SideAxis*45;
-						FHitResult Surface;
-						const bool bSurface=FrontLeftHubProxy->LineTraceComponent(Surface,Start,Aim-SideAxis*25,
-							FCollisionQueryParams(SCENE_QUERY_STAT(HubLaserVisual),false));
-						if(bSurface)
+						const double Height=-32.0+64.0*Row/48.0;
+						const double Wave=.8*FMath::Sin(Row*.35+SimulationTimeSeconds*6);
+						const double Across=-32.0+64.0*Sweep-Trail*2.2+Wave;
+						if(Across*Across+Height*Height<=33.0*33.0)
 						{
-							const FVector Point=Surface.ImpactPoint+SideAxis*.3;
+							const FVector Point=ScanNominalCenter+XAxis*Across+ZAxis*Height+SideAxis*10;
 							if(bPrevious)DrawDebugLine(GetWorld(),Previous,Point,
-								Trail==0?FColor::Red:FColor(180,35,35),false,0.f,SDPG_Foreground,Trail==0?2.5f:1.f);
+								Trail==0?FColor::Red:FColor(150,25,25),false,0.f,SDPG_Foreground,.7f);
 							Previous=Point;bPrevious=true;
 						}
 						else bPrevious=false;

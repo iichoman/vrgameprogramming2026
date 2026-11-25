@@ -405,7 +405,7 @@ void AFactoryRuntime::CreatePanel()
                 {if(E.GetEffectingButton()!=EKeys::LeftMouseButton)return FReply::Unhandled();
                  bWheelCloseupDragging=false;return FReply::Handled().ReleaseMouseCapture();})
                 [SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Blue)
-                    .Text(FText::FromString(TEXT("휠 근접 영상 · 표면 물결 스캔 v5 · 제목을 끌어 이동")))]];
+                    .Text(FText::FromString(TEXT("휠 근접 영상 · 얇은 휠 범위 스캔 v6 · 제목을 끌어 이동")))]];
         Closeup->AddSlot().AutoHeight().Padding(0,0,0,6)
             [SNew(STextBlock).Font(Small).ColorAndOpacity(Text).AutoWrapText(true)
                 .Text_Lambda([this](){return FText::FromString(WheelCloseupStatus());})];
