@@ -56,9 +56,6 @@ public:
         {
             const FVector2f Size(Geometry.GetLocalSize());
             auto Pixel=[&](const FVector2D& P){return FVector2f(P.X*Size.X,P.Y*Size.Y);};
-            const float Progress=FMath::Clamp(Runtime->WheelCloseupScanProgress(),0.f,1.f);
-            const double ScanX=-.96+1.92*Progress;
-            const double HalfHeight=FMath::Sqrt(FMath::Max(0.,1.-ScanX*ScanX));
             TArray<FVector2f> Outline;
             for(int32 I=0;I<=64;++I)
             {
@@ -67,12 +64,7 @@ public:
             }
             FSlateDrawElement::MakeLines(Elements,Layer+1,Geometry.ToPaintGeometry(),MoveTemp(Outline),
                 ESlateDrawEffect::None,FLinearColor(1.f,.12f,.12f,.48f),true,1.f);
-            TArray<FVector2f> Beam={Pixel(Center+Across*ScanX-Up*HalfHeight),
-                Pixel(Center+Across*ScanX+Up*HalfHeight)};
-            FSlateDrawElement::MakeLines(Elements,Layer+2,Geometry.ToPaintGeometry(),Beam,
-                ESlateDrawEffect::None,FLinearColor(1.f,.08f,.08f,.22f),true,7.f);
-            FSlateDrawElement::MakeLines(Elements,Layer+3,Geometry.ToPaintGeometry(),MoveTemp(Beam),
-                ESlateDrawEffect::None,FLinearColor(1.f,.3f,.22f,1.f),true,1.25f);
+            // The scene capture already contains the 3D sheet and its sampled contour.
             for(int32 I=0;I<5;++I)
             {
                 const float X=Size.X*(.29f+.105f*I);

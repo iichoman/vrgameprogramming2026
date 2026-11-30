@@ -11,6 +11,9 @@ class ACamryAssembly;
 class ARobotArm;
 class UStaticMeshComponent;
 class USphereComponent;
+class UProceduralMeshComponent;
+class UInstancedStaticMeshComponent;
+class UMaterialInstanceDynamic;
 class AWheelAssemblyCell;
 
 USTRUCT(BlueprintType)
@@ -377,6 +380,8 @@ public:
 	bool ScanFrontLeftHub(bool bScanWheel=false);
 	void StartProgressiveScan(EWheelStage Stage);
 	void AdvanceProgressiveScan(double Dt);
+	void UpdateLaserVisualization();
+	void ClearLaserVisualization();
 	int32 ScanRayIndex=0;
 	double ScanRayElapsed=0;
 	FVector ScanNominalCenter=FVector::ZeroVector;
@@ -405,6 +410,13 @@ public:
 private:
 	UPROPERTY() TObjectPtr<USceneComponent> CellRoot;
 	UPROPERTY() TObjectPtr<USphereComponent> FrontLeftHubProxy;
+	UPROPERTY() TObjectPtr<UProceduralMeshComponent> LaserSheet;
+	UPROPERTY() TObjectPtr<UProceduralMeshComponent> LaserContour;
+	UPROPERTY() TObjectPtr<UInstancedStaticMeshComponent> LaserPointCloud;
+	UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> LaserSheetMaterial;
+	UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> LaserCoreMaterial;
+	UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> LaserTrailMaterial;
+	double LaserVisualElapsed=0;
 	UPROPERTY() TObjectPtr<USphereComponent> DroppedWheelCollision;
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> DroppedTireVisual;
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> DroppedHubVisual;
