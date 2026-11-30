@@ -67,6 +67,7 @@ AFactoryPhysicsBody* UFactoryChaosSimulation::AddBody(USceneComponent* Root,cons
 void UFactoryChaosSimulation::Clear()
 {
     bRunning=false;
+    ClearWheelLaserVisual();
     for(auto R:Robots)if(R.IsValid()){R->Halt();R->ReleaseChaos();}Robots.Reset();
     for(auto& P:Parts){AFactoryPhysicsBody::Release(P.Value.Grip);AFactoryPhysicsBody::Release(P.Value.Mount);AFactoryPhysicsBody::Release(P.Value.Supply);}Parts.Reset();
     for(auto* J:Connections)if(IsValid(J)){J->BreakConstraint();J->DestroyComponent();}Connections.Reset();
@@ -199,7 +200,7 @@ bool UFactoryChaosSimulation::Start()
 }
 void UFactoryChaosSimulation::Stop()
 {
-    bRunning=false;for(auto R:Robots)if(R.IsValid())R->Halt();
+    bRunning=false;ClearWheelLaserVisual();for(auto R:Robots)if(R.IsValid())R->Halt();
     if(Carriage.IsValid())CarriageTarget=Carriage->Body->GetComponentLocation();
     if(auto* R=Runtime()){R->RunState=EFactoryRunState::Stopped;R->Status=TEXT("정지 · 모터 제동/자세 유지 · 중력과 접촉은 계속 계산");}
 }
@@ -226,6 +227,71 @@ bool UFactoryChaosSimulation::Move(FFactoryChaosJob& J,const FTransform& Goal)
     // pickup stage below instead requires actual TCP proximity and low speed.
     if(J.Stage==1)return !J.Robot->IsMotionPlanning();
     return J.Robot->IsAtJointTarget(J.Stage==4?.15:.5);
+}
+bool UFactoryChaosSimulation::AdvanceWheelLaser(FFactoryChaosJob& J,int32 Step,double Dt)
+{
+    if(!bEnableFrontLeftLaser||J.Task.Id!=TEXT("wheel_fl"))return true;
+    if(J.Laser[Step].bValid)return true;
+    auto* Part=Parts.Find(J.Task.PartId);
+    if(!Part||!Part->Rigid.IsValid()||!Vehicle.IsValid()||!J.Robot.IsValid())
+    {Fault(TEXT("레이저 검사 대상 연결 소실"),&J);return false;}
+    const FTransform Predicted=J.TargetInVehicle*MeasuredVehicle;
+    const FTransform Actual=J.TargetInVehicle*Vehicle->VisualPose();
+    const FVector Out=MeasuredVehicle.TransformVectorNoScale(FVector(0,-1,0));
+    if(J.ActiveLaserStep!=Step)
+    {
+        J.ActiveLaserStep=Step;J.LaserRayIndex=0;J.LaserRayElapsed=0;J.LaserCenterSamples.Reset();
+        J.Laser[Step]=FFactoryChaosLaserReading();
+        J.LaserAim=Step==2?J.Laser[1].MeasuredCenter:Predicted.GetLocation();
+        const FVector Tool=J.Robot->GetTCPWorld().GetLocation();
+        J.LaserOrigin=Step==1&&FVector::Dist(Tool,J.LaserAim)>25&&FVector::Dist(Tool,J.LaserAim)<150
+            ?Tool:J.LaserAim+Out*60;
+        J.Laser[Step].Origin=J.LaserOrigin;
+    }
+    J.LaserRayElapsed+=Dt;
+    if(J.LaserRayElapsed<.25)return false;
+    J.LaserRayElapsed=0;
+    // Analytic ray against an 8 cm virtual hub/wheel target attached to the
+    // current Chaos body. It is a calibrated proxy, not CAD-surface metrology.
+    const FVector ActualCenter=Step==2?Part->Rigid->VisualPose().GetLocation():Actual.GetLocation();
+    const FVector Right=MeasuredVehicle.TransformVectorNoScale(FVector(1,0,0));
+    const double Offset=-3.+1.5*J.LaserRayIndex;
+    const FVector Direction=(J.LaserAim+Right*Offset-J.LaserOrigin).GetSafeNormal();
+    const FVector Relative=J.LaserOrigin-ActualCenter;
+    const double B=FVector::DotProduct(Relative,Direction);
+    const double Discriminant=B*B-(Relative.SizeSquared()-64.);
+    if(Discriminant>=0)
+    {
+        const double Root=FMath::Sqrt(Discriminant);
+        double Distance=-B-Root;if(Distance<0)Distance=-B+Root;
+        if(Distance>=0&&Distance<=1500)
+        {
+            const FVector Hit=J.LaserOrigin+Direction*Distance;
+            J.LaserCenterSamples.Add(Hit-(Hit-ActualCenter).GetSafeNormal()*8.);
+            ++J.Laser[Step].HitCount;
+        }
+    }
+    if(++J.LaserRayIndex<5)return false;
+    auto& Reading=J.Laser[Step];Reading.SampleTime=Clock;
+    Reading.Confidence=double(Reading.HitCount)/5.;
+    if(Reading.HitCount>=3)
+    {
+        for(const FVector& P:J.LaserCenterSamples)Reading.MeasuredCenter+=P;
+        Reading.MeasuredCenter/=Reading.HitCount;
+        double Squared=0;
+        for(const FVector& P:J.LaserCenterSamples)Squared+=FVector::DistSquared(P,Reading.MeasuredCenter);
+        Reading.ResidualMm=10*FMath::Sqrt(Squared/Reading.HitCount);
+    }
+    if(Reading.HitCount<3)Reading.Failure=TEXT("광선 명중 3/5 미만");
+    else if(Reading.ResidualMm>1)Reading.Failure=TEXT("측정 잔차 1 mm 초과");
+    else if(Step==1&&FVector::Distance(Reading.MeasuredCenter,J.Laser[0].MeasuredCenter)>.5)
+        Reading.Failure=TEXT("도착 후 허브 위치 변화 5 mm 초과");
+    else if(Step==2&&FVector::Distance(Reading.MeasuredCenter,J.Laser[1].MeasuredCenter)>.5)
+        Reading.Failure=TEXT("장착 후 휠 중심 오차 5 mm 초과");
+    if(!Reading.Failure.IsEmpty())
+    {J.ActiveLaserStep=INDEX_NONE;Fault(TEXT("휠 레이저 검사 실패 · ")+Reading.Failure,&J);return false;}
+    Reading.bValid=true;J.ActiveLaserStep=INDEX_NONE;
+    return true;
 }
 void UFactoryChaosSimulation::Sample()
 {
@@ -283,7 +349,11 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
     auto Next=[&](){++J.Stage;J.Elapsed=J.Stable=0;J.bCommanded=false;};
     FTransform Goal=P->TCPInPart*P->Measured;
     FVector Out=MeasuredVehicle.TransformVectorNoScale(FVector(0,J.Task.Id.EndsWith(TEXT("fl"))||J.Task.Id.EndsWith(TEXT("rl"))?-1:1,0));
-    if(J.Stage==0){Goal.AddToTranslation(Out*25+FVector(0,0,20));if(Move(J,Goal))Next();}
+    if(J.Stage==0)
+    {
+        if(!AdvanceWheelLaser(J,0,Dt))return;
+        Goal.AddToTranslation(Out*25+FVector(0,0,20));if(Move(J,Goal))Next();
+    }
     else if(J.Stage==1)
     {
         if(Move(J,Goal))
@@ -307,6 +377,7 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
     }
     else if(J.Stage>=2&&J.Stage<=5)
     {
+        if(J.Stage==5&&!AdvanceWheelLaser(J,1,Dt))return;
         if(J.Stage==2){Goal=P->TCPInPart*P->Measured;Goal.AddToTranslation(FVector(0,0,30));}
         else
         {
@@ -332,6 +403,7 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
     else if(J.Stage==7)
     {
         if(UFactoryPhysicsConstraint::Broken(P->Mount)){Fault(TEXT("체결 후 연결 소실"),&J);return;}
+        if(!AdvanceWheelLaser(J,2,Dt))return;
         const double Error=FVector::Distance(P->Measured.GetLocation(),Mount.GetLocation())*10;
         if(Error>5||P->Measured.GetRotation().AngularDistance(Mount.GetRotation())>FMath::DegreesToRadians(1.)||P->SpeedMps>.02){J.Stable=0;if(J.Elapsed>2)Fault(TEXT("그리퍼 해제 후 장착 자세 유지 실패"),&J);return;}
         J.Stable+=Dt;if(J.Stable>.5){P->bMounted=true;Next();}
@@ -391,6 +463,7 @@ void UFactoryChaosSimulation::TickComponent(float Dt,ELevelTick Type,FActorCompo
             else {bRunning=false;R->RunState=EFactoryRunState::Complete;R->LastCycleSeconds=R->SimulationSeconds;}
         }
     }
+    UpdateWheelLaserVisual();
     R->Status=Summary();
 }
 bool UFactoryChaosSimulation::PartPose(const FString& Id,FTransform& Pose) const
@@ -425,6 +498,38 @@ bool UFactoryChaosSimulation::WheelCloseupTarget(int32 PreferredIndex,int32& Whe
         :Stages[FMath::Clamp(Selected->Stage,0,8)];
     return true;
 }
+bool UFactoryChaosSimulation::ActiveWheelLaserVisual(FVector& Origin,FVector& Center,FQuat& Rotation,float& Progress) const
+{
+    if(!bEnableFrontLeftLaser||!bRunning||Phase!=1||!Vehicle.IsValid())return false;
+    for(const FFactoryChaosJob& J:Jobs)if(J.Task.Id==TEXT("wheel_fl")&&J.ActiveLaserStep!=INDEX_NONE)
+    {
+        Origin=J.LaserOrigin;Center=J.LaserAim;
+        Rotation=Vehicle->VisualPose().GetRotation();
+        Progress=FMath::Clamp(float((J.LaserRayIndex+J.LaserRayElapsed/.25)/5.),0.f,1.f);
+        return true;
+    }
+    return false;
+}
+FString UFactoryChaosSimulation::WheelLaserSummary() const
+{
+    if(!bEnableFrontLeftLaser)return TEXT("Chaos 왼쪽 앞 휠 레이저: 비활성");
+    for(const FFactoryChaosJob& J:Jobs)if(J.Task.Id==TEXT("wheel_fl"))
+    {
+        static const TCHAR* Names[]={TEXT("차체 도착 허브"),TEXT("삽입 직전 허브"),TEXT("장착 후 휠")};
+        FString Out=TEXT("Chaos 왼쪽 앞 휠 · 가상 8 cm 표면 프록시 / 광선 5개");
+        for(int I=0;I<3;++I)
+        {
+            const auto& R=J.Laser[I];
+            const TCHAR* State=R.bValid?TEXT("통과"):J.ActiveLaserStep==I?TEXT("측정 중")
+                :R.Failure.IsEmpty()?TEXT("대기"):TEXT("실패");
+            Out+=FString::Printf(TEXT("\n%s: %s · %d/5 · 잔차 %.2f mm · 시각 %.2f s"),
+                Names[I],State,R.HitCount,R.ResidualMm,R.SampleTime);
+            if(!R.Failure.IsEmpty())Out+=TEXT(" · ")+R.Failure;
+        }
+        return Out;
+    }
+    return TEXT("Chaos 휠 레이저: 작업 연결 대기");
+}
 FString UFactoryChaosSimulation::Summary() const
 {
     FString Out=FString::Printf(TEXT("Chaos 강체 %d개 · 작업 %d/%d · %.2f초\n차체 구동력 %.0f N · 진공 차압 %.0f Pa\n"),BodyCount,CompletedTasks,Jobs.Num(),Clock,AppliedTransportForceN,ActualVacuumPressurePa);
@@ -441,7 +546,8 @@ void UFactoryChaosSimulation::PublishInspection()
 {
     auto* R=Runtime();if(!R)return;
     auto Publish=[&](FString Id,FString Label,FString Object,FString Unit,double Value,double SampleTime,bool Valid,FString Source)
-    {FFactorySensorValue V;V.Id=Id;V.Label=Label;V.ObjectId=Object;V.Unit=Unit;V.Value=Value;V.SampleTime=SampleTime;V.ClockTime=Clock;V.MaxAge=MaxSampleAge;V.Connected=IsPrepared();V.Valid=Valid;V.Source=MoveTemp(Source);R->Inspection().Publish(V);};
+    {FFactorySensorValue V;V.Id=Id;V.Label=Label;V.ObjectId=Object;V.Unit=Unit;V.Value=Value;V.SampleTime=SampleTime;V.ClockTime=Clock;
+        V.MaxAge=Id.Contains(TEXT(".laser."))?1.e9:MaxSampleAge;V.Connected=IsPrepared();V.Valid=Valid;V.Source=MoveTemp(Source);R->Inspection().Publish(V);};
     for(const auto& Pair:Parts)
     {
         const auto& P=Pair.Value;
@@ -450,6 +556,17 @@ void UFactoryChaosSimulation::PublishInspection()
         Publish(P.Id+TEXT(".pose_error"),TEXT("장착점 위치 오차"),P.Id,TEXT("mm"),P.ErrorMm,P.SampleTime,
             Fresh&&VehicleSampleTime>=0&&Clock-VehicleSampleTime<=MaxSampleAge,P.ObservationSource);
     }
+    static const TCHAR* LaserNames[]={TEXT("dock"),TEXT("premount"),TEXT("final")};
+    for(const FFactoryChaosJob& J:Jobs)if(J.Task.Id==TEXT("wheel_fl"))
+        for(int I=0;I<3;++I)
+        {
+            const auto& L=J.Laser[I];
+            const FString Prefix=FString(TEXT("chaos.wheel_fl.laser."))+LaserNames[I];
+            Publish(Prefix+TEXT(".hits"),TEXT("레이저 명중 수"),J.Task.PartId,TEXT("/5"),
+                L.HitCount,L.SampleTime,L.bValid,TEXT("Chaos 강체 기반 가상 8 cm 스캔 프록시"));
+            Publish(Prefix+TEXT(".residual_mm"),TEXT("레이저 중심 잔차"),J.Task.PartId,TEXT("mm"),
+                L.ResidualMm,L.SampleTime,L.bValid,TEXT("Chaos 강체 기반 가상 8 cm 스캔 프록시"));
+        }
     Publish(TEXT("chaos.vehicle.pose_age"),TEXT("차체 자세 관측 나이"),TEXT("vehicle_1"),TEXT("s"),
         VehicleSampleTime>=0?Clock-VehicleSampleTime:0,VehicleSampleTime,VehicleSampleTime>=0,VehicleObservationSource);
     Publish(TEXT("chaos.carriage.pose_age"),TEXT("운반대 자세 관측 나이"),TEXT("carriage_1"),TEXT("s"),

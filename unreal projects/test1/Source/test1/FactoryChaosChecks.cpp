@@ -61,7 +61,18 @@ bool UFactoryChaosSimulation::TickCycleCheck()
             {O->SetBoolField(TEXT("solver_break_event"),Grip->bSolverBroken);O->SetNumberField(TEXT("grip_anchor_separation_cm"),Grip->AnchorSeparationCm);}
             Rows.Add(MakeShared<FJsonValueObject>(O));
         }
-        Report->SetArrayField(TEXT("parts"),Rows);FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
+        Report->SetArrayField(TEXT("parts"),Rows);FString Json;
+        TArray<TSharedPtr<FJsonValue>> LaserRows;
+        for(const auto& J:Jobs)if(J.Task.Id==TEXT("wheel_fl"))for(int Step=0;Step<3;++Step)
+        {
+            const auto& L=J.Laser[Step];auto O=MakeShared<FJsonObject>();
+            O->SetNumberField(TEXT("step"),Step);O->SetBoolField(TEXT("valid"),L.bValid);
+            O->SetNumberField(TEXT("hits"),L.HitCount);O->SetNumberField(TEXT("residual_mm"),L.ResidualMm);
+            O->SetNumberField(TEXT("sample_time_s"),L.SampleTime);O->SetStringField(TEXT("failure"),L.Failure);
+            LaserRows.Add(MakeShared<FJsonValueObject>(O));
+        }
+        Report->SetArrayField(TEXT("wheel_fl_laser"),LaserRows);
+        FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
         FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("FactoryChaosCycleReport.json")));
         TestPhase=99;FPlatformMisc::RequestExitWithStatus(false,OK?0:1);return true;
     }
@@ -152,6 +163,24 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         Check(TEXT("collision_support_stops_falling_body"),FMath::Abs(TestBodies[4]->GetActorLocation().Z-10)<1&&TestBodies[4]->Body->GetPhysicsLinearVelocity().Size()<2);
         bool VisualsMatch=true;for(auto B:Bodies)if(B->Visual.IsValid())VisualsMatch&=B->Visual->GetComponentTransform().Equals(B->VisualPose(),.01);
         Check(TEXT("visible_meshes_follow_actual_bodies"),VisualsMatch);
+        // Exercise the final-wheel proxy math in isolation. The full cycle cannot
+        // currently reach post-mount because the team's wheel_fr path fails first.
+        bool FinalLaserGeometry=false;
+        for(const auto& Existing:Jobs)if(Existing.Task.Id==TEXT("wheel_fl"))
+        {
+            FFactoryChaosJob Probe=Existing;
+            const auto* Wheel=Parts.Find(Probe.Task.PartId);
+            if(Wheel&&Wheel->Rigid.IsValid())
+            {
+                Probe.Laser[1].bValid=true;
+                Probe.Laser[1].MeasuredCenter=Wheel->Rigid->VisualPose().GetLocation();
+                for(int I=0;I<5;++I)AdvanceWheelLaser(Probe,2,.25);
+                FinalLaserGeometry=Probe.Laser[2].bValid&&Probe.Laser[2].HitCount==5
+                    &&Probe.Laser[2].ResidualMm<=1;
+            }
+            break;
+        }
+        Check(TEXT("post_mount_laser_proxy_geometry_in_isolation"),FinalLaserGeometry);
         int32 CameraWheel=INDEX_NONE;FVector CameraPart,CameraHub;FQuat CameraBody;FString CameraStage;
         const bool CameraTarget=WheelCloseupTarget(0,CameraWheel,CameraPart,CameraHub,CameraBody,CameraStage);
         const auto* WheelPart=Parts.Find(TEXT("part_wheel_fl"));

@@ -82,8 +82,10 @@ FString AFactoryRuntime::WheelCloseupStatus() const
         int32 Index=INDEX_NONE;FVector Wheel,Hub;FQuat Rotation;FString Stage;
         if(!ChaosSimulation->WheelCloseupTarget(WheelCloseupIndex,Index,Wheel,Hub,Rotation,Stage))
             return TEXT("Chaos 휠 작업 연결 대기");
-        return FString::Printf(TEXT("%s · %s 휠 · %s\nChaos 물리 위치 근접 영상 · 카메라 검사는 미연결"),
+        FString Result=FString::Printf(TEXT("%s · %s 휠 · %s\nChaos 물리 위치 근접 영상 · 영상 인식은 미연결"),
             WheelCloseupIndex==INDEX_NONE?TEXT("자동 추적"):TEXT("고정 보기"),WheelName(Index),*Stage);
+        if(Index==0)Result+=TEXT("\n")+ChaosSimulation->WheelLaserSummary();
+        return Result;
     }
     const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
     if(!IsValid(Cell))return TEXT("휠 공정 연결 대기");

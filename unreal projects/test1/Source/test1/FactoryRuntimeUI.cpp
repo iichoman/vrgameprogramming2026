@@ -442,7 +442,9 @@ void AFactoryRuntime::CreatePanel()
                 {if(E.GetEffectingButton()!=EKeys::LeftMouseButton)return FReply::Unhandled();
                  bWheelCloseupDragging=false;return FReply::Handled().ReleaseMouseCapture();})
                 [SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Blue)
-                    .Text(FText::FromString(TEXT("휠 근접 영상 · 표면 스캔 HUD v8 · 제목을 끌어 이동")))]];
+                    .Text_Lambda([this](){return FText::FromString(IsValid(ChaosSimulation)&&ChaosSimulation->IsPrepared()
+                        ?TEXT("휠 근접 영상 · Chaos 레이저 검사 · 제목을 끌어 이동")
+                        :TEXT("휠 근접 영상 · 제목을 끌어 이동"));})]];
         Closeup->AddSlot().AutoHeight().Padding(0,0,0,6)
             [SNew(STextBlock).Font(Small).ColorAndOpacity(Text).AutoWrapText(true)
                 .Text_Lambda([this](){return FText::FromString(WheelCloseupStatus());})];
