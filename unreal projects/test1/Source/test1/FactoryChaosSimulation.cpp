@@ -395,6 +395,36 @@ void UFactoryChaosSimulation::TickComponent(float Dt,ELevelTick Type,FActorCompo
 }
 bool UFactoryChaosSimulation::PartPose(const FString& Id,FTransform& Pose) const
 {const auto* P=Parts.Find(Id);if(!P||!P->Rigid.IsValid())return false;Pose=P->Rigid->VisualPose();return true;}
+bool UFactoryChaosSimulation::WheelCloseupTarget(int32 PreferredIndex,int32& WheelIndex,
+    FVector& Wheel,FVector& Hub,FQuat& BodyRotation,FString& Stage) const
+{
+    if(!Vehicle.IsValid())return false;
+    const FFactoryChaosJob* Selected=nullptr;
+    int BestRank=-1;
+    for(const FFactoryChaosJob& J:Jobs)
+    {
+        if(J.Task.PartType!=TEXT("wheel"))continue;
+        const int32 Index=J.Task.Id.EndsWith(TEXT("fl"))?0:J.Task.Id.EndsWith(TEXT("rl"))?1
+            :J.Task.Id.EndsWith(TEXT("fr"))?2:J.Task.Id.EndsWith(TEXT("rr"))?3:INDEX_NONE;
+        if(Index==INDEX_NONE||PreferredIndex!=INDEX_NONE&&PreferredIndex!=Index)continue;
+        const FFactoryChaosPart* P=Parts.Find(J.Task.PartId);
+        if(!P||!P->Rigid.IsValid())continue;
+        const int Rank=PreferredIndex!=INDEX_NONE?1:(Phase==1&&!J.bComplete
+            ?(J.Stage>=4&&J.Stage<=7?3:J.Stage>=1?2:1):0);
+        if(!Selected||Rank>BestRank){Selected=&J;BestRank=Rank;WheelIndex=Index;}
+    }
+    if(!Selected)return false;
+    const FFactoryChaosPart* P=Parts.Find(Selected->Task.PartId);
+    const FTransform VehiclePose=Vehicle->VisualPose();
+    Wheel=P->Rigid->VisualPose().GetLocation();
+    Hub=(Selected->TargetInVehicle*VehiclePose).GetLocation();
+    BodyRotation=VehiclePose.GetRotation();
+    static const TCHAR* Stages[]={TEXT("공급 접근"),TEXT("파지 확인"),TEXT("상승"),TEXT("운반"),
+        TEXT("장착 정렬"),TEXT("직선 삽입"),TEXT("안착 검사"),TEXT("연결 유지 검사"),TEXT("툴 복귀")};
+    Stage=Selected->bComplete?TEXT("완료"):Phase!=1?TEXT("휠 공정 대기")
+        :Stages[FMath::Clamp(Selected->Stage,0,8)];
+    return true;
+}
 FString UFactoryChaosSimulation::Summary() const
 {
     FString Out=FString::Printf(TEXT("Chaos 강체 %d개 · 작업 %d/%d · %.2f초\n차체 구동력 %.0f N · 진공 차압 %.0f Pa\n"),BodyCount,CompletedTasks,Jobs.Num(),Clock,AppliedTransportForceN,ActualVacuumPressurePa);

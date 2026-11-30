@@ -152,6 +152,13 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         Check(TEXT("collision_support_stops_falling_body"),FMath::Abs(TestBodies[4]->GetActorLocation().Z-10)<1&&TestBodies[4]->Body->GetPhysicsLinearVelocity().Size()<2);
         bool VisualsMatch=true;for(auto B:Bodies)if(B->Visual.IsValid())VisualsMatch&=B->Visual->GetComponentTransform().Equals(B->VisualPose(),.01);
         Check(TEXT("visible_meshes_follow_actual_bodies"),VisualsMatch);
+        int32 CameraWheel=INDEX_NONE;FVector CameraPart,CameraHub;FQuat CameraBody;FString CameraStage;
+        const bool CameraTarget=WheelCloseupTarget(0,CameraWheel,CameraPart,CameraHub,CameraBody,CameraStage);
+        const auto* WheelPart=Parts.Find(TEXT("part_wheel_fl"));
+        Check(TEXT("wheel_closeup_reads_chaos_body_and_mount"),CameraTarget&&CameraWheel==0&&WheelPart
+            &&WheelPart->Rigid.IsValid()
+            &&FVector::Distance(CameraPart,WheelPart->Rigid->VisualPose().GetLocation())<.01
+            &&FVector::Distance(CameraHub,(WheelPart->MountInVehicle*Vehicle->VisualPose()).GetLocation())<.01);
         Check(TEXT("carriage_moves_from_motor_force"),Carriage->Body->GetComponentLocation().X-TestValues[TEXT("carriage_start_x")]>5);
         TestValues.Add(TEXT("carriage_end_x"),Carriage->GetActorLocation().X);TestValues.Add(TEXT("carriage_yaw"),Carriage->GetActorRotation().Yaw);
         UE_LOG(LogTemp,Display,TEXT("CHAOS_CARRIAGE %s impulse=%s"),*Carriage->LastContact,*Carriage->LastImpulseNs.ToString());

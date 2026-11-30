@@ -64,6 +64,8 @@ public:
     FString Summary() const;
     void PublishInspection();
     bool PartPose(const FString& Id,FTransform& Pose) const;
+    bool WheelCloseupTarget(int32 PreferredIndex,int32& WheelIndex,FVector& Wheel,FVector& Hub,
+        FQuat& BodyRotation,FString& Stage) const;
     void SetObservationProvider(TSharedPtr<IFactoryChaosObservationProvider> Provider)
     {ObservationProvider=MoveTemp(Provider);}
     UPROPERTY(EditAnywhere,Category="Chaos|Transport",meta=(Units="kg")) double ChassisMassKg=600;

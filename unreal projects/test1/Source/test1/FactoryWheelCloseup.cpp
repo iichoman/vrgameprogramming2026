@@ -1,6 +1,7 @@
 #include "FactoryRuntime.h"
 #include "AutonomousAssemblyLine.h"
 #include "WheelAssemblyCell.h"
+#include "FactoryChaosSimulation.h"
 #include "CamryAssembly.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -43,6 +44,11 @@ bool InWheelWork(EWheelStage Stage)
 int32 AFactoryRuntime::WheelCloseupActiveIndex() const
 {
     if(WheelCloseupIndex>=0&&WheelCloseupIndex<4)return WheelCloseupIndex;
+    if(IsValid(ChaosSimulation)&&ChaosSimulation->IsPrepared())
+    {
+        int32 Index=INDEX_NONE;FVector Wheel,Hub;FQuat Rotation;FString Stage;
+        return ChaosSimulation->WheelCloseupTarget(INDEX_NONE,Index,Wheel,Hub,Rotation,Stage)?Index:INDEX_NONE;
+    }
     const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
     if(!IsValid(Cell))return INDEX_NONE;
     if(Cell->bLaserScanFrontLeftHub)
@@ -71,6 +77,14 @@ int32 AFactoryRuntime::WheelCloseupActiveIndex() const
 
 FString AFactoryRuntime::WheelCloseupStatus() const
 {
+    if(IsValid(ChaosSimulation)&&ChaosSimulation->IsPrepared())
+    {
+        int32 Index=INDEX_NONE;FVector Wheel,Hub;FQuat Rotation;FString Stage;
+        if(!ChaosSimulation->WheelCloseupTarget(WheelCloseupIndex,Index,Wheel,Hub,Rotation,Stage))
+            return TEXT("Chaos 휠 작업 연결 대기");
+        return FString::Printf(TEXT("%s · %s 휠 · %s\nChaos 물리 위치 근접 영상 · 카메라 검사는 미연결"),
+            WheelCloseupIndex==INDEX_NONE?TEXT("자동 추적"):TEXT("고정 보기"),WheelName(Index),*Stage);
+    }
     const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
     if(!IsValid(Cell))return TEXT("휠 공정 연결 대기");
     const int32 Index=WheelCloseupActiveIndex();
@@ -101,6 +115,7 @@ FString AFactoryRuntime::WheelCloseupStatus() const
 
 float AFactoryRuntime::WheelCloseupScanProgress() const
 {
+    if(IsValid(ChaosSimulation)&&ChaosSimulation->IsPrepared())return -1.f;
     const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
     if(!IsValid(Cell)||!Cell->bLaserScanFrontLeftHub||WheelCloseupActiveIndex()!=0)return -1.f;
     double Latest=-1;
@@ -157,7 +172,7 @@ void AFactoryRuntime::ToggleWheelCloseup()
     {Status=TEXT("근접 카메라: 휠 조립 라인 연결이 필요합니다.");return;}
     // The close-up is specifically a laser inspection view; enable its supported
     // front-left scan before the next cycle so opening the view is sufficient.
-    TestAssemblyLine->WheelCell->bLaserScanFrontLeftHub=true;
+    if(!IsValid(ChaosSimulation))TestAssemblyLine->WheelCell->bLaserScanFrontLeftHub=true;
     if(!IsValid(WheelCloseupCapture))
     {
         WheelCloseupTarget=NewObject<UTextureRenderTarget2D>(this,TEXT("WheelCloseupFeed"));
@@ -193,17 +208,27 @@ void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
     WheelCloseupCaptureDelay-=FMath::Max(0.f,DeltaSeconds);
     if(WheelCloseupCaptureDelay>0)return;
     WheelCloseupCaptureDelay=.1f; // 10 Hz keeps the extra render pass bounded.
-    const int32 Index=WheelCloseupActiveIndex();
+    int32 Index=WheelCloseupActiveIndex();
     if(Index<0||Index>=4)return;
-    const FVector Wheel=Cell->GetWheelWorld(Index).GetLocation();
-    const FVector Hub=Cell->GetMountTargetWorld(Index).GetLocation();
-    const FWheelLane* Lane=Cell->LaneForWheel(Index);
-    const bool bWatchingHubScan=Index==0&&Cell->bLaserScanFrontLeftHub&&Lane
+    FVector Wheel,Hub;FQuat BodyRotation;
+    const bool bChaos=IsValid(ChaosSimulation)&&ChaosSimulation->IsPrepared();
+    if(bChaos)
+    {
+        FString Stage;
+        if(!ChaosSimulation->WheelCloseupTarget(WheelCloseupIndex,Index,Wheel,Hub,BodyRotation,Stage))return;
+    }
+    else
+    {
+        Wheel=Cell->GetWheelWorld(Index).GetLocation();
+        Hub=Cell->GetMountTargetWorld(Index).GetLocation();
+        BodyRotation=IsValid(Cell->Assembly)?Cell->Assembly->GetBodyFrame()->GetComponentQuat():FQuat::Identity;
+    }
+    const FWheelLane* Lane=bChaos?nullptr:Cell->LaneForWheel(Index);
+    const bool bWatchingHubScan=!bChaos&&Index==0&&Cell->bLaserScanFrontLeftHub&&Lane
         &&(Lane->Stage==EWheelStage::Idle||Lane->Stage==EWheelStage::ApproachPickup
             ||Lane->Stage==EWheelStage::RecheckHub||Lane->Stage==EWheelStage::ScanDock
             ||Lane->Stage==EWheelStage::ScanPreMount);
     const FVector Focus=bWatchingHubScan?Hub:(FVector::Distance(Wheel,Hub)<100?(Wheel+Hub)*.5:Wheel);
-    const FQuat BodyRotation=IsValid(Cell->Assembly)?Cell->Assembly->GetBodyFrame()->GetComponentQuat():FQuat::Identity;
     const double Side=Index<2?-1.:1.;
     const FVector DefaultOffset(-70,Side*WheelCloseupDistanceCm,65);
     const FQuat ManualRotation=FRotator(WheelCloseupPitchDeg,WheelCloseupYawDeg,0).Quaternion();
