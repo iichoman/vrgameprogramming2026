@@ -11,25 +11,59 @@
 #include "DoorInspectionComponent.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonSerializer.h"
+#include "EngineUtils.h"
+#include "UObject/UObjectIterator.h"
+#include "UObject/UObjectGlobals.h"
+#include "Async/Async.h"
 
 namespace
 {
 const FString Types[]={TEXT("assembly_wheel_left"),TEXT("assembly_wheel_right"),TEXT("assembly_door")};
 }
-const ARobotArm* AFactoryRuntime::AssemblyRobotTemplate(const FString& TypeId) const
+const FFactoryRobotCalibration* AFactoryRuntime::AssemblyCalibration(const FString& TypeId) const
 {
-    for(int32 I=0;I<3;++I)if(Types[I]==TypeId&&AssemblyTemplates.IsValidIndex(I))return AssemblyTemplates[I];
-    return nullptr;
+    return RobotCalibrations.FindByPredicate([&](const auto& C){return C.TypeId==TypeId&&C.IsValid();});
 }
+FName AFactoryRuntime::AssemblyRuntimeTag() const
+{return FName(*(TEXT("FactoryRuntime.")+AssemblyRuntimeId.ToString(EGuidFormats::Digits)+TEXT(".")+GetName()));}
 bool AFactoryRuntime::IsPaletteTypeAllowed(const FString& Id) const
 {
     return bUseAssemblyIntegration?(Id==TEXT("zone")||AFactoryAssemblyEquipment::IsAssemblyType(Id)):!AFactoryAssemblyEquipment::IsAssemblyType(Id);
 }
-void AFactoryRuntime::InitializeAssemblyCatalog()
+bool AFactoryRuntime::InitializeAssemblyCatalog()
 {
-    auto* L=TestAssemblyLine.Get();if(!L||!L->WheelCell||!L->DoorCell)return;
-    if(AssemblyTemplates.Num()!=3)
-        AssemblyTemplates={L->WheelCell->LeftRobot,L->WheelCell->RightRobot,L->DoorCell->Robot};
+    auto* L=TestAssemblyLine.Get();if(!L||!L->WheelCell||!L->DoorCell)return false;
+    if(!AssemblyRuntimeId.IsValid())AssemblyRuntimeId=FGuid::NewGuid();
+    // Register once per module lifetime; enumerate current objects after reinstancing,
+    // rather than retaining pointers to the pre-patch world actors.
+    static const FDelegateHandle ReloadHook=FCoreUObjectDelegates::ReloadCompleteDelegate.AddLambda([](EReloadCompleteReason){
+        for(TObjectIterator<AFactoryRuntime> It;It;++It)
+            if(IsValid(*It)&&!It->IsTemplate()&&!It->HasAnyFlags(RF_NewerVersionExists)&&It->GetWorld()&&It->bUseAssemblyIntegration)
+            {
+                It->QueueAssemblyReloadRecovery();
+                if(!It->GetWorld()->IsGameWorld())
+                {
+                    const TWeakObjectPtr<AFactoryRuntime> Weak(*It);
+                    AsyncTask(ENamedThreads::GameThread,[Weak](){if(Weak.IsValid())Weak->RecoverAssemblyAfterReload();});
+                }
+            }
+    });
+    TArray<ARobotArm*> Legacy;
+    const TArray<ARobotArm*> Inputs={L->WheelCell->LeftRobot.Get(),L->WheelCell->RightRobot.Get(),L->DoorCell->Robot.Get()};
+    for(int32 I=0;I<3;++I)
+    {
+        auto* Source=AssemblyTemplates.IsValidIndex(I)&&IsValid(AssemblyTemplates[I])?AssemblyTemplates[I].Get():Inputs[I];
+        if(!AssemblyCalibration(Types[I]))
+        {
+            if(!IsValid(Source)||Cast<AFactoryAssemblyEquipment>(Source->GetOwner()))
+            {Status=TEXT("원본 로봇 보정 데이터가 없습니다: ")+Types[I];return false;}
+            FFactoryRobotCalibration C;C.Capture(Types[I],*Source);
+            if(!C.IsValid()){Status=TEXT("로봇 보정 데이터가 잘못되었습니다: ")+Types[I];return false;}
+            RobotCalibrations.Add(MoveTemp(C));
+        }
+        for(auto* A:{Source,Inputs[I]})if(IsValid(A)&&!Cast<AFactoryAssemblyEquipment>(A->GetOwner()))Legacy.AddUnique(A);
+    }
+    if(auto* A=L->RightDoorRobot.Get();IsValid(A)&&!Cast<AFactoryAssemblyEquipment>(A->GetOwner()))Legacy.AddUnique(A);
     if(CalibratedLeftRear.Num()!=6)CalibratedLeftRear=L->WheelCell->LeftRearApproachAnglesDegrees;
     if(CalibratedRightRear.Num()!=6)CalibratedRightRear=L->WheelCell->RightRearApproachAnglesDegrees;
     // Migrate only the old fixed-cell map. A v3 layout with deleted robots stays deleted.
@@ -38,39 +72,35 @@ void AFactoryRuntime::InitializeAssemblyCatalog()
         Source->TryGetNumberField(TEXT("version"),Version);
     for(int32 I=0;I<3;++I)
     {
-        auto* T=AssemblyTemplates[I].Get();if(!IsValid(T))continue;
+        const auto* T=AssemblyCalibration(Types[I]);if(!T)continue;
         if(Version<3)
         {
             const auto* D=Registry->Find(Types[I]);if(!D)continue;
             FFactoryLayoutItem Item;Item.Id=TEXT("default_")+Types[I];Item.TypeId=Types[I];
             Item.NameKo=D->NameKo;Item.NameEn=D->NameEn;Item.Size=D->FootprintCm;
-            Item.Kind=EFactoryItemKind::ArticulatedRobot;Item.Position=FVector2D(T->GetActorLocation());Item.Yaw=T->GetActorRotation().Yaw;
+            Item.Kind=EFactoryItemKind::ArticulatedRobot;Item.Position=FVector2D(T->BaseWorld.GetLocation());Item.Yaw=T->BaseWorld.Rotator().Yaw;
             if(!Layout.Find(Item.Id))Layout.Items.Add(Item);
             Layout.AssemblyBindings.Add(Types[I],Item.Id);
         }
-        T->SetActorHiddenInGame(true);T->SetActorEnableCollision(false);T->SetActorTickEnabled(false);
-#if WITH_EDITOR
-        T->SetIsTemporarilyHiddenInEditor(true);
-#endif
     }
     FactoryTasks::MigrateLegacy(Layout);
-    // The fixed-line map can contain a second door robot as well as the three
-    // calibration templates. Its factory replacement must not leave a duplicate
-    // physical arm at the same base. Do not hide independently added equipment.
-    if(auto* Legacy=L->RightDoorRobot.Get();IsValid(Legacy)&&!Cast<AFactoryAssemblyEquipment>(Legacy->GetOwner()))
+    // Capture every required source before removing anything; unrelated robots survive.
+    AssemblyTemplates.Reset();
+    for(auto* A:Legacy)
     {
-        Legacy->SetActorHiddenInGame(true);Legacy->SetActorEnableCollision(false);Legacy->SetActorTickEnabled(false);
-#if WITH_EDITOR
-        Legacy->SetIsTemporarilyHiddenInEditor(true);
-#endif
+        if(L->WheelCell->LeftRobot==A)L->WheelCell->LeftRobot=nullptr;
+        if(L->WheelCell->RightRobot==A)L->WheelCell->RightRobot=nullptr;
+        if(L->DoorCell->Robot==A)L->DoorCell->Robot=nullptr;
+        if(L->RightDoorRobot==A)L->RightDoorRobot=nullptr;
+        A->Destroy();
     }
     EnsureRightDoor();
     if(Layout.LayoutVersion<5)
     {
         const auto* Spec=FactoryTasks::Find(TEXT("door_fr"));
-        if(!Spec){Status=TEXT("오른쪽 도어 작업 정의가 로드되지 않았습니다. 프로젝트 모듈을 다시 불러오세요.");UE_LOG(LogTemp,Error,TEXT("%s"),*Status);return;}
+        if(!Spec){Status=TEXT("오른쪽 도어 작업 정의가 로드되지 않았습니다. 프로젝트 모듈을 다시 불러오세요.");UE_LOG(LogTemp,Error,TEXT("%s"),*Status);return false;}
         // Upgrade once; a user-deleted v5 robot is never respawned by this migration.
-        const auto* D=Registry->Find(TEXT("assembly_door"));const auto* T=AssemblyRobotTemplate(TEXT("assembly_door"));
+        const auto* D=Registry->Find(TEXT("assembly_door"));const auto* T=AssemblyCalibration(TEXT("assembly_door"));
         auto* Car=L->WheelCell->Assembly.Get();
         if(D&&T&&Car)
         {
@@ -79,7 +109,7 @@ void AFactoryRuntime::InitializeAssemblyCatalog()
             const FQuat Q(FVector::UpVector,PI);const FTransform M(Q,Right.GetLocation()-Q.RotateVector(Left.GetLocation()));
             auto Station=L->VehicleAtWheelStation;Station.AddToTranslation(L->DoorStationOffsetCm);
             const auto Body=Car->GetBodyFrame()->GetComponentTransform().GetRelativeTransform(Car->GetActorTransform())*Station;
-            const auto P=(T->GetActorTransform().GetRelativeTransform(Body)*M)*Body;
+            const auto P=(T->BaseWorld.GetRelativeTransform(Body)*M)*Body;
             FFactoryLayoutItem I;I.Id=TEXT("default_door_second");I.TypeId=TEXT("assembly_door");I.NameKo=TEXT("도어 로봇 2");I.NameEn=TEXT("Door Robot 2");
             I.Kind=EFactoryItemKind::ArticulatedRobot;I.Position=FVector2D(P.GetLocation());I.Yaw=P.Rotator().Yaw;I.Size=D->FootprintCm;
             if(!Layout.Find(I.Id))Layout.Items.Add(I);
@@ -105,6 +135,7 @@ void AFactoryRuntime::InitializeAssemblyCatalog()
         }
         Layout.LayoutVersion=6;
     }
+    return true;
 }
 void AFactoryRuntime::BindAssemblyRobots()
 {
@@ -145,16 +176,16 @@ void AFactoryRuntime::BindAssemblyRobots()
     for(int32 Lane=0;Lane<4;++Lane)
     {
         const int32 Index=Lane,Side=Index/2;
-        const auto* Arm=W->TaskRobots[Index].Get();auto* T=const_cast<ARobotArm*>(AssemblyRobotTemplate(Types[Side]));
+        const auto* Arm=W->TaskRobots[Index].Get();const auto* T=AssemblyCalibration(Types[Side]);
         const auto& Original=Side==0?CalibratedLeftRear:CalibratedRightRear;
         auto& Angles=W->RearTransit[Lane];Angles=Original;
-        if(Arm&&T&&!Arm->GetActorTransform().Equals(T->GetActorTransform(),.001))
+        if(Arm&&T&&!Arm->GetActorTransform().Equals(T->BaseWorld,.001))
         {
-            T->InitializeArm();TArray<double> Radians;for(double D:Original)Radians.Add(FMath::DegreesToRadians(D));FTransform Local;
+            TArray<double> Radians;for(double D:Original)Radians.Add(FMath::DegreesToRadians(D));FTransform Local;
             Angles.Reset();
-            if(FRobotKinematics::ForwardKinematics(T->GetDefinitions(),Radians,T->ToolInLastJointCm,Local))
+            if(FRobotKinematics::ForwardKinematics(T->Definitions(),Radians,T->ToolInLastJointCm,Local))
             {
-                const auto Goal=(Local*T->GetActorTransform()).GetRelativeTransform(Arm->GetActorTransform());
+                const auto Goal=(Local*T->BaseWorld).GetRelativeTransform(Arm->GetActorTransform());
                 auto Solution=FRobotKinematics::SolveInverseKinematics(Arm->GetDefinitions(),Arm->ToolInLastJointCm,Goal,Radians);
                 if(!Solution.IsSuccess())
                 {

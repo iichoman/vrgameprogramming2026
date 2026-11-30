@@ -4,35 +4,60 @@
 #include "WheelGripperGeometry.h"
 #include "DoorGripperGeometry.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 
 bool AFactoryAssemblyEquipment::IsAssemblyType(const FString& Id)
-{ return Id==TEXT("assembly_wheel_left")||Id==TEXT("assembly_wheel_right")||Id==TEXT("assembly_door"); }
+{return Id==TEXT("assembly_wheel_left")||Id==TEXT("assembly_wheel_right")||Id==TEXT("assembly_door");}
 
 void AFactoryAssemblyEquipment::Configure(const FFactoryLayoutItem& Item,UStaticMesh*)
 {
     Super::Configure(Item,nullptr);
-    if(IsValid(Arm))Arm->Destroy();
     auto* Runtime=Cast<AFactoryRuntime>(GetOwner());
-    const auto* Source=Runtime?Runtime->AssemblyRobotTemplate(Item.EffectiveTypeId()):nullptr;
-    if(!IsValid(Source))return;
-    FActorSpawnParameters P;P.Owner=this;P.SpawnCollisionHandlingOverride=ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-    Arm=GetWorld()->SpawnActor<ARobotArm>(ARobotArm::StaticClass(),Item.Transform(),P);
-    if(!Arm)return;
-    // Copy calibration data, never mutable controller/sensor state or object references.
-    Arm->Joints=Source->Joints;Arm->MeshBindings=Source->MeshBindings;
-    Arm->ToolInLastJointCm=Source->ToolInLastJointCm;Arm->InitialAnglesDegrees=Source->InitialAnglesDegrees;
-    Arm->Kp=Source->Kp;Arm->Ki=Source->Ki;Arm->Kd=Source->Kd;Arm->MotorResponseSeconds=Source->MotorResponseSeconds;
-    Arm->CalibrationSource=Source->CalibrationSource;
-    Arm->WheelJaw=Source->WheelJaw;Arm->LinkMassKg=Source->LinkMassKg;Arm->LinkCOMCm=Source->LinkCOMCm;
-    Arm->JointInertiaKgM2=Source->JointInertiaKgM2;Arm->JointDriveLimitNm=Source->JointDriveLimitNm;
-    Arm->TorqueLimitScale=Source->TorqueLimitScale;
+    const auto* Data=Runtime?Runtime->AssemblyCalibration(Item.EffectiveTypeId()):nullptr;
+    if(!Data){ReleaseOwnedArm();return;}
+    const FName RuntimeTag=Runtime->AssemblyRuntimeTag();
+    const FName ItemTag(*(TEXT("FactoryItem.")+Item.Id));
+    TArray<ARobotArm*> Matches;
+    for(TActorIterator<ARobotArm> It(GetWorld());It;++It)
+        if(It->GetOwner()==this||It->GetAttachParentActor()==this||
+            (It->ActorHasTag(RuntimeTag)&&It->ActorHasTag(ItemTag)))Matches.Add(*It);
+    ARobotArm* Keep=IsValid(Arm)&&Matches.Contains(Arm.Get())?Arm.Get():(Matches.IsEmpty()?nullptr:Matches[0]);
+    for(auto* Other:Matches)if(Other!=Keep)Other->Destroy();
+    Arm=Keep;
+    if(!IsValid(Arm))
+    {
+        FActorSpawnParameters P;P.Owner=this;P.ObjectFlags|=RF_Transient;
+        P.SpawnCollisionHandlingOverride=ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+        Arm=GetWorld()->SpawnActor<ARobotArm>(ARobotArm::StaticClass(),Item.Transform(),P);
+    }
+    if(!IsValid(Arm))return;
+    Arm->SetOwner(this);Arm->Tags.AddUnique(RuntimeTag);Arm->Tags.AddUnique(ItemTag);
+    Arm->Halt();Data->Apply(*Arm);
     if(Item.EffectiveTypeId()==TEXT("assembly_wheel_left")||Item.EffectiveTypeId()==TEXT("assembly_wheel_right"))WheelGripperGeometry::Configure(*Arm);
     if(Item.EffectiveTypeId()==TEXT("assembly_door"))DoorGripperGeometry::Configure(*Arm);
     Arm->AttachToActor(this,FAttachmentTransformRules::KeepWorldTransform);
+    Arm->SetActorTransform(Item.Transform());Arm->SetActorHiddenInGame(false);
+#if WITH_EDITOR
+    Arm->SetIsTemporarilyHiddenInEditor(false);
+#endif
     Arm->SetActorTickEnabled(false);Arm->InitializeArm();
+}
+void AFactoryAssemblyEquipment::ReleaseOwnedArm()
+{
+    if(!GetWorld())return;
+    TArray<ARobotArm*> Owned;
+    for(TActorIterator<ARobotArm> It(GetWorld());It;++It)
+        if(It->GetOwner()==this||It->GetAttachParentActor()==this)Owned.Add(*It);
+    Arm=nullptr;
+    for(auto* A:Owned){A->Halt();A->Destroy();}
 }
 void AFactoryAssemblyEquipment::Destroyed()
 {
-    if(IsValid(Arm)){Arm->Halt();Arm->Destroy();}Arm=nullptr;
+    if(!HasAnyFlags(RF_NewerVersionExists))ReleaseOwnedArm();
     Super::Destroyed();
+}
+void AFactoryAssemblyEquipment::EndPlay(const EEndPlayReason::Type Reason)
+{
+    if(!HasAnyFlags(RF_NewerVersionExists))ReleaseOwnedArm();
+    Super::EndPlay(Reason);
 }

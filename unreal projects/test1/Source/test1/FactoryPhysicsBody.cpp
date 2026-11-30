@@ -1,0 +1,105 @@
+#include "FactoryPhysicsBody.h"
+#include "FactoryPhysicsConstraint.h"
+#include "FactoryCollisionShape.h"
+#include "Components/BoxComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
+#include "PhysicsEngine/PhysicsConstraintComponent.h"
+#include "PhysicalMaterials/PhysicalMaterial.h"
+
+AFactoryPhysicsBody::AFactoryPhysicsBody()
+{
+    PrimaryActorTick.bCanEverTick=true;PrimaryActorTick.TickGroup=TG_PostPhysics;
+    Body=CreateDefaultSubobject<UFactoryCollisionShape>(TEXT("ChaosBody"));SetRootComponent(Body);
+    Body->SetMobility(EComponentMobility::Movable);Body->SetCollisionProfileName(TEXT("PhysicsActor"));
+    Body->SetCollisionResponseToChannel(ECC_Visibility,ECR_Ignore);
+    Body->SetCollisionResponseToChannel(ECC_Camera,ECR_Ignore);
+    Body->SetLinearDamping(.02f);Body->SetAngularDamping(.05f);
+    Body->BodyInstance.bUseCCD=true;
+    Body->SetNotifyRigidBodyCollision(true);Body->OnComponentHit.AddDynamic(this,&AFactoryPhysicsBody::Contact);
+    Body->BodyInstance.SetPositionSolverIterationCount(16);
+    Body->BodyInstance.SetVelocitySolverIterationCount(8);
+    Tags.Add(TEXT("FactoryPhysicsProxy"));
+}
+void AFactoryPhysicsBody::Contact(UPrimitiveComponent*,AActor* Other,UPrimitiveComponent* OtherComponent,FVector Impulse,const FHitResult&)
+{auto* Rigid=Cast<AFactoryPhysicsBody>(Other);LastContact=Rigid?Rigid->PartId:Other?Other->GetName()+TEXT("/")+(OtherComponent?OtherComponent->GetName():FString()):TEXT("world");LastImpulseNs=Impulse/100;}
+FBox AFactoryPhysicsBody::VisibleBounds(USceneComponent* Root)
+{
+    FBox Bounds(ForceInit);if(!Root)return Bounds;
+    TArray<USceneComponent*> Descendants;Root->GetChildrenComponents(true,Descendants);Descendants.Add(Root);
+    for(auto* C:Descendants)if(auto* M=Cast<UStaticMeshComponent>(C))
+        if(M->GetStaticMesh()&&M->IsVisible()&&!M->bHiddenInGame)
+            Bounds+=M->GetStaticMesh()->GetBoundingBox().TransformBy(M->GetComponentTransform().ToMatrixWithScale()*Root->GetComponentTransform().ToInverseMatrixWithScale());
+    return Bounds;
+}
+void AFactoryPhysicsBody::ConfigureBox(const FTransform& Pose,FVector Extent,double Mass,bool Simulate)
+{
+    Body->SetSimulatePhysics(false);SetActorTransform(Pose,false,nullptr,ETeleportType::TeleportPhysics);
+    Body->SetBoxExtent(Extent.ComponentMax(FVector(.5)));MassKg=Mass;
+    Material=NewObject<UPhysicalMaterial>(this);Material->Friction=.65f;Material->Restitution=.05f;
+    Body->SetPhysMaterialOverride(Material);Body->SetMassOverrideInKg(NAME_None,Mass,true);
+    EnableDynamics(Simulate);
+}
+bool AFactoryPhysicsBody::Configure(USceneComponent* Root,const FString& Id,double Mass,const FBox& Bounds)
+{
+    if(!Root||!Bounds.IsValid||!FMath::IsFinite(Mass)||Mass<=0)return false;
+    Visual=Root;PartId=Id;ShapeInVisual=FTransform(Bounds.GetCenter());
+    TArray<USceneComponent*> Descendants;Root->GetChildrenComponents(true,Descendants);Descendants.Add(Root);
+    for(auto* C:Descendants)if(auto* P=Cast<UPrimitiveComponent>(C))
+    {OriginalCollision.Add(P,P->GetCollisionEnabled());P->SetSimulatePhysics(false);P->SetCollisionEnabled(ECollisionEnabled::QueryOnly);}
+    ConfigureBox(ShapeInVisual*Root->GetComponentTransform(),Bounds.GetExtent(),Mass,false);
+    if(Id.StartsWith(TEXT("part_wheel_")))
+    {
+        CastChecked<UFactoryCollisionShape>(Body)->UseWheelCylinder(Bounds.GetExtent(),Id.EndsWith(TEXT("fl"))||Id.EndsWith(TEXT("rl"))?-1:1);
+        Body->SetMassOverrideInKg(NAME_None,Mass,true);
+    }
+    if(Id.Contains(TEXT("Bumper_"))||Id.Contains(TEXT("RunningGear_"))||Id.Contains(TEXT("Cockpit"))||Id.Contains(TEXT("_Review")))
+    {
+        if(!CastChecked<UFactoryCollisionShape>(Body)->UseSurfaceSections(Root,Bounds))return false;
+        Body->SetMassOverrideInKg(NAME_None,Mass,true);
+    }
+    return true;
+}
+FTransform AFactoryPhysicsBody::VisualPose() const {return ShapeInVisual.Inverse()*Body->GetComponentTransform();}
+void AFactoryPhysicsBody::SyncVisual()
+{
+    if(Visual.IsValid())Visual->SetWorldTransform(VisualPose(),false,nullptr,ETeleportType::TeleportPhysics);
+}
+void AFactoryPhysicsBody::EnableDynamics(bool Enable)
+{Body->SetSimulatePhysics(Enable);if(Enable){Body->WakeAllRigidBodies();Body->SetEnableGravity(true);}}
+void AFactoryPhysicsBody::ResetPose(const FTransform& Pose)
+{
+    Body->SetWorldTransform(ShapeInVisual*Pose,false,nullptr,ETeleportType::TeleportPhysics);
+    Body->SetPhysicsLinearVelocity(FVector::ZeroVector);Body->SetPhysicsAngularVelocityInRadians(FVector::ZeroVector);SyncVisual();
+}
+bool AFactoryPhysicsBody::HasFiniteState() const
+{return Body->GetComponentTransform().IsValid()&&!Body->GetPhysicsLinearVelocity().ContainsNaN()&&!Body->GetPhysicsAngularVelocityInRadians().ContainsNaN();}
+bool AFactoryPhysicsBody::InCaptureRegion(const FTransform& ContactInPart,const FTransform& OtherWorld,double PositionCm,double AngleDegrees) const
+{
+    // Use the solver body's pose, never the supplied measurement or its render follower.
+    const auto Actual=ContactInPart*VisualPose();
+    return FVector::Distance(Actual.GetLocation(),OtherWorld.GetLocation())<=PositionCm
+        &&Actual.GetRotation().AngularDistance(OtherWorld.GetRotation())<=FMath::DegreesToRadians(AngleDegrees);
+}
+void AFactoryPhysicsBody::Tick(float Dt){Super::Tick(Dt);SyncVisual();}
+void AFactoryPhysicsBody::EndPlay(const EEndPlayReason::Type Reason)
+{
+    for(auto& Pair:OriginalCollision)if(Pair.Key.IsValid())Pair.Key->SetCollisionEnabled(Pair.Value);
+    Super::EndPlay(Reason);
+}
+UPhysicsConstraintComponent* AFactoryPhysicsBody::Connect(AActor* Owner,UPrimitiveComponent* A,UPrimitiveComponent* B,const FTransform& Anchor,double Force,double Torque)
+{
+    if(!Owner||!A)return nullptr;
+    auto* J=NewObject<UFactoryPhysicsConstraint>(Owner,NAME_None,RF_Transient);Owner->AddInstanceComponent(J);
+    FTransform PhysicalAnchor=Anchor;PhysicalAnchor.RemoveScaling();
+    J->SetWorldTransform(PhysicalAnchor);J->RegisterComponent();J->SetDisableCollision(true);J->SetProjectionEnabled(false);
+    J->ConstraintInstance.DisableMassConditioning();J->ConstraintInstance.DisableParentDominates();
+    J->ConstraintInstance.SetShockPropagationParams(false,0);
+    J->SetLinearXLimit(LCM_Locked,0);J->SetLinearYLimit(LCM_Locked,0);J->SetLinearZLimit(LCM_Locked,0);
+    J->SetAngularSwing1Limit(ACM_Locked,0);J->SetAngularSwing2Limit(ACM_Locked,0);J->SetAngularTwistLimit(ACM_Locked,0);
+    if(Force>0)J->SetLinearBreakable(true,Force*100); // N -> kg cm/s²
+    if(Torque>0)J->SetAngularBreakable(true,Torque*10000); // Nm -> kg cm²/s²
+    J->SetConstrainedComponents(A,NAME_None,B,NAME_None);return J;
+}
+void AFactoryPhysicsBody::Release(UPhysicsConstraintComponent*& Joint)
+{if(IsValid(Joint)){Joint->BreakConstraint();Joint->DestroyComponent();}Joint=nullptr;}

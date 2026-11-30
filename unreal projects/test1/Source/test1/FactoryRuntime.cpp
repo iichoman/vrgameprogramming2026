@@ -1,4 +1,6 @@
 #include "FactoryRuntime.h"
+#include "FactoryChaosSimulation.h"
+#include "Misc/App.h"
 #include "AutonomousAssemblyLine.h"
 #include "FactoryEquipment.h"
 #include "FactoryAssemblyEquipment.h"
@@ -49,6 +51,8 @@ void Color(UStaticMeshComponent* C,FLinearColor Value)
 AFactoryRuntime::AFactoryRuntime()
 {
     PrimaryActorTick.bCanEverTick=true;
+    PrimaryActorTick.TickGroup=TG_PrePhysics;
+    ChaosSimulation=CreateDefaultSubobject<UFactoryChaosSimulation>(TEXT("ChaosSimulation"));
     AssemblyProcess=CreateDefaultSubobject<UFactoryAssemblyProcessRunner>(TEXT("AssemblyProcess"));
     WheelProcess=CreateDefaultSubobject<UFactoryWheelProcessRunner>(TEXT("WheelProcess"));
     RootComponent=CreateDefaultSubobject<USceneComponent>(TEXT("FactoryOrigin"));
@@ -66,10 +70,18 @@ UStaticMeshComponent* AFactoryRuntime::MakeMesh(USceneComponent* Parent,UStaticM
 }
 void AFactoryRuntime::ClearGenerated()
 {
+    if(ChaosSimulation)ChaosSimulation->Clear();
     if(InspectionState)InspectionState->RestoreOverlays();
     TArray<AFactoryEquipment*> Old;
-    for(TActorIterator<AFactoryEquipment> It(GetWorld());It;++It)if(It->GetOwner()==this)Old.Add(*It);
+    for(TActorIterator<AFactoryEquipment> It(GetWorld());It;++It)if(It->GetOwner()==this||(AssemblyRuntimeId.IsValid()&&It->ActorHasTag(AssemblyRuntimeTag())))Old.Add(*It);
     for(auto* A:Old)A->Destroy();
+    // Recover arms whose old adapter/reference was lost during reinstancing.
+    if(AssemblyRuntimeId.IsValid())
+    {
+        TArray<ARobotArm*> Orphans;
+        for(TActorIterator<ARobotArm> It(GetWorld());It;++It)if(It->ActorHasTag(AssemblyRuntimeTag()))Orphans.Add(*It);
+        for(auto* A:Orphans)A->Destroy();
+    }
     Equipment.Empty();
     for(int32 I=GeneratedComponents.Num()-1;I>=0;--I)
         if(IsValid(GeneratedComponents[I])){RemoveInstanceComponent(GeneratedComponents[I]);GeneratedComponents[I]->DestroyComponent();}
@@ -113,11 +125,12 @@ void AFactoryRuntime::Rebuild(bool bRefreshPanel)
     ClearGenerated();BuildShell();
     for(const auto& Item:Layout.Items)
     {
-        FActorSpawnParameters P;P.Owner=this;
+        FActorSpawnParameters P;P.Owner=this;P.ObjectFlags|=RF_Transient;
         const auto* D=Registry->Find(Item.EffectiveTypeId());
         if(!D)continue;
         auto* A=GetWorld()->SpawnActor<AFactoryEquipment>(D->ActorClass,Item.Transform(),P);
         if(!A)continue;
+        if(AssemblyRuntimeId.IsValid())A->Tags.AddUnique(AssemblyRuntimeTag());
         UStaticMesh* Override=D->VisualMesh;
         for(const auto& V:VisualOverrides)if(V.EquipmentKind.ToString()==FFactoryLayout::KindName(Item.Kind))Override=V.Mesh;
         A->Configure(Item,Override);A->SetLabelVisible(Item.Kind==EFactoryItemKind::Zone?bZoneLabels:bEquipmentLabels);Equipment.Add(Item.Id,A);
@@ -131,7 +144,7 @@ void AFactoryRuntime::BuildPreview()
     if(InitialLayoutJson.IsEmpty())Layout=FFactoryLayout::Default();
     else if(!FFactoryLayout::FromJson(InitialLayoutJson,Layout,Error)){Status=Error;return;}
     EnsureRegistry();if(!Registry->Validate(Layout,Error)){Status=Error;return;}
-    if(bUseAssemblyIntegration)InitializeAssemblyCatalog();
+    if(bUseAssemblyIntegration&&!InitializeAssemblyCatalog())return;
     InitialLayoutJson=Layout.ToJson();Rebuild();
 }
 bool AFactoryRuntime::VerifySetup() const
@@ -144,10 +157,15 @@ bool AFactoryRuntime::VerifySetup() const
 void AFactoryRuntime::BeginPlay()
 {
     Super::BeginPlay();
+    if(ChaosSimulation)ChaosSimulation->PrimaryComponentTick.AddPrerequisite(this,PrimaryActorTick);
+    if(FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosTest"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosCycleTest")))
+    {double Hz=120;FParse::Value(FCommandLine::Get(),TEXT("FactoryChaosHz="),Hz);FApp::SetUseFixedTimeStep(true);FApp::SetFixedDeltaTime(1./FMath::Clamp(Hz,15.,240.));}
     if(TestAssemblyLine)TestAssemblyLine->SetActorTickEnabled(false);
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryRuntimeAutoTest")))
     { bUseAssemblyIntegration=false; InitialLayoutJson=FFactoryLayout::Default().ToJson(); }
     LoadViewSettings();BuildPreview();
+    if(FParse::Param(FCommandLine::Get(),TEXT("FactoryRobotLifecycleTest")))
+    {const bool OK=RunRobotLifecycleChecks();FPlatformMisc::RequestExitWithStatus(false,OK?0:1);return;}
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryTaskAutoTest")))
     {const bool Ok=RunTaskAssignmentChecks();FPlatformMisc::RequestExitWithStatus(false,Ok?0:1);return;}
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryModularAutoTest")))
@@ -191,15 +209,30 @@ void AFactoryRuntime::EndPlay(const EEndPlayReason::Type Reason)
     }
     Super::EndPlay(Reason);
 }
+void AFactoryRuntime::RecoverAssemblyAfterReload()
+{
+    if(bAssemblyReloadPending)
+    {
+        bAssemblyReloadPending=false;
+        if(bUseAssemblyIntegration)
+        {
+            StopCycle();
+            if(!InitializeAssemblyCatalog()){RunState=EFactoryRunState::Fault;return;}
+            Rebuild();
+            Status=TEXT("코드 재로드 후 로봇 연결을 재구성했습니다. 배치는 유지하며 실행은 초기화했습니다.");
+        }
+    }
+}
 void AFactoryRuntime::Tick(float Dt)
 {
     Super::Tick(Dt);
+    RecoverAssemblyAfterReload();
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryDirectAutoTest"))&&!bUIProbeDone&&GetWorld()->GetTimeSeconds()>.5)
     {bUIProbeDone=true;const bool Ok=RunDirectEditChecks();FPlatformMisc::RequestExitWithStatus(false,Ok?0:1);return;}
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryInspectionAutoTest"))&&!bUIProbeDone&&GetWorld()->GetTimeSeconds()>.8)
     {bUIProbeDone=true;const bool Ok=RunInspectionChecks();FPlatformMisc::RequestExitWithStatus(false,Ok?0:1);return;}
     EditorTick();
-    if(bUseAssemblyIntegration && IsValid(TestAssemblyLine))TestAssemblyLine->DrawSensorVisualization();
+    if(bUseAssemblyIntegration && IsValid(TestAssemblyLine)){if(!ChaosSimulation||!ChaosSimulation->IsPrepared())TestAssemblyLine->DrawSensorVisualization();}
     else if(WheelProcess)WheelProcess->DrawFeatureVisualization();
     if(GetWorld()->GetTimeSeconds()>=Inspection().NextRefresh){RefreshInspection();Inspection().NextRefresh=GetWorld()->GetTimeSeconds()+.1;}
     UpdateObjectHighlights();
@@ -213,7 +246,7 @@ void AFactoryRuntime::Tick(float Dt)
         if(auto* PC=UGameplayStatics::GetPlayerController(this,0))if(!PC->IsInputKeyDown(EKeys::LeftMouseButton))OnPointerUp();
     }
     */
-    if(Active(RunState)||bUseAssemblyIntegration)
+    if(!bUseAssemblyIntegration&&Active(RunState))
     {
         // A slow geometry/render frame must not cause 120 expensive servo
         // updates in the next frame. Retain a bounded backlog, never enlarge Dt.
@@ -345,7 +378,7 @@ bool AFactoryRuntime::LoadLayout(const FString& Slot)
     if(!FFactoryLayout::FromJson(Json,Candidate,Error)){Status=TEXT("불러오기 거부: ")+Error;return false;}
     EnsureRegistry();if(!Registry->Validate(Candidate,Error)){Status=Error;return false;}
     if(bUseAssemblyIntegration){for(const auto& I:Candidate.Items)if(!IsPaletteTypeAllowed(I.EffectiveTypeId())){Status=TEXT("조립 모드에서 지원하지 않는 설비입니다.");return false;}}
-    BeginEdit();Layout=MoveTemp(Candidate);SelectedId.Empty();if(bUseAssemblyIntegration)InitializeAssemblyCatalog();Rebuild();EndEdit();SavedSnapshot=FromBackup?FString():Layout.ToJson();RefreshDirty();FitView();Status=TEXT("배치 ")+Slot+(FromBackup?TEXT(" 백업 복구 완료 · 다시 저장하세요."):TEXT(" 불러오기 완료"));return true;
+    BeginEdit();Layout=MoveTemp(Candidate);SelectedId.Empty();if(bUseAssemblyIntegration&&!InitializeAssemblyCatalog())return false;Rebuild();EndEdit();SavedSnapshot=FromBackup?FString():Layout.ToJson();RefreshDirty();FitView();Status=TEXT("배치 ")+Slot+(FromBackup?TEXT(" 백업 복구 완료 · 다시 저장하세요."):TEXT(" 불러오기 완료"));return true;
 }
 void AFactoryRuntime::RestoreDefault()
 {
@@ -417,7 +450,7 @@ bool AFactoryRuntime::SkipToNextProcess()
     return bUseAssemblyIntegration&&AssemblyProcess&&AssemblyProcess->SkipToNextProcess();
 }
 void AFactoryRuntime::ResetCycle(){if(bUseAssemblyIntegration)AssemblyProcess->Reset();else if(WheelProcess)WheelProcess->Reset();if(InspectionState){InspectionState->Sensors.Empty();InspectionState->NextRefresh=0;InspectionState->StartError.Empty();InspectionState->InteractionIssue.Reset();}bNeedsPanel=true;}
-void AFactoryRuntime::StepSimulation(double Dt){if(bUseAssemblyIntegration)AssemblyProcess->Step(Dt);else if(WheelProcess)WheelProcess->Step(Dt);}
+void AFactoryRuntime::StepSimulation(double Dt){if(bUseAssemblyIntegration){Status=TEXT("Chaos 시간은 월드 물리 틱에서 진행합니다. 동기 StepSimulation 반복은 지원하지 않습니다.");return;}if(WheelProcess)WheelProcess->Step(Dt);}
 FString AFactoryRuntime::StateText() const
 {
     if(bUseAssemblyIntegration){if(RunState==EFactoryRunState::Complete)return TEXT("조립 시퀀스 완료");if(RunState==EFactoryRunState::Transfer)return TEXT("통합 조립 실행 중");}

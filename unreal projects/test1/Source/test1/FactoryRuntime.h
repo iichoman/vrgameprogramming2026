@@ -5,7 +5,9 @@
 #include "FactoryLayoutModel.h"
 #include "FactoryEditHistory.h"
 #include "FactoryInspection.h"
+#include "FactoryRobotCalibration.h"
 #include "FactoryRuntime.generated.h"
+class UFactoryChaosSimulation;
 class AFactoryEquipment;
 class ARobotArm;
 class ADoorAssemblyCell;
@@ -48,12 +50,23 @@ public:
     UPROPERTY(EditInstanceOnly, Category="Factory|Integration") TObjectPtr<AAutonomousAssemblyLine> TestAssemblyLine;
     UFUNCTION() bool RunAssemblyIntegrationChecks();
     FString AssemblyMetrics() const;
-    const ARobotArm* AssemblyRobotTemplate(const FString& TypeId) const;
-    void InitializeAssemblyCatalog();
+    const FFactoryRobotCalibration* AssemblyCalibration(const FString& TypeId) const;
+    FName AssemblyRuntimeTag() const;
+    bool RunRobotLifecycleChecks();
+    void RecoverAssemblyAfterReload();
+    void QueueAssemblyReloadRecovery() { bAssemblyReloadPending=true; }
+    UPROPERTY() FGuid AssemblyRuntimeId;
+    // Native default, not an editable saved-map opt-out: factory_p1 production uses Chaos.
+    UPROPERTY(VisibleAnywhere, Category="Factory|Physics") TObjectPtr<UFactoryChaosSimulation> ChaosSimulation;
+    friend class UFactoryChaosSimulation;
+    UPROPERTY(VisibleInstanceOnly, Category="Factory|Calibration") TArray<FFactoryRobotCalibration> RobotCalibrations;
+    UPROPERTY(Transient) bool bAssemblyReloadPending=false;
+    bool InitializeAssemblyCatalog();
     void BindAssemblyRobots();
     bool ValidateAssemblyBindings(FString& Error) const;
     bool IsPaletteTypeAllowed(const FString& Id) const;
-    UPROPERTY(EditInstanceOnly, Category="Factory|Integration") TArray<TObjectPtr<ARobotArm>> AssemblyTemplates;
+    // Legacy map input only: consumed and cleared after value migration.
+    UPROPERTY() TArray<TObjectPtr<ARobotArm>> AssemblyTemplates;
     UPROPERTY() TArray<double> CalibratedLeftRear;
     UPROPERTY() TArray<double> CalibratedRightRear;
     UFUNCTION() bool RunModularEditorChecks();

@@ -86,6 +86,7 @@ public:
     bool WasProcessSkipped(FName Id) const { return SkippedProcesses.Contains(Id); }
     virtual void BeginPlay() override;
     virtual void Tick(float Seconds) override;
+    const TArray<TObjectPtr<class UStaticMeshComponent>>& GetLiftSupports() const {return LiftSupports;}
 protected:
     UPROPERTY() TArray<TObjectPtr<class UStaticMeshComponent>> LiftSupports;
     void UpdateLiftSupports();

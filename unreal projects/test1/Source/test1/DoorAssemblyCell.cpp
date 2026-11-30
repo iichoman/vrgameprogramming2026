@@ -1,5 +1,5 @@
-#include "DoorFixture.h"
 #include "DoorAssemblyCell.h"
+#include "DoorFixture.h"
 #include "AssemblyDebugVisualization.h"
 #include "AssemblyModelContracts.h"
 #include "ReducedPartPhysics.h"

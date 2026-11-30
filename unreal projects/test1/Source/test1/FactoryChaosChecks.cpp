@@ -1,0 +1,198 @@
+#include "FactoryChaosSimulation.h"
+#include "FactoryPhysicsBody.h"
+#include "FactoryPhysicsConstraint.h"
+#include "FactoryRuntime.h"
+#include "AutonomousAssemblyLine.h"
+#include "RobotArm.h"
+#include "RobotChaosPhysics.h"
+#include "Components/BoxComponent.h"
+#include "PhysicsEngine/PhysicsConstraintComponent.h"
+#include "Dom/JsonObject.h"
+#include "Serialization/JsonSerializer.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Engine/World.h"
+#include "EngineUtils.h"
+
+namespace
+{
+class FUnavailableChaosObservationProvider final : public IFactoryChaosObservationProvider
+{
+public:
+    FFactoryChaosObservation Observe(const FString&,double) const override{return {};}
+};
+}
+
+bool UFactoryChaosSimulation::TickCycleCheck()
+{
+    auto* R=Runtime();if(!R)return true;
+    if(TestPhase==0)
+    {
+        TestPhase=1;R->TestAssemblyLine->ConfigureIncidentDemo(0);R->ResetCycle();
+        if(!Start()){Failure=R->Status;R->RunState=EFactoryRunState::Fault;}
+        return true;
+    }
+    if(TestPhase==99)return true;
+    if(R->RunState==EFactoryRunState::Complete||R->RunState==EFactoryRunState::Fault||Clock>400)
+    {
+        const bool OK=R->RunState==EFactoryRunState::Complete&&CompletedTasks==Jobs.Num()&&Jobs.Num()>0;
+        auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),OK);Report->SetStringField(TEXT("status"),R->Status);
+        Report->SetStringField(TEXT("summary"),Summary());Report->SetNumberField(TEXT("seconds"),Clock);
+        TArray<TSharedPtr<FJsonValue>> RobotRows;
+        for(auto Robot:Robots)if(Robot.IsValid())
+        {
+            auto O=MakeShared<FJsonObject>();TArray<double> Q,V;Robot->ChaosPhysics->ReadState(Q,V);
+            FTransform FK;FRobotKinematics::ForwardKinematics(Robot->GetDefinitions(),Q,Robot->ToolInLastJointCm,FK);FK*=Robot->GetActorTransform();
+            O->SetStringField(TEXT("robot"),Robot->GetName());O->SetStringField(TEXT("actual_tcp"),Robot->GetTCPWorld().ToString());
+            O->SetNumberField(TEXT("constraint_tcp_residual_cm"),FVector::Distance(FK.GetLocation(),Robot->GetTCPWorld().GetLocation()));
+            O->SetNumberField(TEXT("constraint_tcp_residual_deg"),FMath::RadiansToDegrees(FK.GetRotation().AngularDistance(Robot->GetTCPWorld().GetRotation())));
+            O->SetStringField(TEXT("last_status"),Robot->LastStatus);RobotRows.Add(MakeShared<FJsonValueObject>(O));
+            O->SetStringField(TEXT("tool_contact"),Robot->ChaosPhysics->Links.Last()->LastContact);
+            O->SetStringField(TEXT("tool_impulse_Ns"),Robot->ChaosPhysics->Links.Last()->LastImpulseNs.ToString());
+        }
+        Report->SetArrayField(TEXT("robots"),RobotRows);
+        TArray<TSharedPtr<FJsonValue>> Rows;
+        for(const auto& P:Parts)
+        {
+            auto O=MakeShared<FJsonObject>();O->SetStringField(TEXT("id"),P.Key);O->SetNumberField(TEXT("error_mm"),P.Value.ErrorMm);O->SetNumberField(TEXT("speed_mps"),P.Value.SpeedMps);
+            if(P.Value.Rigid.IsValid())
+            {O->SetStringField(TEXT("contact"),P.Value.Rigid->LastContact);O->SetStringField(TEXT("contact_impulse_Ns"),P.Value.Rigid->LastImpulseNs.ToString());O->SetStringField(TEXT("body_position"),P.Value.Rigid->GetActorLocation().ToString());}
+            if(auto* Grip=Cast<UFactoryPhysicsConstraint>(P.Value.Grip))
+            {O->SetBoolField(TEXT("solver_break_event"),Grip->bSolverBroken);O->SetNumberField(TEXT("grip_anchor_separation_cm"),Grip->AnchorSeparationCm);}
+            Rows.Add(MakeShared<FJsonValueObject>(O));
+        }
+        Report->SetArrayField(TEXT("parts"),Rows);FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
+        FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("FactoryChaosCycleReport.json")));
+        TestPhase=99;FPlatformMisc::RequestExitWithStatus(false,OK?0:1);return true;
+    }
+    return false;
+}
+
+void UFactoryChaosSimulation::TickChecks(double Dt)
+{
+    auto Check=[&](const TCHAR* Name,bool Pass){TestResults.Add({Name,Pass});UE_LOG(LogTemp,Display,TEXT("CHAOS_CHECK %s %s"),Name,Pass?TEXT("PASS"):TEXT("FAIL"));};
+    auto Finish=[&]()
+    {
+        bool OK=true;TArray<TSharedPtr<FJsonValue>> Rows;
+        for(auto& C:TestResults){auto O=MakeShared<FJsonObject>();O->SetStringField(TEXT("check"),C.Key);O->SetBoolField(TEXT("passed"),C.Value);Rows.Add(MakeShared<FJsonValueObject>(O));OK&=C.Value;}
+        auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),OK);Report->SetArrayField(TEXT("checks"),Rows);
+        auto Values=MakeShared<FJsonObject>();for(auto& V:TestValues)Values->SetNumberField(V.Key,V.Value);Report->SetObjectField(TEXT("measurements"),Values);
+        Report->SetStringField(TEXT("scope"),TEXT("Real world-stepped Chaos integration; proxy geometry and assumed parameters. Not OEM accuracy or full assembly acceptance."));
+        FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
+        FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("FactoryChaosReport.json")));
+        for(auto B:TestBodies)if(B.IsValid())B->Destroy();AFactoryPhysicsBody::Release(TestHold);AFactoryPhysicsBody::Release(TestBreak);
+        TestPhase=99;FPlatformMisc::RequestExitWithStatus(false,OK?0:1);
+    };
+    if(TestPhase==99)return;
+    if(TestPhase==0)
+    {
+        auto* R=Runtime();if(!R||!R->TestAssemblyLine)return;
+        R->TestAssemblyLine->ConfigureIncidentDemo(0);R->ResetCycle();
+        const bool Prepared=Start();Check(TEXT("factory_physical_scene_created"),Prepared);
+        if(!Prepared){UE_LOG(LogTemp,Error,TEXT("CHAOS_SETUP %s"),*R->Status);Finish();return;}
+        bRunning=false;
+        Check(TEXT("all_registered_parts_have_chaos_bodies"),Parts.Num()>=8&&BodyCount>=34);
+        bool Dynamic=true;for(auto B:Bodies)Dynamic&=B.IsValid()&&B->Body->IsSimulatingPhysics();
+        for(auto Robot:Robots)Dynamic&=Robot.IsValid()&&Robot->ChaosPhysics->Active();
+        Check(TEXT("vehicle_parts_and_robot_links_simulate"),Dynamic);
+        const auto& Part=Parts[TEXT("part_wheel_fl")];
+        FTransform Distant=Part.Rigid->VisualPose();Distant.AddToTranslation(FVector(0,0,100));
+        Check(TEXT("distant_contact_cannot_create_grip"),!Part.Rigid->InCaptureRegion(FTransform::Identity,Distant,1,3));
+        TestValues.Add(TEXT("body_count"),BodyCount);TestValues.Add(TEXT("module_count"),Parts.Num());
+        TestValues.Add(TEXT("carriage_start_x"),Carriage->Body->GetComponentLocation().X);
+        UE_LOG(LogTemp,Display,TEXT("CHAOS_GEOMETRY carriage=%s extent=%s visual=%s"),*Carriage->GetActorTransform().ToString(),*Carriage->Body->GetScaledBoxExtent().ToString(),*AFactoryPhysicsBody::VisibleBounds(Carriage->Visual.Get()).ToString());
+        for(auto& Pair:Parts)if(Pair.Key.StartsWith(TEXT("part_")))UE_LOG(LogTemp,Display,TEXT("CHAOS_GEOMETRY %s pos=%s extent=%s"),*Pair.Key,*Pair.Value.Rigid->GetActorLocation().ToString(),*Pair.Value.Rigid->Body->GetScaledBoxExtent().ToString());
+        CarriageTarget=Carriage->Body->GetComponentLocation()+FVector(50,0,0);
+        for(int I=0;I<6;++I)
+        {
+            FActorSpawnParameters P;P.Owner=GetOwner();P.ObjectFlags|=RF_Transient;P.SpawnCollisionHandlingOverride=ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+            auto* B=GetWorld()->SpawnActor<AFactoryPhysicsBody>(P);
+            const FVector Position=I<4?FVector(40000,40000+I*300,1000):FVector(40600,40000,I==4?50:0);
+            B->ConfigureBox(FTransform(Position),I==5?FVector(50,50,5):FVector(5),I==0?1:10,I!=5);
+            B->Body->SetLinearDamping(0);B->Body->SetAngularDamping(0);TestBodies.Add(B);
+        }
+        TestHold=AFactoryPhysicsBody::Connect(GetOwner(),TestBodies[2]->Body,nullptr,TestBodies[2]->GetActorTransform(),1000,1000);
+        TestBreak=AFactoryPhysicsBody::Connect(GetOwner(),TestBodies[3]->Body,nullptr,TestBodies[3]->GetActorTransform(),10,1000);
+        TestPhase=1;TestTime=0;return;
+    }
+    TestTime+=Dt;Clock+=Dt;DriveCarriage(Dt);Sample();
+    if(TestPhase==1)
+    {
+        for(int I=0;I<2;++I)TestBodies[I]->Body->AddForce(FVector(1000,0,0)); // 10 N
+        if(TestTime>=.5)
+        {
+            const double Drop=1000-TestBodies[0]->GetActorLocation().Z;
+            const double Other=1000-TestBodies[1]->GetActorLocation().Z;
+            TestValues.Add(TEXT("freefall_drop_cm"),Drop);TestValues.Add(TEXT("elapsed_s"),TestTime);
+            const double Expected=-GetWorld()->GetGravityZ()*.5*FMath::Square(TestTime);
+            Check(TEXT("freefall_matches_gravity"),FMath::Abs(Drop-Expected)<8);
+            Check(TEXT("freefall_independent_of_mass"),FMath::Abs(Drop-Other)<.5);
+            const double Ratio=TestBodies[0]->Body->GetPhysicsLinearVelocity().X/TestBodies[1]->Body->GetPhysicsLinearVelocity().X;
+            TestValues.Add(TEXT("mass_1kg_actual"),TestBodies[0]->Body->GetMass());TestValues.Add(TEXT("mass_10kg_actual"),TestBodies[1]->Body->GetMass());
+            FVector Impulse,AngularImpulse;TestBreak->GetConstraintForce(Impulse,AngularImpulse);
+            // UE 5.8 JointConstraintProxy returns impulses despite this API's name.
+            TestValues.Add(TEXT("last_constraint_linear_impulse_Ns"),Impulse.Size()/100);
+            TestValues.Add(TEXT("break_body_z"),TestBodies[3]->GetActorLocation().Z);
+            TestValues.Add(TEXT("force_velocity_mass_ratio"),Ratio);Check(TEXT("equal_force_inverse_mass_response"),FMath::Abs(Ratio-10)<.1);
+            Check(TEXT("support_holds_under_gravity"),FMath::Abs(TestBodies[2]->GetActorLocation().Z-1000)<1);
+            Check(TEXT("overload_releases_body_and_detects_integrity_loss"),TestBreak&&UFactoryPhysicsConstraint::Broken(TestBreak)&&TestBodies[3]->GetActorLocation().Z<990);
+            AFactoryPhysicsBody::Release(TestHold);TestPhase=2;TestTime=0;
+        }
+    }
+    else if(TestPhase==2&&TestTime>=1)
+    {
+        Check(TEXT("release_falls_without_pose_commands"),TestBodies[2]->GetActorLocation().Z<900);
+        bool Finite=true;double Worst=0;
+        for(auto B:Bodies)Finite&=B->HasFiniteState();
+        for(auto Robot:Robots)
+        {TArray<double> Q,V;Robot->ChaosPhysics->ReadState(Q,V);for(int I=0;I<Q.Num();++I)Worst=FMath::Max(Worst,FMath::Abs(Q[I]-Robot->GetAnglesRadians()[I]));}
+        TestValues.Add(TEXT("robot_hold_max_error_deg"),FMath::RadiansToDegrees(Worst));
+        Check(TEXT("articulations_hold_with_bounded_torque"),Worst<FMath::DegreesToRadians(1.));
+        Check(TEXT("finite_factory_state_after_solver_steps"),Finite);
+        Check(TEXT("collision_support_stops_falling_body"),FMath::Abs(TestBodies[4]->GetActorLocation().Z-10)<1&&TestBodies[4]->Body->GetPhysicsLinearVelocity().Size()<2);
+        bool VisualsMatch=true;for(auto B:Bodies)if(B->Visual.IsValid())VisualsMatch&=B->Visual->GetComponentTransform().Equals(B->VisualPose(),.01);
+        Check(TEXT("visible_meshes_follow_actual_bodies"),VisualsMatch);
+        Check(TEXT("carriage_moves_from_motor_force"),Carriage->Body->GetComponentLocation().X-TestValues[TEXT("carriage_start_x")]>5);
+        TestValues.Add(TEXT("carriage_end_x"),Carriage->GetActorLocation().X);TestValues.Add(TEXT("carriage_yaw"),Carriage->GetActorRotation().Yaw);
+        UE_LOG(LogTemp,Display,TEXT("CHAOS_CARRIAGE %s impulse=%s"),*Carriage->LastContact,*Carriage->LastImpulseNs.ToString());
+        for(auto Robot:Robots){TArray<double> Q,V;Robot->ChaosPhysics->ReadState(Q,V);for(int I=0;I<6;++I){TestValues.Add(Robot->GetName()+FString::Printf(TEXT("_axis%d_error_deg"),I),FMath::RadiansToDegrees(Q[I]-Robot->GetAnglesRadians()[I]));
+            auto* B=Robot->ChaosPhysics->Links[I].Get();
+            TestValues.Add(Robot->GetName()+FString::Printf(TEXT("_axis%d_mass_kg"),I),B->Body->GetMass());
+            UE_LOG(LogTemp,Display,TEXT("CHAOS_JOINT %s %d q=%.3f ref=%.3f vel=%.3f torque=%.3f contact=%s"),*Robot->GetName(),I,FMath::RadiansToDegrees(Q[I]),FMath::RadiansToDegrees(Robot->GetAnglesRadians()[I]),V[I],Robot->ChaosPhysics->TorqueNm[I],*B->LastContact);
+        }}
+        // Sensor dropout retains its acquisition timestamp, never silently substitutes truth.
+        const double SampleBefore=LastSample;bPublishMeasurements=false;Sample();
+        Check(TEXT("sensor_dropout_does_not_refresh_timestamp"),LastSample==SampleBefore);
+        bPublishMeasurements=true;
+        const double VehicleBefore=VehicleSampleTime;
+        const double PartBefore=Parts[TEXT("part_wheel_fl")].SampleTime;
+        const FTransform PoseBefore=Parts[TEXT("part_wheel_fl")].Measured;
+        SetObservationProvider(MakeShared<FUnavailableChaosObservationProvider>());
+        Clock+=SamplePeriod+.001;Sample();
+        Check(TEXT("external_sensor_dropout_does_not_substitute_chaos_truth"),
+            VehicleSampleTime==VehicleBefore&&Parts[TEXT("part_wheel_fl")].SampleTime==PartBefore
+            &&Parts[TEXT("part_wheel_fl")].Measured.Equals(PoseBefore));
+        SetObservationProvider(nullptr);
+        TestPhase=3;TestTime=0;Stop();
+    }
+    else if(TestPhase==3&&TestTime>=1)
+    {
+        Check(TEXT("stop_keeps_gravity_and_bodies_active"),Vehicle->Body->IsSimulatingPhysics()&&TestBodies[2]->Body->GetPhysicsLinearVelocity().Z<0);
+        const int Before=Bodies.Num();Clear();
+        Check(TEXT("reset_releases_all_managed_bodies"),Before>0&&Bodies.IsEmpty()&&Parts.IsEmpty()&&Robots.IsEmpty());
+        bPublishMeasurements=true;Runtime()->ResetCycle();
+        const bool Restarted=Start();Check(TEXT("physics_can_restart_after_reset"),Restarted);bRunning=false;
+        if(!Restarted){Finish();return;}
+        TestPhase=4;TestTime=0;
+    }
+    else if(TestPhase==4&&TestTime>.1)
+    {
+        int Count=0;for(TActorIterator<AFactoryPhysicsBody> It(GetWorld());It;++It)++Count;
+        Check(TEXT("restart_does_not_duplicate_physics_actors"),Count==BodyCount+Robots.Num()+TestBodies.Num());
+        bPublishMeasurements=false;bRunning=true;Clock+=MaxSampleAge+.01;DriveCarriage(.01);
+        Check(TEXT("expired_transport_measurement_stops_process"),!bRunning&&Runtime()->RunState==EFactoryRunState::Fault&&CompletedTasks==0);
+        bPublishMeasurements=true;
+        Clear();
+        Finish();
+    }
+}

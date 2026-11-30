@@ -1,5 +1,6 @@
 #include "FactorySensorChart.h"
 #include "FactoryRuntime.h"
+#include "FactoryChaosSimulation.h"
 #include "FactoryProcessRunner.h"
 #include "AutonomousAssemblyLine.h"
 #include "AssemblySituationCatalog.h"
@@ -211,7 +212,7 @@ void AFactoryRuntime::CreatePanel()
     Top->AddSlot().FillWidth(1).VAlign(VAlign_Center)[SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Text).Text_Lambda([this](){return FText::FromString(TEXT("공장 시뮬레이터  ·  ")+StateText()+(bDirty?TEXT("  • 미저장"):TEXT("")));})];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("실행"),[this](){if(!StartCycle()){RefreshInspection();OpenDetails(EFactoryDetailTab::Problems);}},Editing)];
     if(bUseAssemblyIntegration)Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("다음 공정"),[this](){SkipToNextProcess();},
-        TAttribute<bool>::CreateLambda([this](){return IsValid(TestAssemblyLine)&&TestAssemblyLine->CanSkipToNextProcess();}))];
+        TAttribute<bool>::CreateLambda([this](){return !ChaosSimulation&&IsValid(TestAssemblyLine)&&TestAssemblyLine->CanSkipToNextProcess();}))];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("정지"),[this](){StopCycle();},TAttribute<bool>::CreateLambda([this](){return RunState>=EFactoryRunState::Approach&&RunState<=EFactoryRunState::Verify;}))];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("편집 복귀"),[this](){ResetCycle();},TAttribute<bool>::CreateLambda([this](){return !CanEdit();}))];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("실행 취소"),[this](){UndoEdit();},TAttribute<bool>::CreateLambda([this](){return CanUndo();}))];
@@ -287,7 +288,13 @@ void AFactoryRuntime::CreatePanel()
     else if(Model.Tab==EFactoryDetailTab::Demo)
     {
         Label(TEXT("상황 시연"),true);
-        if(bUseAssemblyIntegration)
+        if(bUseAssemblyIntegration&&ChaosSimulation)
+        {
+            Label(TEXT("Chaos 물리 모드 · 이전 좌표 주입형 사고 시연은 사용하지 않습니다."));
+            Rows->AddSlot().AutoHeight()[Button(TEXT("정상 조건 준비"),[this](){if(IsValid(TestAssemblyLine)){TestAssemblyLine->ConfigureIncidentDemo(0);ResetCycle();}},Editing)];
+            Label(TEXT("질량·힘·진공·센서 주기는 FactoryRuntime / ChaosSimulation에서 설정합니다. 기존 시연 프리셋은 재검증 전까지 미지원입니다."));
+        }
+        else if(bUseAssemblyIntegration)
         {
             Label(TEXT("상황 선택 후 실행 · 다음 공정은 앞 공정을 건너뛰고 바로 시작합니다."));
             Dynamic([this](){return IsValid(TestAssemblyLine)?TestAssemblyLine->SituationSummary():TEXT("라인 연결 없음");});
@@ -329,9 +336,17 @@ void AFactoryRuntime::CreatePanel()
     else if(Model.Tab==EFactoryDetailTab::Sensors)
     {
         Label(TEXT("센서 모니터"),true);
-        if(bUseAssemblyIntegration)Dynamic([this](){return DemoEvidenceText(IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr);});
-        if(bUseAssemblyIntegration)
+        if(bUseAssemblyIntegration&&ChaosSimulation)
         {
+            Label(TEXT("실제 Chaos 자세·속도를 주기적으로 관측합니다. 카메라 영상 인식/레이저 품질 검사는 아직 연결하지 않았습니다."));
+            Rows->AddSlot().AutoHeight().Padding(0,4)[SNew(SCheckBox)
+                .IsChecked_Lambda([this](){return ChaosSimulation->bPublishMeasurements?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+                .OnCheckStateChanged_Lambda([this](ECheckBoxState V){ChaosSimulation->bPublishMeasurements=V==ECheckBoxState::Checked;})
+                [SNew(STextBlock).Font(Font).Text(FText::FromString(TEXT("자세 센서 전달 (끄면 측정 만료로 공정 중단)")))]];
+        }
+        else if(bUseAssemblyIntegration)
+        {
+            Dynamic([this](){return DemoEvidenceText(IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr);});
             Rows->AddSlot().AutoHeight().Padding(0,4)[SNew(SCheckBox)
                 .IsChecked_Lambda([this](){return IsValid(TestAssemblyLine)&&TestAssemblyLine->bShowSensorVisualization?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
                 .OnCheckStateChanged_Lambda([this](ECheckBoxState V){if(IsValid(TestAssemblyLine))TestAssemblyLine->SetSensorVisualization(V==ECheckBoxState::Checked);})

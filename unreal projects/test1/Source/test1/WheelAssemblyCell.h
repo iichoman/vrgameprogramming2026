@@ -396,6 +396,7 @@ public:
 	UFUNCTION() FTransform GetPickupWorld(int32 Index) const;
 	UFUNCTION() FString GetLaneStage(bool bLeft) const;
 	UFUNCTION() FTransform GetWheelWorld(int32 Index) const;
+    USceneComponent* PhysicalPartRoot(int32 Index) const {return WheelRoots.IsValidIndex(Index)?WheelRoots[Index].Get():nullptr;}
 	EWheelStage GetLeftStage() const { return Lanes[0].Stage; }
 	int32 GetActiveLeftWheelIndex() const { return Lanes[0].WheelIndex; }
 	UFUNCTION() bool IsWheelVisible(int32 Index) const;

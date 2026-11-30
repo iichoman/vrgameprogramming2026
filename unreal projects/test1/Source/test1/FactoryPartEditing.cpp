@@ -1,4 +1,5 @@
 #include "FactoryRuntime.h"
+#include "FactoryChaosSimulation.h"
 #include "FactoryAssemblyEquipment.h"
 #include "AutonomousAssemblyLine.h"
 #include "WheelAssemblyCell.h"
@@ -76,6 +77,7 @@ void AFactoryRuntime::ConfigurePartPlacement()
 }
 bool AFactoryRuntime::PartWorld(const FString& Id,FTransform& Pose) const
 {
+    if(ChaosSimulation&&ChaosSimulation->IsPrepared())return ChaosSimulation->PartPose(Id,Pose);
     const auto* S=Id.StartsWith(TEXT("part_"))?FactoryTasks::Find(Id.Mid(5)):nullptr;
     auto* L=TestAssemblyLine.Get();if(!S||!L||!L->WheelCell||!L->WheelCell->Assembly)return false;
     if(S->WheelIndex!=INDEX_NONE){Pose=L->WheelCell->GetPhysicalPartWorld(S->WheelIndex);return true;}
@@ -86,6 +88,7 @@ bool AFactoryRuntime::PartWorld(const FString& Id,FTransform& Pose) const
 }
 bool AFactoryRuntime::SetPartWorld(const FString& Id,const FTransform& Pose)
 {
+    if(ChaosSimulation&&ChaosSimulation->IsPrepared())return false;
     const auto* S=Id.StartsWith(TEXT("part_"))?FactoryTasks::Find(Id.Mid(5)):nullptr;
     auto* L=TestAssemblyLine.Get();if(!S||!L||!L->WheelCell||!L->WheelCell->Assembly||!Pose.IsValid())return false;
     if(S->WheelIndex!=INDEX_NONE)return L->WheelCell->SetPhysicalPartWorld(S->WheelIndex,Pose);
