@@ -23,6 +23,13 @@ bool SynchronousMotionTest()
 }
 }
 
+bool FRobotMotionRequest::UsesFixedWorkSlices()
+{
+    static const bool Requested=FParse::Param(FCommandLine::Get(),TEXT("FactoryDeterministicPlanning"))
+        ||(FApp::IsUnattended()&&FParse::Param(FCommandLine::Get(),TEXT("nullrhi")));
+    return Requested||!FApp::CanEverRender()||IsRunningCommandlet()||SynchronousMotionTest();
+}
+
 ARobotArm::ARobotArm()
 {
 	PrimaryActorTick.bCanEverTick = false;
@@ -226,7 +233,7 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
     // Cold CAD acceleration structures are built off-thread before planning.
     // Hold the current pose until ready, rather than counting asset preparation
     // against the IK budget or accepting unchecked geometry. Headless tests wait.
-    if(!MotionScene.PrepareGeometry(!FApp::CanEverRender()||SynchronousMotionTest()))
+    if(!MotionScene.PrepareGeometry(FRobotMotionRequest::UsesFixedWorkSlices()))
     {LastStatus=TEXT("충돌 형상 준비 중 · 로봇 대기");return true;}
     if(PendingMotion&&!AdvanceMotionPlanning())return false;
     const auto PreviousAngles=Angles;const auto PreviousControllers=Controllers;

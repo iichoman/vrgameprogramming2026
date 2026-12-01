@@ -1,0 +1,130 @@
+#include "FactoryCabinArm.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/World.h"
+#include "Engine/OverlapResult.h"
+#include "FactoryPhysicsBody.h"
+#include "Materials/MaterialInstanceDynamic.h"
+
+namespace
+{
+constexpr double LinkLength=220.;
+void Link(UStaticMeshComponent* Mesh,const FVector& Start,const FVector& End,double Width)
+{
+    Mesh->SetRelativeLocationAndRotation((Start+End)*.5,(End-Start).Rotation());
+    Mesh->SetRelativeScale3D(FVector((End-Start).Size(),Width,Width)/100.);
+}
+}
+
+UStaticMeshComponent* AFactoryCabinArm::Block(FVector Position,FVector Size,FLinearColor Color)
+{
+    auto* C=NewObject<UStaticMeshComponent>(this);
+    AddInstanceComponent(C);
+    C->SetupAttachment(VisualRoot);
+    C->SetMobility(EComponentMobility::Movable);
+    C->SetStaticMesh(LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cube")));
+    C->SetRelativeLocation(Position);
+    C->SetRelativeScale3D(Size/100.);
+    C->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    C->SetGenerateOverlapEvents(false);
+    // Source-mesh planners see this equipment as an obstacle. The bridge
+    // and arm links have an IK solution; the wrist has its own Chaos body.
+    C->SetCastShadow(false);
+    if(auto* M=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/DigitalTwin/Factory/Runtime/M_FactoryTint")))
+    {
+        auto* Tint=UMaterialInstanceDynamic::Create(M,C);
+        Tint->SetVectorParameterValue(TEXT("Tint"),Color);
+        C->SetMaterial(0,Tint);
+    }
+    C->RegisterComponent();
+    Parts.Add(C);
+    return C;
+}
+void AFactoryCabinArm::Configure(const FFactoryLayoutItem& Item,UStaticMesh* Replacement)
+{
+    Super::Configure(Item);
+    bGlass=Item.TypeId==TEXT("glazing_robot");
+    for(UStaticMeshComponent* Part:Parts)if(Part->ComponentHasTag(TEXT("EquipmentFootprint")))Part->SetVisibility(false);
+    const double RailHalfWidth=bGlass?705.:810.,BridgeHeight=bGlass?395.:350.;
+    const FLinearColor Steel(.18f,.23f,.27f),Accent=bGlass?FLinearColor(.035f,.52f,.67f):FLinearColor(.95f,.40f,.06f);
+    for(double Y:{-RailHalfWidth,RailHalfWidth})
+    {
+        Block(FVector(0,Y,BridgeHeight+20),FVector(650,16,20),Steel);
+        for(double X:{-312.,312.})
+            Block(FVector(X,Y,BridgeHeight/2),FVector(18,18,BridgeHeight+20),Steel);
+    }
+    Bridge=Block({},FVector(22,2*RailHalfWidth+18,20),Steel);
+    Carriage=Block({},FVector(42,55,28),Accent);
+    Upper=Block({},FVector(100,18,18),Accent);
+    Forearm=Block({},FVector(100,12,12),Accent);
+    Elbow=Block({},FVector(24,26,24),Steel);
+    Flange=Block({},FVector(12,12,8),Steel);
+    DisplayPose(Home());
+}
+FTransform AFactoryCabinArm::Home() const
+{
+    return FTransform(FVector(0,bGlass?420.:-420.,230.))*GetActorTransform();
+}
+bool AFactoryCabinArm::Solve(const FTransform& Shoe,FVector& A,FVector& B,FVector& C) const
+{
+    C=GetActorTransform().InverseTransformPosition(Shoe.TransformPosition(FVector(0,0,27)));
+    const double RailHalfWidth=bGlass?705.:810.,BridgeHeight=bGlass?395.:350.;
+    // Fold across the rail, away from the neighboring wheel/door stations.
+    // Offset the carriage towards the opposite side so the elbow folds up.
+    // Seat loads enter through either opening. Turn the elbow towards the
+    // occupied side aisle, with a continuous swivel across the centre aisle.
+    const double Swivel=HALF_PI*FMath::Clamp(C.Y/35.,-1.,1.);
+    const FVector Outward=bGlass?FVector::ForwardVector:FVector(FMath::Cos(Swivel),FMath::Sin(Swivel),0.);
+    const FVector Guide=C+(bGlass?75.:-75.)*Outward;
+    A=FVector(FMath::Clamp(Guide.X,-310.,310.),
+              FMath::Clamp(Guide.Y,-RailHalfWidth+20,RailHalfWidth-20),BridgeHeight);
+    FVector Delta=C-A;
+    const double D=Delta.Size();
+    if(D<1. || D>2*LinkLength || C.ContainsNaN())return false;
+    FVector Normal=FVector::VectorPlaneProject(Outward,Delta/D).GetSafeNormal();
+    if(Normal.IsNearlyZero())Normal=FVector::UpVector;
+    B=(A+C)*.5+Normal*FMath::Sqrt(FMath::Max(0.,LinkLength*LinkLength-D*D*.25));
+    return true;
+}
+bool AFactoryCabinArm::Tracks(const FTransform& Pose) const
+{
+    FVector A,B,C;
+    return Solve(Pose,A,B,C);
+}
+bool AFactoryCabinArm::LoadPathClear(const FTransform& Pose,const AActor* Wrist,FString& Blocker) const
+{
+    FVector A,B,C;
+    if(!Solve(Pose,A,B,C)){Blocker=TEXT("링크 도달 범위");return false;}
+    FCollisionQueryParams Query(SCENE_QUERY_STAT(CabinArmLinks),false,this);
+    Query.AddIgnoredActor(Wrist);
+    auto Clear=[&](FVector Start,FVector End,double Width,const TCHAR* Name)
+    {
+        Start=GetActorTransform().TransformPosition(Start);
+        End=GetActorTransform().TransformPosition(End);
+        const FVector Delta=End-Start;
+        TArray<FOverlapResult> Hits;
+        GetWorld()->OverlapMultiByObjectType(Hits,(Start+End)*.5,Delta.Rotation().Quaternion(),
+            FCollisionObjectQueryParams::AllObjects,FCollisionShape::MakeBox(FVector(Delta.Size(),Width,Width)*.5),Query);
+        for(const auto& Hit:Hits)
+        {
+            const auto* Comp=Hit.GetComponent();
+            if(!Comp||!Comp->IsPhysicsCollisionEnabled()||Comp->GetCollisionResponseToChannel(ECC_PhysicsBody)!=ECR_Block)continue;
+            const auto* Rigid=Cast<AFactoryPhysicsBody>(Hit.GetActor());
+            Blocker=FString(Name)+TEXT(" · ")+(Rigid?Rigid->PartId:GetNameSafe(Hit.GetActor()));
+            return false;
+        }
+        return true;
+    };
+    return Clear(A,B,18.,TEXT("상완")) && Clear(B,C,12.,TEXT("전완"));
+}
+void AFactoryCabinArm::DisplayPose(const FTransform& Pose)
+{
+    FVector A,B,C;
+    if(!Solve(Pose,A,B,C))return;
+    Bridge->SetRelativeLocation(FVector(A.X,0,A.Z+10));
+    Carriage->SetRelativeLocation(A);
+    Link(Upper,A,B,18.);
+    Link(Forearm,B,C,12.);
+    Elbow->SetRelativeLocation(B);
+    Flange->SetWorldLocationAndRotation(GetActorTransform().TransformPosition(C),Pose.GetRotation());
+}

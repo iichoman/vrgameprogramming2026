@@ -1,0 +1,259 @@
+// Included once by the simulation implementation. Drive one parked product
+// with real engine ticks. A failed test workpiece is explicitly reset to its
+// rack between cases so a dropped/blocked seat cannot mask the glazing result.
+#include "Dom/JsonObject.h"
+#include "Serialization/JsonSerializer.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#include "WheelAssemblyCell.h"
+#include "CamryAssembly.h"
+#include "Engine/StaticMesh.h"
+#include "ProfilingDebugging/TraceAuxiliary.h"
+
+void UFactoryChaosSimulation::TickModuleCheck(double Dt)
+{
+    if (TestPhase == 99) return;
+    auto Finish = [&](bool Final=true)
+    {
+        const int32 Expected = FMath::RoundToInt(TestValues.FindRef(TEXT("case_count")));
+        bool Passed = Expected > 0 && TestResults.Num()==Expected && Failure.IsEmpty();
+        int32 PassCount=0;
+        FString FirstFailure=Failure;
+        TArray<TSharedPtr<FJsonValue>> Rows;
+        for (const auto& Entry : TestResults)
+        {
+            auto Row = MakeShared<FJsonObject>();
+            FString Id, Detail;
+            Entry.Key.Split(TEXT("|"),&Id,&Detail);
+            Row->SetStringField(TEXT("module"),Id);
+            Row->SetStringField(TEXT("detail"),Detail);
+            Row->SetBoolField(TEXT("passed"),Entry.Value);
+            Row->SetNumberField(TEXT("measured_motion_cm"),TestValues.FindRef(Id+TEXT(".motion")));
+            Row->SetBoolField(TEXT("observed_grip"),TestValues.Contains(Id+TEXT(".grip")));
+            Row->SetNumberField(TEXT("wrist_instance"),TestValues.FindRef(Id+TEXT(".wrist")));
+            Row->SetNumberField(TEXT("empty_travel_to_rack_cm"),TestValues.FindRef(Id+TEXT(".empty_travel")));
+            Row->SetBoolField(TEXT("mount_intact_at_end"),TestValues.FindRef(Id+TEXT(".mount"))>0.);
+            Row->SetBoolField(TEXT("grip_released_at_end"),TestValues.FindRef(Id+TEXT(".released"))>0.);
+            Row->SetNumberField(TEXT("post_release_mount_seconds"),TestValues.FindRef(Id+TEXT(".hold")));
+            Row->SetNumberField(TEXT("end_speed_m_s"),TestValues.FindRef(Id+TEXT(".speed")));
+            if(TestValues.Contains(Id+TEXT(".anchor_L")))
+            {
+                Row->SetNumberField(TEXT("front_left_anchor_error_mm"),TestValues.FindRef(Id+TEXT(".anchor_L")));
+                Row->SetNumberField(TEXT("front_right_anchor_error_mm"),TestValues.FindRef(Id+TEXT(".anchor_R")));
+            }
+            Row->SetNumberField(TEXT("end_error_mm"),TestValues.FindRef(Id+TEXT(".error")));
+            if (const auto* Set=SeatRow(Id))
+            {
+                Row->SetNumberField(TEXT("observed_pickups"),Set->PickupCount);
+                TArray<TSharedPtr<FJsonValue>> Members;
+                for(const auto& M:Set->Members)
+                {
+                    auto Reading=MakeShared<FJsonObject>();
+                    Reading->SetStringField(TEXT("part"),M.Module.IsValid()?M.Module->ModuleId.ToString():TEXT("missing"));
+                    Reading->SetNumberField(TEXT("mesh_travel_cm"),M.TravelCm);
+                    Members.Add(MakeShared<FJsonValueObject>(Reading));
+                }
+                Row->SetArrayField(TEXT("seat_members"),Members);
+            }
+            Passed &= Entry.Value;
+            if(Entry.Value)++PassCount;
+            else if(FirstFailure.IsEmpty())FirstFailure=Id+TEXT(" · ")+Detail;
+            Rows.Add(MakeShared<FJsonValueObject>(Row));
+        }
+        auto Report=MakeShared<FJsonObject>();
+        RecordPhysicsSettings(*Report);
+        Report->SetStringField(TEXT("scope"),TEXT("Handling station on one parked physical product. Previously passed workpieces remain installed; failed workpieces are reset between cases."));
+        Report->SetBoolField(TEXT("complete"),Final);
+        TArray<TSharedPtr<FJsonValue>> Selection;
+        for(const FString& Id:ModuleSequence)Selection.Add(MakeShared<FJsonValueString>(Id));
+        Report->SetArrayField(TEXT("selection_order"),Selection);
+        Report->SetBoolField(TEXT("front_attachment_reset_verified"),TestValues.Contains(TEXT("front_attachment_reset")));
+        Report->SetBoolField(TEXT("success"),Passed);
+        Report->SetStringField(TEXT("failure"),FirstFailure);
+        Report->SetNumberField(TEXT("passed_count"),PassCount);
+        Report->SetNumberField(TEXT("expected_count"),Expected);
+        Report->SetNumberField(TEXT("seconds"),Clock);
+        Report->SetArrayField(TEXT("cases"),Rows);
+        FString Output;
+        FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Output));
+        FString Name=TEXT("FactoryModuleStationReport");
+        FString BatchInput,SingleInput;
+        if(FParse::Value(FCommandLine::Get(),TEXT("FactoryModuleCases="),BatchInput,false))Name+=TEXT("_batch");
+        else if (TestValues.Contains(TEXT("filtered")) && ModuleSequence.Num()==1)
+            Name+=TEXT("_")+ModuleSequence[0].RightChop(7);
+        else if(FParse::Value(FCommandLine::Get(),TEXT("FactoryModuleCase="),SingleInput))
+        {
+            SingleInput.RemoveFromStart(TEXT("module:"));
+            Name+=TEXT("_")+FPaths::MakeValidFileName(SingleInput.Left(80));
+        }
+        if(!Final)Name+=TEXT("_progress");
+        FFileHelper::SaveStringToFile(Output,*(FPaths::ProjectSavedDir()/(Name+TEXT(".json"))));
+        if(!Final)return;
+        TestPhase=99;
+        FPlatformMisc::RequestExitWithStatus(false,Passed?0:1);
+    };
+    if (TestPhase==0)
+    {
+        auto* R=Runtime();
+        if (!R || !R->TestAssemblyLine) return;
+        R->TestAssemblyLine->ConfigureIncidentDemo(0);
+        R->ResetCycle();
+        // Exercise an independent build/reset before the actual run. Inspect
+        // the scene after restoration so stray seat patches cannot pass simply
+        // because the underlying workpiece still has valid rail geometry.
+        auto* Wheel=R->TestAssemblyLine->WheelCell.Get();
+        auto* Car=Wheel?Wheel->Assembly.Get():nullptr;
+        FFactoryFrontSeatAttachments ResetCheck;
+        if(!ResetCheck.Build(Car,Failure)){Finish();return;}
+        ResetCheck.Reset();
+        int32 Originals=0,Patches=0;
+        for(TActorIterator<AVehicleProcessModule> It(GetWorld());It;++It)
+        {
+            if(It->VehicleFrame!=Car)continue;
+            TInlineComponentArray<UStaticMeshComponent*> Meshes(*It);
+            for(auto* Mesh:Meshes)if(UStaticMesh* Asset=Mesh->GetStaticMesh())
+            {
+                const FString Name=Asset->GetName();
+                Originals+=Name==TEXT("SM_CamryFull_Body_InterfaceReview_MetalDark_01")?1:0;
+                Patches+=(Name.StartsWith(TEXT("SM_Seat_Front_Attachment_")) || Name==TEXT("SM_Body_InterfaceReview_Remainder_Dark"))?1:0;
+            }
+        }
+        if(Originals!=1 || Patches!=0){Failure=TEXT("앞좌석 시험 초기화 후 원본/중복 형상 확인 실패");Finish();return;}
+        TestValues.Add(TEXT("front_attachment_reset"),1.);
+        if (!Start()){Failure=R->Status;Finish();return;}
+        FString Requested,Batch;
+        const bool Single=FParse::Value(FCommandLine::Get(),TEXT("FactoryModuleCase="),Requested);
+        const bool IsBatch=FParse::Value(FCommandLine::Get(),TEXT("FactoryModuleCases="),Batch,false);
+        if(Single && IsBatch){Failure=TEXT("단일 부품과 목록 시험의 동시 지정");Finish();return;}
+        if (Single || IsBatch)
+        {
+            TArray<FString> RequestedIds,Selection;
+            if(IsBatch)Batch.ParseIntoArray(RequestedIds,TEXT(","),false);
+            else RequestedIds.Add(Requested);
+            for(auto Id:RequestedIds)
+            {
+                Id.TrimStartAndEndInline();
+                if(!Id.StartsWith(TEXT("module:")))Id=TEXT("module:")+Id;
+                const auto* Found=ModuleSequence.FindByPredicate([&](const FString& Known){return Known.Equals(Id,ESearchCase::IgnoreCase);});
+                if(!Found||Selection.Contains(*Found)){Failure=TEXT("시험 부품 없음 또는 중복 · ")+Id;Finish();return;}
+                Selection.Add(*Found);
+            }
+            if(Selection.IsEmpty()){Failure=TEXT("시험 부품 목록이 비었습니다");Finish();return;}
+            ModuleSequence=MoveTemp(Selection);
+            TestValues.Add(TEXT("filtered"),1.);
+            if(IsBatch)TestValues.Add(TEXT("batch"),1.);
+        }
+        TestValues.Add(TEXT("case_count"),ModuleSequence.Num());
+        Clock=.001;
+        Sample();
+        TransferTo(ModuleDock(ModuleSequence[ModuleIndex]),ELineStage::DockCabin);
+        TestPhase=1;
+        return;
+    }
+    Clock+=Dt;
+    UpdateVacuumGrips(Dt);
+    Sample();
+    const bool Docked=DriveCarriage(Dt);
+    if (!bRunning || !Vehicle.IsValid()){Failure=TEXT("시험 차체 또는 운반 제어 소실 · ")+Failure;Finish();return;}
+    if (TestPhase==1)
+    {
+        StableTime=Docked && MeasuredVehicle.Equals(ModuleDock(ModuleSequence[ModuleIndex]),.2) ? StableTime+Dt : 0;
+        // Check translation and angular tolerance explicitly (quaternion
+        // component tolerance in Equals is too loose to certify docking).
+        if (MeasuredVehicle.GetRotation().AngularDistance(ModuleDock(ModuleSequence[ModuleIndex]).GetRotation())>FMath::DegreesToRadians(.5))StableTime=0;
+        if (StableTime>.4) { TestPhase=2;StableTime=0; }
+        else if ((PhaseTime+=Dt)>150) {Failure=TEXT("실내 도크 도달 실패");Finish();}
+        return;
+    }
+    if (!ModuleSequence.IsValidIndex(ModuleIndex)){Finish();return;}
+    auto& Part=Parts.FindChecked(ModuleSequence[ModuleIndex]);
+#if UE_TRACE_ENABLED
+    static const bool CaptureContact=FParse::Param(FCommandLine::Get(),TEXT("FactoryContactTrace"));
+    if(CaptureContact && !TestValues.Contains(TEXT("contact_trace_attempted")))
+    {
+        const FVector Center=Part.Rigid->ShapeInVisual.GetLocation();
+        const bool Near=IsValid(Part.Grip) &&
+            FVector::Dist(Part.Measured.TransformPosition(Center),Part.MeasuredTarget.TransformPosition(Center))<=15.;
+        if(!Near)TestValues.Remove(TEXT("contact_trace_since"));
+        else
+        {
+            const double Now=FPlatformTime::Seconds();
+            if(!TestValues.Contains(TEXT("contact_trace_since")))TestValues.Add(TEXT("contact_trace_since"),Now);
+            if(Now-TestValues[TEXT("contact_trace_since")]>=5.)
+            {
+                TestValues.Add(TEXT("contact_trace_attempted"),1.);
+                const auto File=FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir()/
+                    (TEXT("FactoryContact_")+Part.Id.RightChop(7)+TEXT("_")+ProductId.ToString(EGuidFormats::Digits)+TEXT(".utrace")));
+                const bool Saved=FTraceAuxiliary::WriteSnapshot(*File,16*1024*1024);
+                UE_LOG(LogTemp,Display,TEXT("FACTORY_CONTACT_TRACE saved=%d file=%s"),Saved,*File);
+            }
+        }
+    }
+#endif
+    const FTransform Rack=FFactoryModuleStation::SupplyPose(Part.Id,ModuleDock(Part.Id),Part.MountInVehicle);
+    const FString DistanceKey=Part.Id+TEXT(".motion");
+    TestValues.FindOrAdd(DistanceKey)=FMath::Max(TestValues.FindRef(DistanceKey),
+        FVector::Distance(Part.Rigid->VisualPose().GetTranslation(),Rack.GetTranslation()));
+    auto& ModuleStation=Handler(Part.Id);
+    const FString PreviousWrist=FFactoryModuleStation::UsesGlassArm(Part.Id)?TEXT("previous_glass_wrist"):TEXT("previous_seat_wrist");
+    const auto State=ModuleStation.Step(GetOwner(),*Vehicle.Get(),Part,Dt,Clock,MaxSampleAge,ActualVacuumPressurePa);
+    if(ModuleStation.CushionAnchorErrorMm.X>=0.)
+    {
+        TestValues.FindOrAdd(Part.Id+TEXT(".anchor_L"))=ModuleStation.CushionAnchorErrorMm.X;
+        TestValues.FindOrAdd(Part.Id+TEXT(".anchor_R"))=ModuleStation.CushionAnchorErrorMm.Y;
+    }
+    if (Part.bMounted) RegisterInstalledBody(Part.Rigid.Get());
+    if (IsValid(Part.Grip) && !UFactoryPhysicsConstraint::Broken(Part.Grip))
+        TestValues.FindOrAdd(Part.Id+TEXT(".grip"))=1;
+    const bool HasMount=IsValid(Part.Mount) && !UFactoryPhysicsConstraint::Broken(Part.Mount);
+    const bool Released=TestValues.Contains(Part.Id+TEXT(".grip")) && !IsValid(Part.Grip);
+    if(HasMount && Released)TestValues.FindOrAdd(Part.Id+TEXT(".hold"))+=Dt;
+    if (State==EFactoryModuleStep::Running)return;
+    TestValues.FindOrAdd(Part.Id+TEXT(".mount"))=HasMount?1.:0.;
+    TestValues.FindOrAdd(Part.Id+TEXT(".released"))=Released?1.:0.;
+    TestValues.FindOrAdd(Part.Id+TEXT(".speed"))=Part.SpeedMps;
+    TestValues.FindOrAdd(Part.Id+TEXT(".wrist"))=ModuleStation.ToolInstanceId();
+    TestValues.FindOrAdd(Part.Id+TEXT(".empty_travel"))=ModuleStation.MeasuredRackTravelCm;
+    const bool HandoffValid=!TestValues.Contains(PreviousWrist) ||
+        (TestValues.FindRef(PreviousWrist)==ModuleStation.ToolInstanceId() &&
+         ModuleStation.MeasuredRackTravelCm+.55>=ModuleStation.RackDistanceCm);
+    FString RowIssue;
+    const auto* SeatSet=SeatRow(Part.Id);
+    const bool Together=!SeatSet || SeatSet->CheckVisuals(Part.Rigid->VisualPose(),RowIssue);
+    const bool Passed=State==EFactoryModuleStep::Complete && HandoffValid && Together && Part.bMounted && !IsValid(Part.Grip)
+        && TestValues.Contains(Part.Id+TEXT(".grip")) && TestValues.FindRef(DistanceKey)>25
+        && !UFactoryPhysicsConstraint::Broken(Part.Mount) && Part.SpeedMps<=.01 && Part.ErrorMm<=5;
+    const FString Detail=!HandoffValid && State==EFactoryModuleStep::Complete ?
+        TEXT("연속 공정 공구 동일성 또는 빈 공구 이송 거리 확인 실패") : Passed?ModuleStation.Status:
+        State==EFactoryModuleStep::Complete&&!Together?RowIssue:ModuleStation.Error;
+    UE_LOG(LogTemp,Display,TEXT("MODULE_STATION_CHECK %s pass=%d detail=%s"),*Part.Id,Passed,*Detail);
+    TestResults.Add({Part.Id+TEXT("|")+Detail,Passed});
+    TestValues.FindOrAdd(Part.Id+TEXT(".error"))=Part.ErrorMm;
+    if (Passed)
+    {
+        TestValues.FindOrAdd(PreviousWrist)=ModuleStation.ToolInstanceId();
+        ModuleStation.FinishJob();
+    }
+    if (!Passed)
+    {
+        ModuleStation.Clear();
+        TestValues.Remove(PreviousWrist);
+        if(Part.bMounted)UnregisterInstalledBody(Part.Rigid.Get());
+        AFactoryPhysicsBody::Release(Part.Grip);
+        AFactoryPhysicsBody::Release(Part.Mount);
+        AFactoryPhysicsBody::Release(Part.Supply);
+        Part.bMounted=false;
+        Part.Rigid->ResetPose(Rack);
+        Part.Supply=AFactoryPhysicsBody::Connect(GetOwner(),Part.Rigid->Body,nullptr,Part.Rigid->GetActorTransform());
+    }
+    ++ModuleIndex;
+    if(ModuleSequence.IsValidIndex(ModuleIndex) && !ModuleDock(Part.Id).Equals(ModuleDock(ModuleSequence[ModuleIndex])))
+    {
+        TransferTo(ModuleDock(ModuleSequence[ModuleIndex]),ELineStage::DockCabin);
+        TestPhase=1;
+    }
+    if (ModuleIndex==ModuleSequence.Num())Finish();
+    else if(TestValues.Contains(TEXT("batch")))Finish(false);
+}

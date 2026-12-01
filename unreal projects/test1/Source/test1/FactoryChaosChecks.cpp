@@ -52,12 +52,16 @@ bool UFactoryChaosSimulation::TickCycleCheck()
     if(RecoveryTest&&TestValues.Contains(TEXT("injected"))&&Clock-TestValues[TEXT("injection_time")]<=2
         &&RightFrontRecoveryCount>TestValues[TEXT("recoveries_before_injection")])TestValues.Add(TEXT("impulse_triggered_recovery"),1);
     const bool WheelsFinished=WheelsOnly&&WheelCount==4&&WheelDone==4;
-    if(R->RunState==EFactoryRunState::Complete||R->RunState==EFactoryRunState::Fault||WheelsFinished||Clock>400)
+    if(R->RunState==EFactoryRunState::Complete||R->RunState==EFactoryRunState::Fault||WheelsFinished||Clock>(WheelsOnly?400.:1800.))
     {
-        bool OK=(R->RunState==EFactoryRunState::Complete&&CompletedTasks==Jobs.Num()&&Jobs.Num()>0)||(WheelsFinished&&R->RunState!=EFactoryRunState::Fault);
+        bool OK=(R->RunState==EFactoryRunState::Complete&&CompletedTasks==OperationCount()
+            &&Jobs.Num()==8&&ModuleSequence.Num()==4&&FrontRow.PickupCount==1&&RearRow.PickupCount==1
+            &&ModuleIndex==ModuleSequence.Num()&&LineStage==ELineStage::Inspection)
+            ||(WheelsFinished&&R->RunState!=EFactoryRunState::Fault);
         if(RecoveryTest)OK&=TestValues.Contains(TEXT("injected"))&&TestValues.Contains(TEXT("impulse_triggered_recovery"));
         if(BreakTest)OK=TestValues.Contains(TEXT("injected"))&&R->RunState==EFactoryRunState::Fault&&Failure.Contains(TEXT("파지 연결"))&&RecoveryCount==0&&CompletedTasks==0;
         auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),OK);Report->SetStringField(TEXT("status"),R->Status);
+        RecordPhysicsSettings(*Report);
         Report->SetStringField(TEXT("test_case"),BreakTest?TEXT("broken_grip_must_stop"):RecoveryTest?TEXT("physical_impulse_recovery"):WheelsOnly?TEXT("four_wheels"):TEXT("full_cycle"));
         Report->SetNumberField(TEXT("wheel_tasks_completed"),WheelDone);Report->SetNumberField(TEXT("recovery_attempts"),RecoveryCount);
         Report->SetBoolField(TEXT("fault_injected"),TestValues.Contains(TEXT("injected")));
@@ -84,11 +88,20 @@ bool UFactoryChaosSimulation::TickCycleCheck()
             O->SetBoolField(TEXT("complete"),J.bComplete);O->SetNumberField(TEXT("recovery_attempts"),J.RecoveryAttempts);
             JobRows.Add(MakeShared<FJsonValueObject>(O));
         }
+        Report->SetStringField(TEXT("product_id"),ProductId.ToString());
+        Report->SetNumberField(TEXT("requested_operations"),OperationCount());
+        Report->SetNumberField(TEXT("completed_operations"),CompletedTasks);
+        Report->SetStringField(TEXT("active_module"),ModuleSequence.IsValidIndex(ModuleIndex)?ModuleSequence[ModuleIndex]:FString());
+        Report->SetStringField(TEXT("station_status"),ModuleSequence.IsValidIndex(ModuleIndex)?Handler(ModuleSequence[ModuleIndex]).Status:FString());
+        Report->SetNumberField(TEXT("line_stage"),static_cast<int>(LineStage));
         Report->SetArrayField(TEXT("jobs"),JobRows);
         TArray<TSharedPtr<FJsonValue>> Rows;
         for(const auto& P:Parts)
         {
             auto O=MakeShared<FJsonObject>();O->SetStringField(TEXT("id"),P.Key);O->SetNumberField(TEXT("error_mm"),P.Value.ErrorMm);O->SetNumberField(TEXT("speed_mps"),P.Value.SpeedMps);
+            O->SetNumberField(TEXT("grip_observed_at_s"),P.Value.GripObservedAt);
+            O->SetNumberField(TEXT("mounted_observed_at_s"),P.Value.MountedObservedAt);
+            O->SetNumberField(TEXT("max_displacement_while_held_cm"),P.Value.CarriedDistanceCm);
             if(P.Value.Rigid.IsValid())
             {O->SetStringField(TEXT("contact"),P.Value.Rigid->LastContact);O->SetStringField(TEXT("contact_impulse_Ns"),P.Value.Rigid->LastImpulseNs.ToString());O->SetStringField(TEXT("body_position"),P.Value.Rigid->GetActorLocation().ToString());}
             if(auto* Grip=Cast<UFactoryPhysicsConstraint>(P.Value.Grip))
@@ -110,6 +123,7 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         bool OK=true;TArray<TSharedPtr<FJsonValue>> Rows;
         for(auto& C:TestResults){auto O=MakeShared<FJsonObject>();O->SetStringField(TEXT("check"),C.Key);O->SetBoolField(TEXT("passed"),C.Value);Rows.Add(MakeShared<FJsonValueObject>(O));OK&=C.Value;}
         auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),OK);Report->SetArrayField(TEXT("checks"),Rows);
+        RecordPhysicsSettings(*Report);
         auto Values=MakeShared<FJsonObject>();for(auto& V:TestValues)Values->SetNumberField(V.Key,V.Value);Report->SetObjectField(TEXT("measurements"),Values);
         Report->SetStringField(TEXT("scope"),TEXT("Real world-stepped Chaos integration; proxy geometry and assumed parameters. Not OEM accuracy or full assembly acceptance."));
         FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
@@ -126,6 +140,15 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         if(!Prepared){UE_LOG(LogTemp,Error,TEXT("CHAOS_SETUP %s"),*R->Status);Finish();return;}
         bRunning=false;
         Check(TEXT("all_registered_parts_have_chaos_bodies"),Parts.Num()>=8&&BodyCount>=34);
+        bool CheckedProductMount=false;
+        for(const auto& Entry:Parts)
+        {
+            const auto& Installed=Entry.Value;
+            if(!Installed.bMounted)continue;
+            CheckedProductMount=Installed.IsRetainedOn(Vehicle.Get())&&!Installed.IsRetainedOn(Carriage.Get());
+            break;
+        }
+        Check(TEXT("joint_must_join_part_to_its_own_vehicle"),CheckedProductMount);
         bool Dynamic=true;for(auto B:Bodies)Dynamic&=B.IsValid()&&B->Body->IsSimulatingPhysics();
         for(auto Robot:Robots)Dynamic&=Robot.IsValid()&&Robot->ChaosPhysics->Active();
         Check(TEXT("vehicle_parts_and_robot_links_simulate"),Dynamic);
@@ -151,11 +174,20 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         }
         TestHold=AFactoryPhysicsBody::Connect(GetOwner(),TestBodies[2]->Body,nullptr,TestBodies[2]->GetActorTransform(),1000,1000);
         TestBreak=AFactoryPhysicsBody::Connect(GetOwner(),TestBodies[3]->Body,nullptr,TestBodies[3]->GetActorTransform(),10,1000);
+        RegisterInstalledBody(TestBodies[5].Get());
+        RegisterInstalledBody(TestBodies[4].Get());
         TestPhase=1;TestTime=0;return;
     }
     TestTime+=Dt;Clock+=Dt;DriveCarriage(Dt);Sample();
     if(TestPhase==1)
     {
+        if(TestTime>=.05 && InstalledBodies.Contains(TestBodies[4]))
+        {
+            const bool WasExcluded=TestBodies[4]->Body->GetCollisionResponseToChannel(ECC_GameTraceChannel2)==ECR_Ignore;
+            UnregisterInstalledBody(TestBodies[4].Get());
+            Check(TEXT("detached_part_restores_contact_with_installed_product"),WasExcluded&&
+                TestBodies[4]->Body->GetCollisionResponseToChannel(ECC_GameTraceChannel2)==ECR_Block);
+        }
         for(int I=0;I<2;++I)TestBodies[I]->Body->AddForce(FVector(1000,0,0)); // 10 N
         if(TestTime>=.5)
         {
@@ -174,7 +206,22 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
             TestValues.Add(TEXT("force_velocity_mass_ratio"),Ratio);Check(TEXT("equal_force_inverse_mass_response"),FMath::Abs(Ratio-10)<.1);
             Check(TEXT("support_holds_under_gravity"),FMath::Abs(TestBodies[2]->GetActorLocation().Z-1000)<1);
             Check(TEXT("overload_releases_body_and_detects_integrity_loss"),TestBreak&&UFactoryPhysicsConstraint::Broken(TestBreak)&&TestBodies[3]->GetActorLocation().Z<990);
-            AFactoryPhysicsBody::Release(TestHold);TestPhase=2;TestTime=0;
+            // The suspended test mass represents a glazing payload during a stopped cycle.
+            auto& VacuumLoad=Parts.Add(TEXT("test_vacuum_load"));
+            VacuumLoad.Type=TEXT("Windshield");
+            VacuumLoad.Rigid=TestBodies[2];
+            VacuumLoad.Grip=TestHold;
+            const double PreviousLeak=VacuumLeakPerSecond, PreviousPressure=ActualVacuumPressurePa;
+            ActualVacuumPressurePa=100.;
+            VacuumLeakPerSecond=1000.;
+            UpdateVacuumGrips(.1);
+            TestHold=VacuumLoad.Grip;
+            Check(TEXT("stopped_vacuum_loss_releases_glazing_load"),!bRunning && ActualVacuumPressurePa==0. && !TestHold);
+            ActualVacuumPressurePa=PreviousPressure;
+            VacuumLeakPerSecond=PreviousLeak;
+            Parts.Remove(TEXT("test_vacuum_load"));
+            AFactoryPhysicsBody::Release(TestHold);
+            TestPhase=2;TestTime=0;
         }
     }
     else if(TestPhase==2&&TestTime>=1)
@@ -229,3 +276,7 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         Finish();
     }
 }
+
+#include "FactoryModuleStationChecks.inl"
+
+#include "FactoryDoorChecks.inl"

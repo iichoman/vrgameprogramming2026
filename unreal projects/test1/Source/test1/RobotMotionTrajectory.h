@@ -53,6 +53,9 @@ struct FRobotMotionTrajectory
 /** Per-arm planning state. Advanced on the game thread in small work slices. */
 struct FRobotMotionRequest
 {
+    static constexpr uint32 MaxRequestOperations=65536;
+    static constexpr uint32 MaxSliceOperations=32;
+    static bool UsesFixedWorkSlices();
     enum class EPhase { Seeds, Build, Check, Preview };
     EPhase Phase=EPhase::Seeds;
     FTransform Base,From,Goal;
@@ -61,6 +64,7 @@ struct FRobotMotionRequest
     TArray<FTransform> Stops;
     FRobotMotionTrajectory Trial;
     int SeedIndex=0,GoalIndex=0,Route=-1,Stop=0,Sample=1,Steps=0,Edge=0,EdgeSample=0,EdgeSteps=0,Scale=0;
+    uint32 PlanningOperations=0;
     bool bLinear=false,bPreferStraight=false,bJointOnly=false;
     double PreviewTime=0,NominalDuration=0,ElapsedPlanning=0;
     double LinearPeakSpeedCmPerSecond=5;

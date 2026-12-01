@@ -1529,7 +1529,7 @@ void AWheelAssemblyCell::AdvanceSlipRecovery(double DeltaSeconds)
 		WheelRoots[PartIndex(DroppedWheelIndex)]->SetWorldLocation(FMath::Lerp(SlipRecoveryStart,SlipRecoveryTarget,Alpha));
 		if(Alpha<1)return;
         if(!WheelProperties.IsValidIndex(PartIndex(DroppedWheelIndex)))WheelProperties.SetNum(4);
-        WheelProperties[PartIndex(DroppedWheelIndex)].MassKg=18;
+        WheelProperties[PartIndex(DroppedWheelIndex)].MassKg=FWheelContactProperties().MassKg;
         WheelProperties[PartIndex(DroppedWheelIndex)].Friction=WheelGrip::NormalFriction;
 		SlipRecoveryPhase=0;SlipRecoveryPhaseSeconds=0;
 		RecoveryWorkerVisual->SetVisibility(false);

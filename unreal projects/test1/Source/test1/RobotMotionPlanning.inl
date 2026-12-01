@@ -65,7 +65,7 @@ bool ARobotArm::AdvanceMotionPlanning()
     // frame. Share a 4 ms soft budget across arms, with 1.5 ms per work slice.
     // Commandlet/manual pre-BeginPlay tests have no rendering frame to yield to.
     static uint64 BudgetFrame=MAX_uint64;static double FrameUsed=0;
-    const bool LimitFrame=FApp::CanEverRender()&&GetWorld()&&GetWorld()->HasBegunPlay()&&!IsRunningCommandlet()&&!SynchronousMotionTest();
+    const bool LimitFrame=!FRobotMotionRequest::UsesFixedWorkSlices()&&GetWorld()&&GetWorld()->HasBegunPlay();
     if(LimitFrame&&BudgetFrame!=GFrameCounter){BudgetFrame=GFrameCounter;FrameUsed=0;}
     if(LimitFrame&&FrameUsed>=.004)return true;
     const double Begin=FPlatformTime::Seconds(),BudgetEnd=Begin+(LimitFrame?FMath::Min(.0015,.004-FrameUsed):.0015);
@@ -74,14 +74,14 @@ bool ARobotArm::AdvanceMotionPlanning()
     auto Reject=[&](const FString& Detail)
     {
         LastStatus=(R.bLinear?TEXT("직선 삽입 차단 · 회전 우회 없음 · "):TEXT("이동 경로 차단 · "))+Detail;
-        UE_LOG(LogTemp,Warning,TEXT("MOTION_REJECT %s phase=%d route=%d cpu=%.3f %s"),*GetName(),int(R.Phase),R.Route,R.ElapsedPlanning,*LastStatus);
+        UE_LOG(LogTemp,Warning,TEXT("MOTION_REJECT %s phase=%d route=%d work=%u active_wall_s=%.3f %s"),
+            *GetName(),int(R.Phase),R.Route,R.PlanningOperations,R.ElapsedPlanning+FPlatformTime::Seconds()-Begin,*LastStatus);
         PendingMotion.Reset();bMotionBlocked=true;return false;
     };
     if(!R.Base.Equals(GetActorTransform(),1.e-6))return Reject(TEXT("계산 중 로봇 기준 좌표 변경"));
-    // A single prescribed insertion also previews the loaded servo. It needs
-    // more total work than a free transfer, while retaining the same per-frame
-    // slice; this is not permission for a long blocking game-thread search.
-    if(R.ElapsedPlanning>(R.bLinear?6.:2.))return Reject(TEXT("계산 예산 초과 · 배치/간섭 위치를 확인하세요. ")+R.Failure);
+    // Clock time paces the UI only. A scheduling delay cannot turn a valid
+    // geometric path into an obstruction. Limit actual solver operations.
+    uint32 SliceOperations=0;
     FRobotIKSettings IK;IK.MaxRestarts=0;IK.MaxIterations=100;IK.PositionToleranceCm=.005;IK.OrientationToleranceRadians=.0001;
     auto Normalize=[&](TArray<double>& Q,const TArray<double>& Near)
     {
@@ -104,6 +104,10 @@ bool ARobotArm::AdvanceMotionPlanning()
     // search or complete 120 Hz simulation runs inside an EnterMove call.
     do
     {
+        if(R.PlanningOperations>=FRobotMotionRequest::MaxRequestOperations)
+            return Reject(TEXT("경로 탐색 작업 한도 도달 · 경로 검사 미완료. ")+R.Failure);
+        ++R.PlanningOperations;
+        ++SliceOperations;
         if(R.Phase==FRobotMotionRequest::EPhase::Seeds)
         {
             if(R.SeedIndex<R.Seeds.Num())
@@ -266,14 +270,15 @@ bool ARobotArm::AdvanceMotionPlanning()
                 ActiveTrajectory=MoveTemp(R.Trial);MotionPath=ActiveTrajectory.Samples;
                 Targets=MotionPath.Last();SegmentStart=Angles;SegmentElapsed=0;SegmentDuration=ActiveTrajectory.Duration;
                 PlannedMotionSeconds=SegmentDuration;PlannedWaypoints=MotionPath.Num()-1;MotionIndex=MotionPath.Num()-1;
-                UE_LOG(LogTemp,Display,TEXT("MOTION_READY %s linear=%d route=%d cpu=%.3f duration=%.3f wrist_delta=%.2f"),*GetName(),R.bLinear,R.Route,R.ElapsedPlanning+FPlatformTime::Seconds()-Begin,SegmentDuration,FMath::RadiansToDegrees(Targets[5]-R.Start[5]));
+                UE_LOG(LogTemp,Display,TEXT("MOTION_READY %s linear=%d route=%d work=%u active_wall_s=%.3f duration=%.3f wrist_delta=%.2f"),
+                    *GetName(),R.bLinear,R.Route,R.PlanningOperations,R.ElapsedPlanning+FPlatformTime::Seconds()-Begin,SegmentDuration,FMath::RadiansToDegrees(Targets[5]-R.Start[5]));
                 if(!bTorqueDynamics)for(auto& C:Controllers)C.IntegralErrorSeconds=0;
                 PendingMotion.Reset();bMotionBlocked=false;
                 LastStatus=FString::Printf(TEXT("%s · PID 추종 %.2f초"),ActiveTrajectory.bLinear?TEXT("자세 유지 직선 이동"):TEXT("연속 경로 이동"),SegmentDuration);
                 return true;
             }
         }
-    }while(FPlatformTime::Seconds()<BudgetEnd);
+    }while(SliceOperations<FRobotMotionRequest::MaxSliceOperations&&(!LimitFrame||FPlatformTime::Seconds()<BudgetEnd));
     R.ElapsedPlanning+=FPlatformTime::Seconds()-Begin;
     return true;
 }

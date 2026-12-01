@@ -1,4 +1,7 @@
 #include "FactoryRuntime.h"
+#include "FactoryCabinArm.h"
+#include "GameFramework/WorldSettings.h"
+#include "PhysicsEngine/PhysicsSettings.h"
 #include "FactoryChaosSimulation.h"
 #include "Misc/App.h"
 #include "AutonomousAssemblyLine.h"
@@ -71,6 +74,7 @@ void AFactoryRuntime::ClearGenerated()
 {
     if(ChaosSimulation)ChaosSimulation->Clear();
     if(InspectionState)InspectionState->RestoreOverlays();
+    SeatArm=GlassArm=nullptr;
     TArray<AFactoryEquipment*> Old;
     for(TActorIterator<AFactoryEquipment> It(GetWorld());It;++It)if(It->GetOwner()==this||(AssemblyRuntimeId.IsValid()&&It->ActorHasTag(AssemblyRuntimeTag())))Old.Add(*It);
     for(auto* A:Old)A->Destroy();
@@ -103,6 +107,69 @@ void AFactoryRuntime::BuildShell()
         for(double X:{0.,Layout.LengthCm})Box(FVector(X,Sign*(400+EndLength/2),60),FVector(24,EndLength,120),ShellColor,true);
     }
 }
+void AFactoryRuntime::ApplyPlaybackRate(int32 Rate)
+{
+    auto* Settings=GetWorld()->GetWorldSettings();
+    PlaybackRate=Rate;
+    Settings->SetTimeDilation(OriginalDilation*Rate);
+    Settings->MaxUndilatedFrameTime=OriginalMaxFrameTime;
+    if(Rate>1)
+    {
+        // The controller and the physics scene must advance the same duration;
+        // expensive frames slow playback rather than skipping solver time.
+        const auto* Physics=UPhysicsSettings::Get();
+        const double Budget=FMath::Min<double>(Physics->MaxPhysicsDeltaTime,Physics->MaxSubsteps*Physics->MaxSubstepDeltaTime);
+        Settings->MaxUndilatedFrameTime=FMath::Min<double>(OriginalMaxFrameTime,Budget/Settings->GetEffectiveTimeDilation());
+    }
+    bNeedsPanel=true;
+}
+void AFactoryRuntime::CyclePlaybackRate()
+{
+    ApplyPlaybackRate(PlaybackRate==1?2:PlaybackRate==2?4:1);
+}
+void AFactoryRuntime::BuildProductionFloor()
+{
+    // Clear longitudinal logistics aisles, pedestrian crossings and staging
+    // bays on both sides of the assembly spine. Paint has no blocking body.
+    auto* Cube=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cube"));
+    auto Paint=[&](double X,double Y,double W,double H,FLinearColor T){
+        const FVector P(Layout.HallOrigin+FVector2D(X,Y),.35);
+        auto* C=MakeMesh(HallRoot,Cube,FTransform(FQuat::Identity,P,FVector(W,H,.35)/100.));
+        C->ComponentTags.Add(TEXT("MotionIgnore"));Color(C,T);
+    };
+    const double L=Layout.LengthCm,Half=Layout.WidthCm*.5;
+    auto Fixture=[&](FVector P,FVector Size,FLinearColor Finish){
+        P+=FVector(Layout.HallOrigin,0);
+        auto* C=MakeMesh(HallRoot,Cube,FTransform(FQuat::Identity,P,Size/100.));
+        Color(C,Finish);
+        C->SetCollisionProfileName(TEXT("BlockAll"));
+        C->SetGenerateOverlapEvents(false);
+        C->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+    };
+    const FLinearColor Steel(.15f,.22f,.26f),Beam(.83f,.37f,.08f);
+    for(double Side:{-1.,1.})
+    {
+        const double Y=Side*(Half-140.);
+        Paint(L*.5,Y,L-50.,180.,FLinearColor(.10,.25,.24));
+        for(double Edge:{-1.,1.})Paint(L*.5,Y+Edge*90,L-50.,6.,FLinearColor(.92,.70,.13));
+        for(double X=240.;X<L-240.;X+=600.)
+        {
+            for(int I=0;I<5;++I)Paint(X+I*22,Y,11,170,FLinearColor(.7,.76,.73));
+            Paint(X,Side*(Half-385),6,260,FLinearColor(.55,.60,.61));
+            Paint(X+110,Side*(Half-515),220,6,FLinearColor(.55,.60,.61));
+            // Replenishment racks occupy the marked bays; keep a forklift
+            // approach at each crossing. On narrow custom floors omit them.
+            if(Half>=1250. && X+330.<L-100.)
+            {
+                const double BayX=X+165.,BayY=Side*(Half-375.);
+                for(double Dx:{-95.,95.})for(double Dy:{-37.,37.})
+                    Fixture(FVector(BayX+Dx,BayY+Dy,84),FVector(6,6,168),Steel);
+                for(double Z:{18.,92.,162.})
+                    Fixture(FVector(BayX,BayY,Z),FVector(200,84,7),Beam);
+            }
+        }
+    }
+}
 void AFactoryRuntime::BuildVehicle()
 {
     auto AddRoot=[&](USceneComponent* Parent){auto* C=NewObject<USceneComponent>(this,NAME_None,RF_Transactional);
@@ -122,17 +189,26 @@ void AFactoryRuntime::Rebuild(bool bRefreshPanel)
     if(bUseAssemblyIntegration&&TestAssemblyLine)
     {if(TestAssemblyLine->WheelCell){TestAssemblyLine->WheelCell->LeftRobot=nullptr;TestAssemblyLine->WheelCell->RightRobot=nullptr;}if(TestAssemblyLine->DoorCell)TestAssemblyLine->DoorCell->Robot=nullptr;}
     ClearGenerated();BuildShell();
+    if(bUseAssemblyIntegration && TestAssemblyLine)BuildProductionFloor();
     for(const auto& Item:Layout.Items)
     {
         FActorSpawnParameters P;P.Owner=this;P.ObjectFlags|=RF_Transient;
         const auto* D=Registry->Find(Item.EffectiveTypeId());
         if(!D)continue;
+        if(!GetWorld()->IsGameWorld() && AFactoryCabinArm::IsHandler(Item.EffectiveTypeId()))
+            P.ObjectFlags=RF_Transactional;
         auto* A=GetWorld()->SpawnActor<AFactoryEquipment>(D->ActorClass,Item.Transform(),P);
         if(!A)continue;
         if(AssemblyRuntimeId.IsValid())A->Tags.AddUnique(AssemblyRuntimeTag());
         UStaticMesh* Override=D->VisualMesh;
         for(const auto& V:VisualOverrides)if(V.EquipmentKind.ToString()==FFactoryLayout::KindName(Item.Kind))Override=V.Mesh;
-        A->Configure(Item,Override);A->SetLabelVisible(Item.Kind==EFactoryItemKind::Zone?bZoneLabels:bEquipmentLabels);Equipment.Add(Item.Id,A);
+        A->Configure(Item,Override);
+        if(auto* Arm=Cast<AFactoryCabinArm>(A))
+        {
+            if(Item.TypeId==TEXT("seat_robot"))SeatArm=Arm;
+            else GlassArm=Arm;
+        }
+        A->SetLabelVisible(Item.Kind==EFactoryItemKind::Zone?bZoneLabels:bEquipmentLabels);Equipment.Add(Item.Id,A);
     }
     if(bUseAssemblyIntegration)BindAssemblyRobots();else BuildVehicle();ResetCycle();RefreshHighlights();UpdateCamera();bNeedsPanel|=bRefreshPanel;
 }
@@ -142,6 +218,20 @@ void AFactoryRuntime::BuildPreview()
     FString Error;
     if(InitialLayoutJson.IsEmpty())Layout=FFactoryLayout::Default();
     else if(!FFactoryLayout::FromJson(InitialLayoutJson,Layout,Error)){Status=Error;return;}
+    if(bUseAssemblyIntegration && !Layout.bCabinCellsInitialized)
+    {
+        // Only the built-in map template is condensed. Loading saved A/B slots
+        // uses InitializeAssemblyCatalog and preserves their dimensions/zones.
+        const auto Prototype=FFactoryLayout::LegacyDefault();
+        Layout.Items.RemoveAll([&](const FFactoryLayoutItem& I){
+            const auto* Default=Prototype.Find(I.Id);
+            if(!Default || I.Kind!=EFactoryItemKind::Zone || I.NameKo!=Default->NameKo)return false;
+            Layout.ProcessOrder.Remove(I.Id);
+            return true;
+        });
+        Layout.HallOrigin=FVector2D(-1250.,0.);
+        Layout.LengthCm=4100.;Layout.WidthCm=3000.;
+    }
     EnsureRegistry();if(!Registry->Validate(Layout,Error)){Status=Error;return;}
     if(bUseAssemblyIntegration&&!InitializeAssemblyCatalog())return;
     InitialLayoutJson=Layout.ToJson();Rebuild();
@@ -156,13 +246,38 @@ bool AFactoryRuntime::VerifySetup() const
 void AFactoryRuntime::BeginPlay()
 {
     Super::BeginPlay();
+    OriginalMaxFrameTime=GetWorld()->GetWorldSettings()->MaxUndilatedFrameTime;
+    OriginalDilation=GetWorld()->GetWorldSettings()->TimeDilation;
     if(ChaosSimulation)ChaosSimulation->PrimaryComponentTick.AddPrerequisite(this,PrimaryActorTick);
-    if(FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosTest"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosCycleTest")))
+    if(FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosTest"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosCycleTest"))
+        ||FParse::Param(FCommandLine::Get(),TEXT("FactoryModuleStationTest"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryDoorStationTest")))
     {double Hz=120;FParse::Value(FCommandLine::Get(),TEXT("FactoryChaosHz="),Hz);FApp::SetUseFixedTimeStep(true);FApp::SetFixedDeltaTime(1./FMath::Clamp(Hz,15.,240.));}
     if(TestAssemblyLine)TestAssemblyLine->SetActorTickEnabled(false);
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryRuntimeAutoTest")))
     { bUseAssemblyIntegration=false; InitialLayoutJson=FFactoryLayout::Default().ToJson(); }
     LoadViewSettings();BuildPreview();
+    if(FParse::Param(FCommandLine::Get(),TEXT("FactoryProductionFloorTest")))
+    {
+        const bool Rig=IsValid(SeatArm)&&IsValid(GlassArm)&&SeatArm!=GlassArm &&
+            SeatArm->Tracks(SeatArm->Home())&&GlassArm->Tracks(GlassArm->Home());
+        FString Reason;
+        FFactoryLayout Roundtrip;
+        const bool Saved=FFactoryLayout::FromJson(Layout.ToJson(),Roundtrip,Reason)
+            && Roundtrip.bCabinCellsInitialized && Roundtrip.Find(TEXT("default_seat_robot"))
+            && Roundtrip.Find(TEXT("default_glazing_robot"));
+        auto* Settings=GetWorld()->GetWorldSettings();
+        CyclePlaybackRate();
+        bool Speed=PlaybackRate==2 && FMath::IsNearlyEqual(Settings->TimeDilation,OriginalDilation*2);
+        CyclePlaybackRate();
+        Speed &= PlaybackRate==4 && FMath::IsNearlyEqual(Settings->TimeDilation,OriginalDilation*4)
+            && Settings->MaxUndilatedFrameTime*Settings->GetEffectiveTimeDilation()<=UPhysicsSettings::Get()->MaxPhysicsDeltaTime+.00001;
+        CyclePlaybackRate();
+        Speed &= PlaybackRate==1 && Settings->MaxUndilatedFrameTime==OriginalMaxFrameTime;
+        const bool Ok=Rig&&Saved&&Speed&&ValidateAssemblyBindings(Reason);
+        UE_LOG(LogTemp,Display,TEXT("FACTORY_FLOOR_TEST passed=%d robots=%d layout=%d playback=%d detail=%s"),Ok,Rig,Saved,Speed,*Reason);
+        FPlatformMisc::RequestExitWithStatus(false,Ok?0:1);
+        return;
+    }
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryRobotLifecycleTest")))
     {const bool OK=RunRobotLifecycleChecks();FPlatformMisc::RequestExitWithStatus(false,OK?0:1);return;}
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryTaskAutoTest")))
@@ -190,6 +305,7 @@ void AFactoryRuntime::BeginPlay()
 void AFactoryRuntime::EndPlay(const EEndPlayReason::Type Reason)
 {
     if(GEngine && GEngine->GameViewport && Panel.IsValid())GEngine->GameViewport->RemoveViewportWidgetContent(Panel.ToSharedRef());
+    if(PlaybackRate!=1)ApplyPlaybackRate(1);
     Panel.Reset();PanelScroll.Reset();
     if(bInputConfigured)if(auto* PC=UGameplayStatics::GetPlayerController(this,0))
     {PC->SetIgnoreMoveInput(false);PC->SetIgnoreLookInput(false);PC->bShowMouseCursor=false;PC->SetInputMode(FInputModeGameOnly());}
@@ -446,12 +562,17 @@ void AFactoryRuntime::ResetCycle(){if(bUseAssemblyIntegration)AssemblyProcess->R
 void AFactoryRuntime::StepSimulation(double Dt){if(bUseAssemblyIntegration){Status=TEXT("Chaos 시간은 월드 물리 틱에서 진행합니다. 동기 StepSimulation 반복은 지원하지 않습니다.");return;}if(WheelProcess)WheelProcess->Step(Dt);}
 FString AFactoryRuntime::StateText() const
 {
+    if(bUseAssemblyIntegration && ChaosSimulation)
+    {
+        const FString Process=ChaosSimulation->ActiveProcessName();
+        if(!Process.IsEmpty())return Process;
+    }
     if(bUseAssemblyIntegration){if(RunState==EFactoryRunState::Complete)return TEXT("조립 시퀀스 완료");if(RunState==EFactoryRunState::Transfer)return TEXT("통합 조립 실행 중");}
     switch(RunState){case EFactoryRunState::Editing:return TEXT("편집");case EFactoryRunState::Approach:return TEXT("공급점 접근");case EFactoryRunState::Pickup:return TEXT("휠 인수");case EFactoryRunState::Lift:return TEXT("휠 상승");case EFactoryRunState::Transfer:return TEXT("운반");case EFactoryRunState::Align:return TEXT("허브 접근");case EFactoryRunState::Verify:return TEXT("정렬·검사");case EFactoryRunState::Complete:return TEXT("정렬 완료");case EFactoryRunState::Stopped:return TEXT("정지");default:return TEXT("이상 중단");}
 }
 FString AFactoryRuntime::BindingText() const
 {
-    if(bUseAssemblyIntegration){FString Text=TEXT("반입 → 휠 작업 병렬 실행 → 이송 → 문 장착\n");
+    if(bUseAssemblyIntegration){FString Text=TEXT("차체 반입 → 휠 4개 → 후석 조립 → 전석 조립 → 고정 유리 → 도어 4개 → 최종 검사\n");
         for(const auto& T:Layout.Tasks){const auto* S=FactoryTasks::Find(T.Id);const auto* I=Layout.Find(T.RobotId);
             Text+=(S?S->Label:T.Id)+TEXT(": ")+(I?I->NameKo:TEXT("미할당"))+TEXT("\n");}return Text;}
     auto Name=[&](const FString& Id){auto* I=Layout.Find(Id);return I?I->NameKo:TEXT("미지정");};

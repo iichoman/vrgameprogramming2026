@@ -7,7 +7,8 @@ USTRUCT(BlueprintType)
 struct FWheelContactProperties
 {
     GENERATED_BODY()
-    UPROPERTY(EditAnywhere) double MassKg=18;
+    // 2012 Camry v5a rim and tire shell/solid mass. The part recipe may override it.
+    UPROPERTY(EditAnywhere) double MassKg=19.5793;
     UPROPERTY(EditAnywhere) double OuterRadiusM=.33;
     UPROPERTY(EditAnywhere) double InnerRadiusM=.18;
     UPROPERTY(EditAnywhere) double WidthM=.20;

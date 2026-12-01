@@ -1,0 +1,98 @@
+#pragma once
+
+#include "CoreMinimal.h"
+
+class AActor;
+class AFactoryCabinArm;
+class AFactoryPhysicsBody;
+class UPhysicsConstraintComponent;
+struct FFactoryChaosPart;
+
+enum class EFactoryModuleStep : uint8 { Running, Complete, Failed };
+
+struct FFactorySeatMountPoint
+{
+    int32 Set;
+    FVector Position;
+};
+
+struct FFactorySeatDatumReading
+{
+    int32 RigidSet=0;
+    double SensedMm=0.,PhysicalMm=0.;
+    double ErrorMm() const { return FMath::Max(SensedMm,PhysicalMm); }
+};
+
+struct FFactorySeatDatumInspection
+{
+    static constexpr double LimitMm=5.;
+    FFactorySeatDatumReading Points[8];
+    int32 Count=0,Worst=0;
+    bool bValid=false;
+    bool Passed() const { return bValid&&Count>0&&Points[Worst].ErrorMm()<=LimitMm; }
+    FString Failure() const;
+    static void AppendPoints(const FString& Type,FVector MeshOffset,const FTransform& InRow,TArray<FFactorySeatMountPoint>& Out);
+    static FFactorySeatDatumInspection Measure(const FFactoryChaosPart& Part,const AFactoryPhysicsBody* Vehicle,
+        double Clock,double MaxAge);
+};
+
+/** Cartesian handling assist with an orientable wrist. One instance belongs to
+ * one work station and one workpiece at a time; the product owns the mount. */
+struct FFactoryModuleStation
+{
+    static bool UsesGlassArm(const FString& Id) {return Id.EndsWith(TEXT("Windshield"))||Id.EndsWith(TEXT("RearGlass"));}
+    static const TCHAR* Group(const FString& Id) {return UsesGlassArm(Id)?TEXT("고정 유리 장착"):Id.Contains(TEXT("Seat_Front"))?TEXT("전석 조립"):TEXT("후석 조립");}
+    static bool Handles(const FString& ModuleId);
+    static FTransform SupplyPose(const FString& ModuleId, const FTransform& DockedVehicleWorld,
+                                 const FTransform& MountInVehicle);
+    EFactoryModuleStep Step(AActor* Owner, AFactoryPhysicsBody& Vehicle, FFactoryChaosPart& Part,
+                            double Dt, double Clock, double MaxAge, double VacuumPa);
+    void Hold();
+    // Drop only the completed job. The mounted part belongs to the product,
+    // while the same physical wrist and world drive continue to the next rack.
+    void FinishJob();
+    void Clear();
+
+    FString Status, Error;
+    uint32 ToolInstanceId() const;
+    double MeasuredRackTravelCm = 0.;
+    double RackDistanceCm = 0.;
+    // Front attachment datums of the rear cushion, from the measured seat
+    // pose. A negative value means no corresponding fit measurement.
+    FVector2D CushionAnchorErrorMm=FVector2D(-1.,-1.);
+
+private:
+    enum class EPhase : uint8 { RaiseEmpty, CrossAisle, RackStandoff, Approach, Capture, Lift, Entry, Traverse, Upright, Seat, Retain, Retreat, Park, Done, Fault };
+    EPhase Phase = EPhase::Approach;
+    TWeakObjectPtr<AFactoryCabinArm> Arm;
+    TWeakObjectPtr<AFactoryPhysicsBody> Tool;
+    TWeakObjectPtr<UPhysicsConstraintComponent> Axes;
+    FString PartId;
+    FTransform DriveBase, Reference, ToolInPart, GripInPart, Supply, ReleasePose;
+    FTransform ParkPose, AboveSupply, PickupStandoff;
+    FVector PreviousToolPosition = FVector::ZeroVector;
+    bool bReusingTool = false;
+    double Elapsed = 0, Stable = 0;
+    bool bHoldingStop = false;
+    int32 DampingAttempts = 0;
+    int32 SeatWaypoint = 0;
+    int32 RetreatWaypoint = 0;
+    double DampingTime = 0, CalmTime = 0;
+    double BestGoalDistanceCm = TNumericLimits<double>::Max(), NoProgressSeconds = 0;
+    FTransform LeadInPartInVehicle, LeadInToolInVehicle, RetryStartPartInVehicle;
+    FString RetryCause, RetryCollider;
+    double RetryTimeout = 0.;
+    bool bHasLeadIn = false;
+    int32 ContactRetries = 0;
+    bool bBackingOff = false;
+    bool bSeatServo = false;
+    double BolsterDescentHeightCm = 2.;
+    double GuideFraction = 0.;
+    FVector DockPositionIntegralCm=FVector::ZeroVector;
+    FVector DockRotationIntegralRad=FVector::ZeroVector;
+    double SeatAxisLimitN=0, SeatTorqueLimitNm=0, PeakGripLinearImpulseNs=0, PeakGripAngularImpulseNms=0;
+    bool Initialize(AActor* Owner, AFactoryPhysicsBody& Vehicle, FFactoryChaosPart& Part);
+    EFactoryModuleStep Fail(const FString& Reason);
+    void Next(EPhase NewPhase);
+    void Drive(const FTransform& Goal, double CmPerSecond, double Dt);
+};

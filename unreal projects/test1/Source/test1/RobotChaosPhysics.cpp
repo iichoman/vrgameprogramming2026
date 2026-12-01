@@ -30,34 +30,50 @@ bool URobotChaosPhysics::Build(ARobotArm* Robot,const TArray<TObjectPtr<USceneCo
         P.SpawnCollisionHandlingOverride=ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
         return GetWorld()->SpawnActor<AFactoryPhysicsBody>(P);};
     Base=Spawn();if(!Base)return false;
-    Base->ConfigureBox(Robot->GetActorTransform(),FVector(25,25,5),100,false);
+    FBox BaseBounds(ForceInit);
+    for(const auto& Binding:Robot->MeshBindings)if(Binding.JointIndex<0&&Binding.Mesh)
+        BaseBounds+=Binding.Mesh->GetBoundingBox().TransformBy(Binding.RelativePoseCm.ToMatrixWithScale());
+    if(!BaseBounds.IsValid){Clear();return false;}
+    Base->PartId=Robot->GetName()+TEXT("/base");
+    Base->ConfigureBox(FTransform(BaseBounds.GetCenter())*Robot->GetActorTransform(),BaseBounds.GetExtent(),100,false);
+    if(!CastChecked<UFactoryCollisionShape>(Base->Body)->UseComponentHulls(Robot->GetRootComponent(),BaseBounds))
+    {Clear();return false;}
     for(int I=0;I<6;++I)
     {
         // Each link only uses its bound meshes, not all downstream child links.
         FBox Bounds(ForceInit);
         for(const auto& Binding:Robot->MeshBindings)if(Binding.JointIndex==I&&Binding.Mesh)
             Bounds+=Binding.Mesh->GetBoundingBox().TransformBy(Binding.RelativePoseCm.ToMatrixWithScale());
-        if(!Bounds.IsValid)Bounds=FBox(FVector(-5),FVector(5));
+        if(!Bounds.IsValid){Clear();return false;}
         auto* B=Spawn();if(!B){Clear();return false;}
         B->PartId=FString::Printf(TEXT("%s/link_%d"),*Robot->GetName(),I);
         B->ShapeInVisual=FTransform(Bounds.GetCenter());
-        B->ConfigureBox(B->ShapeInVisual*Nodes[I]->GetComponentTransform(),Bounds.GetExtent()*.85,Robot->LinkMassKg[I],false);
-        if(I==5)
-        {
-            if(!CastChecked<UFactoryCollisionShape>(B->Body)->UseComponentHulls(Nodes[I],Bounds))
-            {B->Destroy();Clear();return false;}
-            B->Body->SetMassOverrideInKg(NAME_None,Robot->LinkMassKg[I],true);
-        }
+        B->ConfigureBox(B->ShapeInVisual*Nodes[I]->GetComponentTransform(),Bounds.GetExtent(),Robot->LinkMassKg[I],false);
+        if(!CastChecked<UFactoryCollisionShape>(B->Body)->UseComponentHulls(Nodes[I],Bounds))
+        {B->Destroy();Clear();return false;}
+        B->Body->SetMassOverrideInKg(NAME_None,Robot->LinkMassKg[I],true);
         // Loaded six-link chains need tighter constraint convergence than loose
         // props. Improve the iterative solve; do not use projection/pose snaps.
         B->Body->BodyInstance.SetPositionSolverIterationCount(32);
         B->Body->BodyInstance.SetVelocitySolverIterationCount(8);
-        if(Robot->LinkCOMCm.IsValidIndex(I))B->Body->SetCenterOfMass(Robot->LinkCOMCm[I]-Bounds.GetCenter());
+
         B->Visual=Nodes[I];B->Body->SetCollisionObjectType(ECC_GameTraceChannel1);
         if(I>0)B->PrimaryActorTick.AddPrerequisite(Links[I-1],Links[I-1]->PrimaryActorTick);
         Links.Add(B);
     }
-    for(auto B:Links)B->EnableDynamics(true);
+    for(int I=0;I<Links.Num();++I)
+    {
+        auto* B=Links[I].Get();
+        B->EnableDynamics(true);
+        if(Robot->LinkCOMCm.IsValidIndex(I))
+        {
+            // UE COMNudge is relative to the cooked mass center. A compound
+            // mesh hull does not generally have the AABB center as its COM.
+            const FVector CookedCenter=B->Body->GetComponentTransform().InverseTransformPosition(B->Body->GetCenterOfMass());
+            const FVector Desired=Robot->LinkCOMCm[I]-B->ShapeInVisual.GetLocation();
+            B->Body->SetCenterOfMass(Desired-CookedCenter);
+        }
+    }
     for(int I=0;I<6;++I)
     {
         auto* Parent=I?Links[I-1].Get():Base.Get();auto* Child=Links[I].Get();
@@ -82,11 +98,14 @@ bool URobotChaosPhysics::Build(ARobotArm* Robot,const TArray<TObjectPtr<USceneCo
         J->SetAngularDriveAccelerationMode(false);
         Joints.Add(J);
     }
-    // Coarse OBBs overlap at joint housings. Exempt only pairs already overlapping
-    // in the calibrated reset pose. Other self pairs and other robots still collide.
+    // Imported housings can occupy the same volume in their reset assembly.
+    // Only exempt pairs with actual convex overlap in that calibrated pose.
     for(int A=0;A<6;++A)for(int B=A+2;B<6;++B)
     {
         if(!Links[A]->Body->Bounds.GetBox().Intersect(Links[B]->Body->Bounds.GetBox()))continue;
+        const auto* BodyA=Links[A]->Body.Get();
+        if(!BodyA->BodyInstance.OverlapTestForBody(BodyA->GetComponentLocation(),BodyA->GetComponentQuat(),
+            &Links[B]->Body->BodyInstance))continue;
         auto* J=AFactoryPhysicsBody::Connect(Robot,Links[A]->Body,Links[B]->Body,FTransform::Identity);
         J->SetLinearXLimit(LCM_Free,0);J->SetLinearYLimit(LCM_Free,0);J->SetLinearZLimit(LCM_Free,0);
         J->SetAngularTwistLimit(ACM_Free,0);J->SetAngularSwing1Limit(ACM_Free,0);J->SetAngularSwing2Limit(ACM_Free,0);Joints.Add(J);

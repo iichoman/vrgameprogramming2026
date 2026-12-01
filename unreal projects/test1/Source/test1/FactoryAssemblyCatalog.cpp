@@ -1,5 +1,6 @@
 #include "FactoryRuntime.h"
 #include "FactoryAssemblyEquipment.h"
+#include "FactoryCabinArm.h"
 #include "FactoryEquipmentRegistry.h"
 #include "AutonomousAssemblyLine.h"
 #include "WheelAssemblyCell.h"
@@ -28,7 +29,7 @@ FName AFactoryRuntime::AssemblyRuntimeTag() const
 {return FName(*(TEXT("FactoryRuntime.")+AssemblyRuntimeId.ToString(EGuidFormats::Digits)+TEXT(".")+GetName()));}
 bool AFactoryRuntime::IsPaletteTypeAllowed(const FString& Id) const
 {
-    return bUseAssemblyIntegration?(Id==TEXT("zone")||AFactoryAssemblyEquipment::IsAssemblyType(Id)):!AFactoryAssemblyEquipment::IsAssemblyType(Id);
+    return bUseAssemblyIntegration?(Id==TEXT("zone")||AFactoryCabinArm::IsHandler(Id)||AFactoryAssemblyEquipment::IsAssemblyType(Id)):(!AFactoryCabinArm::IsHandler(Id)&&!AFactoryAssemblyEquipment::IsAssemblyType(Id));
 }
 bool AFactoryRuntime::InitializeAssemblyCatalog()
 {
@@ -135,6 +136,25 @@ bool AFactoryRuntime::InitializeAssemblyCatalog()
         }
         Layout.LayoutVersion=6;
     }
+    if(!Layout.bCabinCellsInitialized)
+    {
+        for(bool Glass:{false,true})
+        {
+            const FString Type=Glass?TEXT("glazing_robot"):TEXT("seat_robot");
+            const auto* D=Registry->Find(Type);
+            if(!D)return false;
+            auto Frame=L->WheelStationPose();
+            Frame.AddToTranslation(L->DoorStationOffsetCm*(Glass?.73:.50));
+            FFactoryLayoutItem Item;
+            Item.Id=TEXT("default_")+Type;Item.TypeId=Type;
+            Item.NameKo=D->NameKo;Item.NameEn=D->NameEn;Item.Kind=EFactoryItemKind::ArticulatedRobot;
+            Item.Size=D->FootprintCm;
+            Item.Position=FVector2D(Frame.TransformPosition(FVector(Glass?-80.:-260.,0,0)));
+            Item.Yaw=Frame.Rotator().Yaw;
+            if(!Layout.Find(Item.Id))Layout.Items.Add(Item);
+        }
+        Layout.bCabinCellsInitialized=true;
+    }
     return true;
 }
 void AFactoryRuntime::BindAssemblyRobots()
@@ -202,6 +222,15 @@ void AFactoryRuntime::BindAssemblyRobots()
 
 bool AFactoryRuntime::ValidateAssemblyBindings(FString& Error) const
 {
+    if(!IsValid(SeatArm)||!IsValid(GlassArm))
+    {Error=TEXT("시트 로봇과 유리 흡착 로봇을 각각 한 대 배치하세요.");return false;}
+    for(const auto* Arm:{SeatArm.Get(),GlassArm.Get()})
+    {
+        const auto& Item=Arm->GetDefinition();
+        if(!Layout.Contains(Item)){Error=Item.NameKo+TEXT(" 작업 설비가 공장 경계 밖에 있습니다.");return false;}
+        if(Layout.Items.FilterByPredicate([&](const auto& I){return I.TypeId==Item.TypeId;}).Num()!=1)
+        {Error=Item.NameKo+TEXT(" 전용 셀에는 담당 설비 한 대가 필요합니다.");return false;}
+    }
     if(!FactoryTasks::Validate(Layout,Error,true))return false;
     for(const auto& Task:Layout.Tasks)
     {

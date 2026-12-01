@@ -1,5 +1,6 @@
 #include "RobotMotionPlanner.h"
 #include "RobotArm.h"
+#include "FactoryCollisionShape.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "StaticMeshResources.h"
@@ -131,12 +132,12 @@ FRobotGeometryTree Geometry(UStaticMesh* Mesh)
     // Copy render buffers on the game thread. Workers own plain arrays only;
     // no component/asset/world access can outlive PIE or race garbage collection.
     TArray<FVector3f> Positions;TArray<uint32> Indices;
-    const auto* Data=Mesh->GetRenderData();
-    if(Data&&!Data->LODResources.IsEmpty())
+    const auto LOD=UFactoryCollisionShape::ReadableLOD0(Mesh);
+    if(LOD)
     {
-        const auto& LOD=Data->LODResources[0];const auto& V=LOD.VertexBuffers.PositionVertexBuffer;
-        const auto View=LOD.IndexBuffer.GetArrayView();
-        if(V.GetNumVertices()>0&&V.GetVertexData()&&View.Num()>0)
+        const auto& V=LOD->VertexBuffers.PositionVertexBuffer;
+        const auto View=LOD->IndexBuffer.GetArrayView();
+        if(View.Num()>0)
         {
             Positions.Reserve(V.GetNumVertices());for(uint32 I=0;I<V.GetNumVertices();++I)Positions.Add(V.VertexPosition(I));
             Indices.Reserve(View.Num());for(int I=0;I<View.Num();++I)Indices.Add(View[I]);
@@ -347,8 +348,14 @@ bool FRobotMotionScene::Clear(const ARobotArm& Arm,const TArray<double>& Q,FStri
             const auto Moving=S.Mesh.IsValid()?Geometry(S.Mesh.Get()):FRobotGeometryTree();
             if(!FApp::CanEverRender()){Tree->Work.Wait();if(Moving)Moving->Work.Wait();}
             if(!Ready(Tree)||(Moving&&!Ready(Moving))){Reason=TEXT("충돌 형상 준비 중");return false;}
+            if(Tree->Nodes.IsEmpty()||(Moving&&Moving->Nodes.IsEmpty()))
+            {
+                const FString Path=Tree->Nodes.IsEmpty()?C->GetStaticMesh()->GetPathName():S.Mesh->GetPathName();
+                Reason=TEXT("경로 검사 메시의 CPU LOD0을 읽을 수 없음 · ")+Path;
+                return false;
+            }
             bool Hit=false;FVector ContactPoint=FVector::ZeroVector;
-            if(Moving&&!Moving->Nodes.IsEmpty()&&!Tree->Nodes.IsEmpty())
+            if(Moving)
             {
                 // One precise BVH traversal, rather than first traversing the
                 // same mesh against the moving AABB and then doing it again.
@@ -367,8 +374,8 @@ bool FRobotMotionScene::Clear(const ARobotArm& Arm,const TArray<double>& Q,FStri
                     if(Actual.IsValid&&!Actual.Intersect(Interior))Hit=false;
                 }
             }
-            else Hit=Tree->Nodes.IsEmpty()?Query.Intersect(Bounds):
-                (HitsTree(*Tree,0,Query,World.ToMatrixWithScale()*BoxPose.ToInverseMatrixWithScale(),Extent)||Inside(*Tree,ToMesh.GetOrigin()));
+            else Hit=HitsTree(*Tree,0,Query,World.ToMatrixWithScale()*BoxPose.ToInverseMatrixWithScale(),Extent)
+                ||Inside(*Tree,ToMesh.GetOrigin());
             if(Hit){UE_LOG(LogTemp,Verbose,TEXT("MOTION_CONTACT %s %s approx=%s tcp=%s"),*Arm.GetName(),*C->GetName(),*Pose.TransformPosition(ContactPoint).ToString(),*(TCP*Arm.GetActorTransform()).GetLocation().ToString());Reason=FString::Printf(TEXT("경로 간섭: %s / %s / %s (%s) · 검사 위치 %s · 링크 범위 %s / 구조물 %s"),*C->GetOwner()->GetName(),*C->GetName(),*C->GetStaticMesh()->GetName(),S.bPayload?TEXT("운반 부품"):*FString::Printf(TEXT("링크 %d"),S.Joint+1),*BoxPose.GetLocation().ToCompactString(),*BoxBounds.ToString(),*O.Bounds.ToString());return false;}
         }
         // Landscape, blocking volumes and other primitive collision (static

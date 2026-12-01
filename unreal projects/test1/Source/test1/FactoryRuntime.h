@@ -9,6 +9,7 @@
 #include "FactoryRuntime.generated.h"
 class UFactoryChaosSimulation;
 class AFactoryEquipment;
+class AFactoryCabinArm;
 class ARobotArm;
 class ADoorAssemblyCell;
 class AAutonomousAssemblyLine;
@@ -126,6 +127,13 @@ public:
     UFUNCTION() bool RunProcessEntryChecks();
     void StopCycle();
     void ResetCycle();
+    void CyclePlaybackRate();
+    UPROPERTY(Transient) TObjectPtr<AFactoryCabinArm> SeatArm;
+    UPROPERTY(Transient) TObjectPtr<AFactoryCabinArm> GlassArm;
+    int32 PlaybackRate=1;
+    float OriginalMaxFrameTime=0,OriginalDilation=1;
+    void ApplyPlaybackRate(int32 Rate);
+    void BuildProductionFloor();
     void FitView();
     void FocusWorkcell();
     void ToggleView();
