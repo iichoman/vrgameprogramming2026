@@ -1,30 +1,34 @@
 #include "FactoryChaosSimulation.h"
 #include "ProceduralMeshComponent.h"
-#include "Components/InstancedStaticMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/World.h"
 #include "GameFramework/Actor.h"
 
 void UFactoryChaosSimulation::ClearWheelLaserVisual()
 {
     if(WheelLaserSheet)WheelLaserSheet->ClearAllMeshSections();
     if(WheelLaserContour)WheelLaserContour->ClearAllMeshSections();
-    if(WheelLaserContact)WheelLaserContact->ClearInstances();
+    if(WheelLaserContact)WheelLaserContact->SetVisibility(false);
 }
 
 void UFactoryChaosSimulation::UpdateWheelLaserVisual()
 {
     FVector Origin,Center;FQuat Rotation;float Progress=0;
     if(!ActiveWheelLaserVisual(Origin,Center,Rotation,Progress))
-    {ClearWheelLaserVisual();return;}
+    {WheelLaserVisualSeconds=0;ClearWheelLaserVisual();return;}
+    WheelLaserVisualSeconds+=GetWorld()?GetWorld()->GetDeltaSeconds():.05;
+    if(WheelLaserSheet&&WheelLaserVisualSeconds<.05)return;
+    WheelLaserVisualSeconds=0;
     AActor* Owner=GetOwner();
     if(!IsValid(Owner)||!Owner->GetRootComponent())return;
     if(!WheelLaserSheet)
     {
         WheelLaserSheet=NewObject<UProceduralMeshComponent>(Owner,TEXT("ChaosWheelLaserSheet"),RF_Transient);
         WheelLaserContour=NewObject<UProceduralMeshComponent>(Owner,TEXT("ChaosWheelLaserContour"),RF_Transient);
-        WheelLaserContact=NewObject<UInstancedStaticMeshComponent>(Owner,TEXT("ChaosWheelLaserContact"),RF_Transient);
+        WheelLaserContact=NewObject<UStaticMeshComponent>(Owner,TEXT("ChaosWheelLaserContact"),RF_Transient);
         for(UProceduralMeshComponent* Mesh:{WheelLaserSheet.Get(),WheelLaserContour.Get()})
         {
             Owner->AddInstanceComponent(Mesh);Mesh->SetupAttachment(Owner->GetRootComponent());
@@ -36,6 +40,7 @@ void UFactoryChaosSimulation::UpdateWheelLaserVisual()
         WheelLaserContact->SetCastShadow(false);
         if(UStaticMesh* Sphere=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Sphere.Sphere")))
             WheelLaserContact->SetStaticMesh(Sphere);
+        WheelLaserContact->SetRelativeScale3D(FVector(.026));
         WheelLaserContact->RegisterComponent();
         UMaterialInterface* Outer=LoadObject<UMaterialInterface>(nullptr,
             TEXT("/Engine/VREditor/LaserPointer/M_LaserPointer-Outer.M_LaserPointer-Outer"));
@@ -100,6 +105,6 @@ void UFactoryChaosSimulation::UpdateWheelLaserVisual()
     for(int32 I=1;I<Trail.Num();++I)Trail[I]-=Root.InverseTransformVectorNoScale(Across*3.);
     WheelLaserSheet->CreateMeshSection_LinearColor(1,Trail,SheetTriangles,Normals,UVs,Colors,Tangents,false);
     WheelLaserContour->CreateMeshSection_LinearColor(0,ContourVertices,ContourTriangles,Normals,UVs,Colors,Tangents,false);
-    WheelLaserContact->ClearInstances();
-    WheelLaserContact->AddInstance(FTransform(FQuat::Identity,Local(LineCenter),FVector(.026)));
+    WheelLaserContact->SetWorldLocation(LineCenter);
+    WheelLaserContact->SetVisibility(true);
 }

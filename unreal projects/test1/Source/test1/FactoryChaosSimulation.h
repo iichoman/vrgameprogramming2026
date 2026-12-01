@@ -8,7 +8,7 @@ class AFactoryRuntime;
 class ARobotArm;
 class UPhysicsConstraintComponent;
 class UProceduralMeshComponent;
-class UInstancedStaticMeshComponent;
+class UStaticMeshComponent;
 class UMaterialInstanceDynamic;
 
 // Sensor output is separate from the Chaos body used as simulation truth.
@@ -120,10 +120,11 @@ private:
     TArray<UPhysicsConstraintComponent*> Connections;
     UPROPERTY(Transient) TObjectPtr<UProceduralMeshComponent> WheelLaserSheet;
     UPROPERTY(Transient) TObjectPtr<UProceduralMeshComponent> WheelLaserContour;
-    UPROPERTY(Transient) TObjectPtr<UInstancedStaticMeshComponent> WheelLaserContact;
+    UPROPERTY(Transient) TObjectPtr<UStaticMeshComponent> WheelLaserContact;
     UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> WheelLaserRed;
     UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> WheelLaserWhite;
     UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> WheelLaserTrail;
+    double WheelLaserVisualSeconds=0;
     TArray<FFactoryChaosJob> Jobs;
     FTransform WheelStation,DoorStation;
     FTransform MeasuredVehicle,MeasuredCarriage;

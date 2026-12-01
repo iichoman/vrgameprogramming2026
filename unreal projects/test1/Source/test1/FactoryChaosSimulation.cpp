@@ -248,6 +248,14 @@ bool UFactoryChaosSimulation::AdvanceWheelLaser(FFactoryChaosJob& J,int32 Step,d
             ?Tool:J.LaserAim+Out*60;
         J.Laser[Step].Origin=J.LaserOrigin;
     }
+    // During pre-insertion alignment the scanner follows the moving tool.
+    // Its ray origin must not remain at the tool's earlier position.
+    if(Step==1)
+    {
+        const FVector Tool=J.Robot->GetTCPWorld().GetLocation();
+        if(FVector::Dist(Tool,J.LaserAim)>25&&FVector::Dist(Tool,J.LaserAim)<150)
+        {J.LaserOrigin=Tool;J.Laser[Step].Origin=Tool;}
+    }
     J.LaserRayElapsed+=Dt;
     if(J.LaserRayElapsed<.25)return false;
     J.LaserRayElapsed=0;
@@ -351,13 +359,15 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
     FVector Out=MeasuredVehicle.TransformVectorNoScale(FVector(0,J.Task.Id.EndsWith(TEXT("fl"))||J.Task.Id.EndsWith(TEXT("rl"))?-1:1,0));
     if(J.Stage==0)
     {
-        if(!AdvanceWheelLaser(J,0,Dt))return;
+        AdvanceWheelLaser(J,0,Dt);if(!bRunning)return;
         Goal.AddToTranslation(Out*25+FVector(0,0,20));if(Move(J,Goal))Next();
     }
     else if(J.Stage==1)
     {
+        const bool bScanReady=AdvanceWheelLaser(J,0,Dt);if(!bRunning)return;
         if(Move(J,Goal))
         {
+            if(!bScanReady){J.Stable=0;return;}
             const auto Actual=J.Robot->GetTCPWorld();
             auto* Tool=J.Robot->ChaosPhysics->ToolBody();
             if(FVector::Distance(Actual.GetLocation(),Goal.GetLocation())>1||Actual.GetRotation().AngularDistance(Goal.GetRotation())>FMath::DegreesToRadians(2.)
@@ -377,6 +387,7 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
     }
     else if(J.Stage>=2&&J.Stage<=5)
     {
+        if(J.Stage==4){AdvanceWheelLaser(J,1,Dt);if(!bRunning)return;}
         if(J.Stage==5&&!AdvanceWheelLaser(J,1,Dt))return;
         if(J.Stage==2){Goal=P->TCPInPart*P->Measured;Goal.AddToTranslation(FVector(0,0,30));}
         else
