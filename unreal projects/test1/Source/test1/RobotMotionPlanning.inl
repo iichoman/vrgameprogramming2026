@@ -205,9 +205,12 @@ bool ARobotArm::AdvanceMotionPlanning()
             if(!R.EdgeSteps)
             {double Travel=0;for(int J=0;J<6;++J)Travel+=FMath::Abs(B[J]-A[J]);R.EdgeSteps=FMath::Max(1,FMath::CeilToInt(Travel/FMath::DegreesToRadians(.25)));}
             auto Q=A;for(int J=0;J<6;++J)Q[J]=FMath::Lerp(A[J],B[J],double(R.EdgeSample)/R.EdgeSteps);
-            FTransform TCP;FRobotKinematics::ForwardKinematics(Definitions,Q,ToolInLastJointCm,TCP);
-            if(!R.Trial.InCorridor(TCP*R.Base,.05,ChaosPhysics&&ChaosPhysics->Active()?.5:.1))
-            {R.Failure=TEXT("직선/자세 유지 오차 초과 · 바깥에서 재정렬 필요");NextCandidate();continue;}
+            if(R.bLinear)
+            {
+                FTransform TCP;FRobotKinematics::ForwardKinematics(Definitions,Q,ToolInLastJointCm,TCP);
+                if(!R.Trial.InCorridor(TCP*R.Base,.05,ChaosPhysics&&ChaosPhysics->Active()?.5:.1))
+                {R.Failure=TEXT("직선/자세 유지 오차 초과 · 바깥에서 재정렬 필요");NextCandidate();continue;}
+            }
             if(!MotionScene.Clear(*this,Q,R.Failure)){NextCandidate();continue;}
             if(++R.EdgeSample>R.EdgeSteps){++R.Edge;R.EdgeSample=R.EdgeSteps=0;}
             continue;
@@ -278,7 +281,9 @@ bool ARobotArm::AdvanceMotionPlanning()
                 return true;
             }
         }
-    }while(SliceOperations<FRobotMotionRequest::MaxSliceOperations&&(!LimitFrame||FPlatformTime::Seconds()<BudgetEnd));
+    // Interactive slices are bounded by actual CPU time. Cheap reference steps
+    // can use the remainder of their slice instead of waiting a render frame.
+    }while(LimitFrame?FPlatformTime::Seconds()<BudgetEnd:SliceOperations<FRobotMotionRequest::MaxSliceOperations);
     R.ElapsedPlanning+=FPlatformTime::Seconds()-Begin;
     return true;
 }

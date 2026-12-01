@@ -420,7 +420,8 @@ bool UFactoryChaosSimulation::Move(FFactoryChaosJob& J,const FTransform& Goal)
     {
         J.bCommanded=true;
         const bool DoorInsertion=J.Stage==5&&J.Task.PartType==TEXT("door");
-        const double PrecisionSpeed=(DoorInsertion?2.5:5.)/FMath::Pow(2.,J.RecoveryAttempts);
+        const bool EmptyWheelRetreat=J.Stage==8&&J.Task.PartType==TEXT("wheel")&&J.RecoveryAttempts==0;
+        const double PrecisionSpeed=(DoorInsertion?2.5:EmptyWheelRetreat?10.:5.)/FMath::Pow(2.,J.RecoveryAttempts);
         const bool Accepted=(J.Stage==5||J.Stage==8||J.Stage==10)?J.Robot->CommandLinearTCPWorld(Goal,PrecisionSpeed):J.Robot->CommandTCPWorld(Goal);
         if(!Accepted){Fault(J.Task.Id+TEXT(" · 경로 계획 실패: ")+J.Robot->LastStatus,&J);return false;}
     }
@@ -473,10 +474,14 @@ bool UFactoryChaosSimulation::DriveCarriage(double Dt)
     const FVector Error=(CarriageTarget-MeasuredCarriage.GetLocation())/100;
     const FVector Axis=RailAxis;
     const double Distance=FVector::DotProduct(Error,Axis),Speed=FVector::DotProduct(MeasuredCarriageVelocity/100,Axis);
-    const double Desired=FMath::Clamp(Distance*2.,-CruiseSpeedMps,CruiseSpeedMps);
+    // A loaded carriage used to creep for tens of seconds over its final centimetre.
+    // Ramp up the measured-position servo only during the approach to a dock.
+    const bool Docking=bRunning&&(LineStage==ELineStage::DockWheels||LineStage==ELineStage::DockCabin||LineStage==ELineStage::DockDoors);
+    const double Capture=Docking?1.-FMath::Clamp(FMath::Abs(Distance)/.12,0.,1.):0.;
+    const double Desired=FMath::Clamp(Distance*(2.+3.*Capture),-CruiseSpeedMps,CruiseSpeedMps);
     double CarriedMass=Vehicle->MassKg+Carriage->MassKg;
     for(const auto& Pair:Parts)if(Pair.Value.Rigid.IsValid()&&IsValid(Pair.Value.Mount)&&!UFactoryPhysicsConstraint::Broken(Pair.Value.Mount))CarriedMass+=Pair.Value.Rigid->MassKg;
-    AppliedTransportForceN=FMath::Clamp(CarriedMass*(Desired-Speed)*4.,-MotorForceLimitN,MotorForceLimitN);
+    AppliedTransportForceN=FMath::Clamp(CarriedMass*(Desired-Speed)*(4.+8.*Capture),-MotorForceLimitN,MotorForceLimitN);
     B->AddForce(Axis*(AppliedTransportForceN*100));
     return FMath::Abs(Distance)<.002&&FMath::Abs(Speed)<.005;
 }

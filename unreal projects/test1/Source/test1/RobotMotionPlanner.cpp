@@ -212,6 +212,38 @@ bool Inside(const FMeshTree& Tree,const FVector& P)
     for(double D:Hits)if(D-Last>1.e-4){++Count;Last=D;}
     return Count%2==1;
 }
+
+// Test a single face of the permitted contact skin in obstacle-local coordinates.
+// A subtree entirely on one side needs no vertex transforms. Straddling leaves
+// use the actual vertices, as in the full transformed mesh-bounds test.
+bool HasVertexBeyondFace(const FMeshTree& Tree,int Index,const FMatrix& IntoBox,int Axis,double Sign,double Threshold)
+{
+    const auto& Node=Tree.Nodes[Index];
+    const FBox Box=Node.Bounds.TransformBy(IntoBox);
+    const double Near=Sign>0?Box.Min[Axis]:-Box.Max[Axis];
+    const double Far=Sign>0?Box.Max[Axis]:-Box.Min[Axis];
+    constexpr double RoundoffCm=1.e-7;
+    if(Near>Threshold+RoundoffCm)return true;
+    if(Far<Threshold-RoundoffCm)return false;
+    if(Node.Left>=0)
+        return HasVertexBeyondFace(Tree,Node.Left,IntoBox,Axis,Sign,Threshold)
+            || HasVertexBeyondFace(Tree,Node.Right,IntoBox,Axis,Sign,Threshold);
+    for(int I=Node.Start;I<Node.Start+Node.Count;++I)
+    {
+        const auto& T=Tree.Triangles[I];
+        for(const FVector& P:{T.A,T.B,T.C})
+            if(Sign*IntoBox.TransformPosition(P)[Axis]>=Threshold)return true;
+    }
+    return false;
+}
+
+bool MeshBoundsOverlapBoxInterior(const FMeshTree& Tree,const FMatrix& IntoBox,const FBox& Interior)
+{
+    for(int Axis=0;Axis<3;++Axis)
+        if(!HasVertexBeyondFace(Tree,0,IntoBox,Axis,1.,Interior.Min[Axis])
+            || !HasVertexBeyondFace(Tree,0,IntoBox,Axis,-1.,-Interior.Max[Axis]))return false;
+    return true;
+}
 bool TrianglesIntersect(const FTriangle& A,const FVector& B0,const FVector& B1,const FVector& B2)
 {
     const FVector EA[]={A.B-A.A,A.C-A.B,A.A-A.C},EB[]={B1-B0,B2-B1,B0-B2};
@@ -357,22 +389,17 @@ bool FRobotMotionScene::Clear(const ARobotArm& Arm,const TArray<double>& Q,FStri
             bool Hit=false;FVector ContactPoint=FVector::ZeroVector;
             if(Moving)
             {
+                if(C->GetStaticMesh()->GetPathName()==TEXT("/Engine/BasicShapes/Cube.Cube"))
+                {
+                    const FVector Skin=FVector(.05)/World.GetScale3D().GetAbs();
+                    const FBox Interior(Bounds.Min+Skin,Bounds.Max-Skin);
+                    if(!MeshBoundsOverlapBoxInterior(*Moving,Pose.ToMatrixWithScale()*World.ToInverseMatrixWithScale(),Interior))continue;
+                }
                 // One precise BVH traversal, rather than first traversing the
                 // same mesh against the moving AABB and then doing it again.
                 Hit=MeshesIntersect(*Moving,0,*Tree,0,World.ToMatrixWithScale()*Pose.ToInverseMatrixWithScale(),&ContactPoint)
                     ||Inside(*Tree,World.InverseTransformPosition(BoxPose.GetLocation()))
                     ||Inside(*Moving,Pose.InverseTransformPosition(World.TransformPosition(Bounds.GetCenter())));
-                if(Hit&&C->GetStaticMesh()->GetPathName()==TEXT("/Engine/BasicShapes/Cube.Cube"))
-                {
-                    // A mounted tire can touch the floor. Use actual vertices,
-                    // not rotated box corners, for a 0.5 mm contact skin on boxes.
-                    FBox Actual(ForceInit);const FMatrix IntoObstacle=Pose.ToMatrixWithScale()*World.ToInverseMatrixWithScale();
-                    for(const auto& T:Moving->Triangles)
-                    {Actual+=FVector(IntoObstacle.TransformPosition(T.A));Actual+=FVector(IntoObstacle.TransformPosition(T.B));Actual+=FVector(IntoObstacle.TransformPosition(T.C));}
-                    const FVector Skin=FVector(.05)/World.GetScale3D().GetAbs();
-                    const FBox Interior(Bounds.Min+Skin,Bounds.Max-Skin);
-                    if(Actual.IsValid&&!Actual.Intersect(Interior))Hit=false;
-                }
             }
             else Hit=HitsTree(*Tree,0,Query,World.ToMatrixWithScale()*BoxPose.ToInverseMatrixWithScale(),Extent)
                 ||Inside(*Tree,ToMesh.GetOrigin());
