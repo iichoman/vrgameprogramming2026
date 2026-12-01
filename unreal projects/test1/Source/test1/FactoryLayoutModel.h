@@ -35,6 +35,7 @@ struct FFactoryLayout
     TMap<FString,FString> AssemblyBindings; // Legacy migration only
     bool bTasksInitialized=false;
     int32 LayoutVersion=5;
+    bool bCabinCellsInitialized=false;
     TMap<FString,FVector> PartOffsetsCm; // Supply offsets in world axes; editable only while stopped.
     TArray<FFactoryTask> Tasks;
     static FFactoryLayout Default();

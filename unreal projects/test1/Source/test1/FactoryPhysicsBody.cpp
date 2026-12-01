@@ -4,6 +4,9 @@
 #include "Components/BoxComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/World.h"
+#include "VehicleProcessTest.h"
+#include "EngineUtils.h"
 #include "PhysicsEngine/PhysicsConstraintComponent.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
 
@@ -21,8 +24,15 @@ AFactoryPhysicsBody::AFactoryPhysicsBody()
     Body->BodyInstance.SetVelocitySolverIterationCount(8);
     Tags.Add(TEXT("FactoryPhysicsProxy"));
 }
-void AFactoryPhysicsBody::Contact(UPrimitiveComponent*,AActor* Other,UPrimitiveComponent* OtherComponent,FVector Impulse,const FHitResult&)
-{auto* Rigid=Cast<AFactoryPhysicsBody>(Other);LastContact=Rigid?Rigid->PartId:Other?Other->GetName()+TEXT("/")+(OtherComponent?OtherComponent->GetName():FString()):TEXT("world");LastImpulseNs=Impulse/100;}
+void AFactoryPhysicsBody::Contact(UPrimitiveComponent*,AActor* Other,UPrimitiveComponent* OtherComponent,FVector Impulse,const FHitResult& Hit)
+{
+    const auto* Rigid=Cast<AFactoryPhysicsBody>(Other);
+    LastContact=Rigid?Rigid->PartId:Other?Other->GetName()+TEXT("/")+(OtherComponent?OtherComponent->GetName():FString()):TEXT("world");
+    LastImpulseNs=Impulse/100;
+    LastContactWorldCm=Hit.ImpactPoint;
+    LastContactNormalWorld=Hit.ImpactNormal;
+    LastContactTimeSeconds=GetWorld()->GetTimeSeconds();
+}
 FBox AFactoryPhysicsBody::VisibleBounds(USceneComponent* Root)
 {
     FBox Bounds(ForceInit);if(!Root)return Bounds;
@@ -34,6 +44,14 @@ FBox AFactoryPhysicsBody::VisibleBounds(USceneComponent* Root)
 }
 void AFactoryPhysicsBody::ConfigureBox(const FTransform& Pose,FVector Extent,double Mass,bool Simulate)
 {
+    // The station reads blocking contacts via OnComponentHit and explicitly
+    // probes each sensor. No logic subscribes to trigger-overlap events on
+    // this body. Updating trigger lists per convex hull dominated frame time.
+    Body->SetGenerateOverlapEvents(false);
+    // UE 5.8 ignores per-body counts unless this override is enabled.
+    // Configure at runtime too, so Live Coding does not depend on an old CDO.
+    Body->BodyInstance.SetOverrideIterationCounts(true);
+    Body->BodyInstance.SetProjectionSolverIterationCount(0);
     Body->SetSimulatePhysics(false);SetActorTransform(Pose,false,nullptr,ETeleportType::TeleportPhysics);
     Body->SetBoxExtent(Extent.ComponentMax(FVector(.5)));MassKg=Mass;
     Material=NewObject<UPhysicalMaterial>(this);Material->Friction=.65f;Material->Restitution=.05f;
@@ -48,14 +66,68 @@ bool AFactoryPhysicsBody::Configure(USceneComponent* Root,const FString& Id,doub
     for(auto* C:Descendants)if(auto* P=Cast<UPrimitiveComponent>(C))
     {OriginalCollision.Add(P,P->GetCollisionEnabled());P->SetSimulatePhysics(false);P->SetCollisionEnabled(ECollisionEnabled::QueryOnly);}
     ConfigureBox(ShapeInVisual*Root->GetComponentTransform(),Bounds.GetExtent(),Mass,false);
-    if(Id.StartsWith(TEXT("part_wheel_")))
+    const bool Shell=Id.StartsWith(TEXT("vehicle_"));
+    const bool Part=Id.StartsWith(TEXT("part_"));
+    const bool Module=Id.StartsWith(TEXT("module:"));
+    if(Shell||Part||Module)
     {
-        CastChecked<UFactoryCollisionShape>(Body)->UseWheelCylinder(Bounds.GetExtent(),Id.EndsWith(TEXT("fl"))||Id.EndsWith(TEXT("rl"))?-1:1);
-        Body->SetMassOverrideInKg(NAME_None,Mass,true);
-    }
-    if(Id.Contains(TEXT("Bumper_"))||Id.Contains(TEXT("RunningGear_"))||Id.Contains(TEXT("Cockpit"))||Id.Contains(TEXT("_Review")))
-    {
-        if(!CastChecked<UFactoryCollisionShape>(Body)->UseSurfaceSections(Root,Bounds))return false;
+        // Restrict shell geometry to the Body_* BOM. The vehicle actor owns
+        // preview doors, while seats/glass/wheels must remain separate bodies.
+        TArray<USceneComponent*> ShellRoots;
+        TArray<USceneComponent*> ReferenceRoots;
+        if(Shell)
+        {
+            for(TActorIterator<AVehicleProcessModule> It(GetWorld());It;++It)
+                if(It->VehicleFrame==Root->GetOwner())
+                {
+                    const FString ModuleId=It->ModuleId.ToString();
+                    if(ModuleId.StartsWith(TEXT("Body_")))ShellRoots.Add(It->GetRootComponent());
+                    else if(ModuleId==TEXT("Windshield")||ModuleId==TEXT("RearGlass")||
+                        ModuleId.StartsWith(TEXT("Seat_Rear_Bolster_")))ReferenceRoots.Add(It->GetRootComponent());
+                }
+        }
+        const bool Wheel=Id.StartsWith(TEXT("part_wheel_")),Door=Id.StartsWith(TEXT("part_door_"));
+        const bool Glass=Id.Contains(TEXT("Windshield"))||Id.Contains(TEXT("Glass"));
+        const bool Seat=Id.StartsWith(TEXT("module:Seat_")),Axle=Id.Contains(TEXT("RunningGear_"));
+        const bool SeatFixture=Id==TEXT("module:Seat_Rear_Fixtures");
+        const bool Bolster=Id.StartsWith(TEXT("module:Seat_Rear_Bolster_"));
+        const bool InteriorTrim=Id.Contains(TEXT("InteriorFixed_Review"));
+        EFactorySurfaceProfile Profile=EFactorySurfaceProfile::Uniform;
+        double CellCm=20.;
+        if(Shell||InteriorTrim) {Profile=EFactorySurfaceProfile::BodyShell;CellCm=18.;}
+        else if(SeatFixture||Bolster)
+        {
+            Profile=EFactorySurfaceProfile::RearSeatPort;CellCm=8.;
+            const auto* ModuleActor=Cast<AVehicleProcessModule>(Root->GetOwner());
+            if(!ModuleActor||!ModuleActor->VehicleFrame)return false;
+            for(TActorIterator<AVehicleProcessModule> It(GetWorld());It;++It)
+            {
+                if(It->VehicleFrame!=ModuleActor->VehicleFrame)continue;
+                const FString Peer=It->ModuleId.ToString();
+                if((SeatFixture&&Peer.StartsWith(TEXT("Seat_Rear_Bolster_")))||(Bolster&&Peer==TEXT("Seat_Rear_Fixtures")))
+                    ReferenceRoots.Add(It->GetRootComponent());
+            }
+            if(ReferenceRoots.IsEmpty())return false;
+        }
+        else if(Wheel) {Profile=EFactorySurfaceProfile::Wheel;CellCm=4.;}
+        else if(Axle) {Profile=EFactorySurfaceProfile::Axle;CellCm=14.;}
+        else if(Id==TEXT("module:TrunkLid")) {Profile=EFactorySurfaceProfile::TrunkGlazingReturn;CellCm=20.;}
+        else if(Door)CellCm=7.;
+        // The rear glass CAD clearance to the shelf is only 2.16 mm. Its
+        // sampled plane span at 10 cm is 1.53 mm (2.33 mm at 14 cm).
+        else if(Glass)CellCm=Id.Contains(TEXT("RearGlass"))?10.:14.;
+        else if(Seat||Id.Contains(TEXT("CenterConsole"))||Id.Contains(TEXT("Cockpit")))CellCm=8.;
+        else if(Id.Contains(TEXT("ExhaustSystem"))||Id.Contains(TEXT("Bumper_")))CellCm=12.;
+        // Installed BOM travels on the slow vehicle carrier. CCD on the moving
+        // arms and incoming parts still sweeps against these blocking colliders.
+        if(Module&&!Seat&&!Glass)Body->SetUseCCD(false);
+        auto* Shape=CastChecked<UFactoryCollisionShape>(Body);
+        const double SkinCm=Wheel||Door||Glass||Axle||Id.Contains(TEXT("ExhaustSystem"))?.01:.02;
+        if(!Shape->UseSurfaceSections(Root,Bounds,CellCm,true,SkinCm,Shell?&ShellRoots:nullptr,Profile,ReferenceRoots.IsEmpty()?nullptr:&ReferenceRoots))
+        {
+            UE_LOG(LogTemp,Error,TEXT("CHAOS_MESH_PROXY_FAILED part=%s"),*Id);
+            return false;
+        }
         Body->SetMassOverrideInKg(NAME_None,Mass,true);
     }
     return true;

@@ -1,4 +1,5 @@
 #include "FactoryRuntime.h"
+#include "FactoryCabinArm.h"
 #include "FactoryEquipment.h"
 #include "RobotArm.h"
 #include "FactoryEquipmentRegistry.h"
@@ -55,6 +56,8 @@ void AFactoryRuntime::BeginPlacement(const FString& Id)
 void AFactoryRuntime::AddRegisteredItem(const FString& Id,const FVector2D& Point)
 {
     if(!CanEdit()||Layout.Items.Num()>=128)return;EnsureRegistry();const auto* D=Registry->Find(Id);if(!D)return;if(!IsPaletteTypeAllowed(Id)){Status=TEXT("현재 모드에서 지원하지 않는 설비입니다.");return;}
+    if(AFactoryCabinArm::IsHandler(Id) && Layout.Items.ContainsByPredicate([&](const auto& I){return I.TypeId==Id;}))
+    {Status=D->NameKo+TEXT("은 이미 배치돼 있습니다. 기존 설비를 선택해 이동하세요.");return;}
     BeginEdit();FFactoryLayoutItem Item;Item.Id=TEXT("item_")+FGuid::NewGuid().ToString(EGuidFormats::Digits);
     Item.TypeId=Id;Item.NameKo=D->NameKo;Item.NameEn=D->NameEn;Item.Size=D->FootprintCm;
     FFactoryLayout::ParseKind(D->Kind,Item.Kind);Item.Position=Point;

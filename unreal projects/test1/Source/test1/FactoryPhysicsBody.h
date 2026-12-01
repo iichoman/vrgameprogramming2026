@@ -20,6 +20,9 @@ public:
     UPROPERTY(VisibleAnywhere) double MassKg=1;
     UPROPERTY(VisibleAnywhere) FString LastContact;
     UPROPERTY(VisibleAnywhere) FVector LastImpulseNs=FVector::ZeroVector;
+    UPROPERTY(VisibleInstanceOnly) FVector LastContactWorldCm=FVector::ZeroVector;
+    UPROPERTY(VisibleInstanceOnly) FVector LastContactNormalWorld=FVector::ZeroVector;
+    UPROPERTY(VisibleInstanceOnly) double LastContactTimeSeconds=-1.;
     UPROPERTY(VisibleAnywhere) FString ParameterSource=TEXT("가정값 · 실측 보정 필요");
     TWeakObjectPtr<USceneComponent> Visual;
     FTransform ShapeInVisual=FTransform::Identity;

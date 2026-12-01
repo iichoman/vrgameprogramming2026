@@ -2,6 +2,10 @@
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
 #include "FactoryTaskModel.h"
+#include "FactoryModuleStation.h"
+#include "FactoryRearSeatParts.h"
+#include "FactoryFrontSeatAttachments.h"
+#include "FactorySeatRow.h"
 #include "FactoryChaosSimulation.generated.h"
 class AFactoryPhysicsBody;
 class AFactoryRuntime;
@@ -29,19 +33,29 @@ public:
     virtual ~IFactoryChaosObservationProvider()=default;
     virtual FFactoryChaosObservation Observe(const FString& ObjectId,double SimulationSeconds) const=0;
 };
+class FJsonObject;
+struct FRobotControlFeedback;
 
 struct FFactoryChaosPart
 {
     FString Id,Type;
     TWeakObjectPtr<AFactoryPhysicsBody> Rigid;
     FTransform MountInVehicle,TCPInPart;
+    FTransform DoorHingeInPart=FTransform::Identity;
     UPhysicsConstraintComponent* Supply=nullptr;
     UPhysicsConstraintComponent* Grip=nullptr;
     UPhysicsConstraintComponent* Mount=nullptr;
     FTransform Measured,MeasuredTarget;
     double SampleTime=-1,SpeedMps=0,ErrorMm=0,ObservationConfidence=0;
     FString ObservationSource;
+    FVector PickupPosition = FVector::ZeroVector;
+    double GripObservedAt = -1, MountedObservedAt = -1, CarriedDistanceCm = 0;
+    uint32 StationToolId = 0;
+    double EmptyToolTravelCm = 0.;
+    TArray<FFactorySeatMountPoint> RowDatums;
     bool bMounted=false;
+    UPhysicsConstraintComponent* CreateAssemblyMount(AActor* Owner,AFactoryPhysicsBody& Car,const FTransform& Pose) const;
+    bool IsRetainedOn(const AFactoryPhysicsBody* Car) const;
 };
 struct FFactoryChaosLaserReading
 {
@@ -55,15 +69,25 @@ struct FFactoryChaosJob
 {
     FFactoryTask Task;
     FTransform TargetInVehicle;
+    FTransform DoorHingeInTarget=FTransform::Identity;
     TWeakObjectPtr<ARobotArm> Robot;
     int Stage=0;
     double Elapsed=0,Stable=0;
+    double PlannerWaitSeconds=0;
     bool bCommanded=false,bComplete=false;
     FFactoryChaosLaserReading Laser[3]; // Dock hub, pre-insertion hub, mounted wheel.
     int32 ActiveLaserStep=INDEX_NONE,LaserRayIndex=0;
     double LaserRayElapsed=0;
     FVector LaserOrigin=FVector::ZeroVector,LaserAim=FVector::ZeroVector;
     TArray<FVector> LaserCenterSamples;
+    int ResumeStage=-1,RecoveryAttempts=0;
+    int LoadedDoorAlignments=0;
+    double PreviousAlignmentResidual=0.;
+    FTransform RecoveryTarget;
+    FVector ReleasedTCPInVehicle=FVector::ZeroVector;
+    TOptional<FTransform> WithdrawalEndInVehicle;
+    double VerifiedWithdrawalCm=0.;
+    bool bHaltedAtWithdrawalEnd=false;
 };
 
 /** Factory production path: world physics clock, observed state, no internal pose integrator. */
@@ -78,6 +102,7 @@ public:
     void Clear();
     bool IsPrepared() const {return Vehicle.IsValid();}
     FString Summary() const;
+    FString ActiveProcessName() const;
     void PublishInspection();
     bool PartPose(const FString& Id,FTransform& Pose) const;
     bool WheelCloseupTarget(int32 PreferredIndex,int32& WheelIndex,FVector& Wheel,FVector& Hub,
@@ -112,10 +137,19 @@ public:
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
     // Asynchronous world-stepped integration checks, never a fake loop calling Step().
     void TickChecks(double Dt);
+    void TickModuleCheck(double Dt);
+    void TickDoorCheck(double Dt);
     bool TickCycleCheck();
 private:
+    bool PrepareDoorTestInput();
     AFactoryRuntime* Runtime() const;
     TArray<TWeakObjectPtr<AFactoryPhysicsBody>> Bodies;
+    TArray<TWeakObjectPtr<AFactoryPhysicsBody>> InstalledBodies;
+    bool bUsesMountedChannel = false;
+    void RegisterInstalledBody(AFactoryPhysicsBody* NewBody);
+    void UnregisterInstalledBody(AFactoryPhysicsBody* Detached);
+    void ClearInstalledPairs();
+    void UpdateVacuumGrips(double Dt);
     TArray<TPair<TWeakObjectPtr<USceneComponent>,FTransform>> ResetVisuals;
     TArray<UPhysicsConstraintComponent*> Connections;
     UPROPERTY(Transient) TObjectPtr<UProceduralMeshComponent> WheelLaserSheet;
@@ -126,12 +160,40 @@ private:
     UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> WheelLaserTrail;
     double WheelLaserVisualSeconds=0;
     TArray<FFactoryChaosJob> Jobs;
-    FTransform WheelStation,DoorStation;
+    enum class ELineStage : uint8 { DockWheels, Wheels, DockCabin, Cabin, DockDoors, Doors, Inspection };
+    ELineStage LineStage = ELineStage::DockWheels;
+    FTransform WheelStation,CabinDock,DoorStation;
+    // This component owns one product's parts, jobs and station progress.
+    // IDs in Parts are local to this vehicle.
+    FGuid ProductId;
+    FFactoryModuleStation SeatHandler,GlassHandler;
+    FFactoryModuleStation& Handler(const FString& Id){return FFactoryModuleStation::UsesGlassArm(Id)?GlassHandler:SeatHandler;}
+    const FFactoryModuleStation& Handler(const FString& Id) const {return FFactoryModuleStation::UsesGlassArm(Id)?GlassHandler:SeatHandler;}
+    FTransform ModuleDock(const FString& Id) const
+    {
+        FTransform Dock=CabinDock;
+        if(FFactoryModuleStation::UsesGlassArm(Id))Dock.AddToTranslation((DoorStation.GetLocation()-WheelStation.GetLocation())*.23);
+        return Dock;
+    }
+    TMap<FString,double> GroupStart,GroupEnd;
+    FFactoryRearSeatParts RearSeatParts;
+    FFactorySeatRow FrontRow,RearRow;
+    const FFactorySeatRow* SeatRow(const FString& Id) const
+    {
+        return Id == TEXT("module:Seat_Front_Row") ? &FrontRow : Id == TEXT("module:Seat_Rear_Row") ? &RearRow : nullptr;
+    }
+    FFactoryFrontSeatAttachments FrontSeatAttachments;
+    TArray<FString> ModuleSequence;
+    int32 ModuleIndex = 0;
+    void TransferTo(const FTransform& Destination, ELineStage DockStage);
+    bool InspectProduct(FString& Detail) const;
+    void WriteProductResult(bool Passed) const;
+    static void RecordPhysicsSettings(FJsonObject& Report);
+    int32 OperationCount() const { return Jobs.Num()+ModuleSequence.Num(); }
     FTransform MeasuredVehicle,MeasuredCarriage;
     FVector MeasuredCarriageVelocity=FVector::ZeroVector;
     FVector CarriageTarget;
     FVector RailAxis=FVector::ForwardVector;
-    int Phase=0;
     double PhaseTime=0,StableTime=0,LastSample=-1,VehicleSampleTime=-1,CarriageSampleTime=-1,TotalMassKg=0;
     FString VehicleObservationSource,CarriageObservationSource;
     bool Prepare();
@@ -142,6 +204,7 @@ private:
     bool AdvanceWheelLaser(FFactoryChaosJob& Job,int32 Step,double Dt);
     void UpdateWheelLaserVisual();
     void ClearWheelLaserVisual();
+    bool BeginRecovery(FFactoryChaosJob& Job,const FRobotControlFeedback& Feedback);
     void Sample();
     bool DriveCarriage(double Dt);
     int TestPhase=0;

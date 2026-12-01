@@ -1,0 +1,150 @@
+// Invoke before the normal factory tick, without returning until TestPhase==99.
+// Test startup selects the door dock; production code owns every docking,
+// servo, pickup, alignment, release, retention and withdrawal step.
+#include "Dom/JsonObject.h"
+#include "FactoryDoorHinge.h"
+#include "Serialization/JsonSerializer.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+
+bool UFactoryChaosSimulation::PrepareDoorTestInput()
+{
+    // This is the initial condition of the isolated downstream station test.
+    // Use the existing physical parts. Do not credit upstream production jobs.
+    TArray<FString> Incoming=ModuleSequence;
+    for(const auto& Job:Jobs)if(Job.Task.PartType==TEXT("wheel"))Incoming.AddUnique(Job.Task.PartId);
+    for(const FString& Id:Incoming)
+    {
+        auto* Part=Parts.Find(Id);
+        if(!Part||!Part->Rigid.IsValid()||!IsValid(Part->Supply)||Part->bMounted)
+        {Fault(TEXT("도어 시험 투입 부품 상태 오류 · ")+Id);return false;}
+        const FTransform Pose=Part->MountInVehicle*Vehicle->VisualPose();
+        AFactoryPhysicsBody::Release(Part->Supply);
+        Part->Rigid->ResetPose(Pose);
+        Part->Mount=Part->CreateAssemblyMount(GetOwner(),*Vehicle.Get(),Pose);
+        Part->bMounted=IsValid(Part->Mount);
+        if(!Part->IsRetainedOn(Vehicle.Get())||
+            !Part->Rigid->InCaptureRegion(FTransform::Identity,Pose,.05,.1))
+        {Fault(TEXT("도어 시험 투입 부품 장착 위치·연결 오류 · ")+Id);return false;}
+        RegisterInstalledBody(Part->Rigid.Get());
+        TestValues.Add(TEXT("door_input.")+Id,1.);
+    }
+    LastSample=-1.;
+    return true;
+}
+
+void UFactoryChaosSimulation::TickDoorCheck(double)
+{
+    if(TestPhase==99)return;
+    auto* Factory=Runtime();
+    if(!Factory||!Factory->TestAssemblyLine)return;
+    if(TestPhase==0)
+    {
+        Factory->TestAssemblyLine->ConfigureIncidentDemo(0);
+        Factory->ResetCycle();
+        TestPhase=1;
+        if(Start()&&PrepareDoorTestInput())
+        {
+            Sample();
+            TransferTo(DoorStation,ELineStage::DockDoors);
+            for(const auto& Job:Jobs)if(Job.Task.PartType==TEXT("door"))
+            {
+                if(auto* Part=Parts.Find(Job.Task.PartId);Part&&Part->Rigid.IsValid())
+                {
+                    const FVector Rack=Part->Rigid->VisualPose().GetLocation();
+                    TestValues.Add(Part->Id+TEXT(".rack_x"),Rack.X);
+                    TestValues.Add(Part->Id+TEXT(".rack_y"),Rack.Y);
+                    TestValues.Add(Part->Id+TEXT(".rack_z"),Rack.Z);
+                }
+            }
+            return;
+        }
+        if(Failure.IsEmpty())Failure=Factory->Status;
+    }
+    int32 DoorCount=0,Passed=0;
+    TSet<FString> UniqueParts;
+    TArray<TSharedPtr<FJsonValue>> Rows;
+    for(const auto& Job:Jobs)
+    {
+        if(Job.Task.PartType!=TEXT("door"))continue;
+        ++DoorCount;
+        const auto* Part=Parts.Find(Job.Task.PartId);
+        auto Row=MakeShared<FJsonObject>();
+        Row->SetStringField(TEXT("task"),Job.Task.Id);
+        Row->SetStringField(TEXT("robot"),Job.Task.RobotId);
+        Row->SetStringField(TEXT("part"),Job.Task.PartId);
+        Row->SetNumberField(TEXT("stage"),Job.Stage);
+        Row->SetNumberField(TEXT("planner_wait_s"),Job.PlannerWaitSeconds);
+        Row->SetBoolField(TEXT("job_complete"),Job.bComplete);
+        if(Part&&Part->Rigid.IsValid()&&Vehicle.IsValid())
+        {
+            UniqueParts.Add(Part->Id);
+            const FString Key=Part->Id;
+            const FVector Rack(TestValues.FindRef(Key+TEXT(".rack_x")),TestValues.FindRef(Key+TEXT(".rack_y")),TestValues.FindRef(Key+TEXT(".rack_z")));
+            const double Travel=FVector::Distance(Part->Rigid->VisualPose().GetLocation(),Rack);
+            const double Peak=FMath::Max(TestValues.FindRef(Key+TEXT(".travel")),Travel);
+            TestValues.FindOrAdd(Key+TEXT(".travel"))=Peak;
+            const bool Held=IsValid(Part->Grip)&&!UFactoryPhysicsConstraint::Broken(Part->Grip);
+            if(Held)TestValues.FindOrAdd(Key+TEXT(".held"))=1;
+            if(IsValid(Part->Mount)&&!Held)
+            {
+                const double Degrees=FMath::RadiansToDegrees(Part->Rigid->VisualPose().GetRotation()
+                    .AngularDistance((Job.TargetInVehicle*Vehicle->VisualPose()).GetRotation()));
+                if(Job.Stage==7||Job.Stage==8)
+                    TestValues.FindOrAdd(Key+TEXT(".open_deg"))=FMath::Max(Degrees,TestValues.FindRef(Key+TEXT(".open_deg")));
+                if(Job.Stage==11&&Degrees>3.)TestValues.FindOrAdd(Key+TEXT(".swing"))=1;
+                if(Job.Stage==12)TestValues.FindOrAdd(Key+TEXT(".latch"))=1;
+            }
+            const bool Retained=Part->IsRetainedOn(Vehicle.Get())&&!Part->Grip
+                &&Part->SampleTime>=0&&Clock-Part->SampleTime<=MaxSampleAge&&Part->SpeedMps<.02
+                &&Part->Rigid->InCaptureRegion(FTransform::Identity,Job.TargetInVehicle*Vehicle->VisualPose(),.5,1);
+            const bool SawGrip=TestValues.Contains(Key+TEXT(".held"));
+            const double OpenDegrees=TestValues.FindRef(Key+TEXT(".open_deg"));
+            const bool Swung=TestValues.Contains(Key+TEXT(".swing"));
+            const bool TestedLatch=TestValues.Contains(Key+TEXT(".latch"));
+            const bool Rear=Job.Task.Id.EndsWith(TEXT("rl"))||Job.Task.Id.EndsWith(TEXT("rr"));
+            const double ExpectedOpening=FMath::RadiansToDegrees(FactoryDoorHinge::OpenRadians(false,Rear));
+            const bool ReleasedAtPresentation=FMath::Abs(OpenDegrees-ExpectedOpening)<=1.;
+            const bool ToolCleared=FMath::Abs(Job.VerifiedWithdrawalCm-FMath::Sqrt(25.*25.+17.5*17.5))<=.5;
+            Passed+=Job.bComplete&&SawGrip&&Peak>25&&ReleasedAtPresentation&&ToolCleared&&Swung&&TestedLatch&&Retained;
+            Row->SetBoolField(TEXT("observed_grip"),SawGrip);
+            Row->SetBoolField(TEXT("retained"),Retained);
+            Row->SetNumberField(TEXT("released_open_angle_deg"),OpenDegrees);
+            Row->SetNumberField(TEXT("target_open_angle_deg"),ExpectedOpening);
+            Row->SetNumberField(TEXT("verified_tool_withdrawal_cm"),Job.VerifiedWithdrawalCm);
+            Row->SetBoolField(TEXT("observed_hinge_swing"),Swung);
+            Row->SetBoolField(TEXT("observed_unpowered_latch_check"),TestedLatch);
+            Row->SetNumberField(TEXT("travel_cm"),Peak);
+            Row->SetNumberField(TEXT("end_error_mm"),Part->ErrorMm);
+        }
+        Rows.Add(MakeShared<FJsonValueObject>(Row));
+    }
+    const bool End=LineStage==ELineStage::Inspection||!bRunning||Clock>650;
+    if(!End)return;
+    TArray<FString> InputIds;
+    for(const auto& Pair:Parts)if(TestValues.Contains(TEXT("door_input.")+Pair.Key))InputIds.Add(Pair.Key);
+    InputIds.Sort();
+    TArray<TSharedPtr<FJsonValue>> Input;
+    bool InputRetained=InputIds.Num()==OperationCount()-4;
+    for(const FString& Id:InputIds)
+    {
+        const auto& Part=Parts.FindChecked(Id);
+        InputRetained &= Part.IsRetainedOn(Vehicle.Get()) &&
+            Part.Rigid->InCaptureRegion(FTransform::Identity,Part.MountInVehicle*Vehicle->VisualPose(),.5,1.);
+        Input.Add(MakeShared<FJsonValueString>(Id));
+    }
+    const bool Success=InputRetained&&Failure.IsEmpty()&&LineStage==ELineStage::Inspection&&CompletedTasks==4&&Passed==4&&DoorCount==4&&UniqueParts.Num()==4;
+    auto Report=MakeShared<FJsonObject>();
+    RecordPhysicsSettings(*Report);
+    Report->SetStringField(TEXT("scope"),TEXT("Four-door station on a physical incoming vehicle with upstream seats, glazing and wheels preinstalled. Only door operations are counted."));
+    Report->SetArrayField(TEXT("preinstalled_fixture_parts"),Input);
+    Report->SetBoolField(TEXT("fixture_mounts_retained"),InputRetained);
+    Report->SetNumberField(TEXT("doors_completed"),Passed);
+    Report->SetNumberField(TEXT("seconds"),Clock);
+    Report->SetBoolField(TEXT("success"),Success);
+    Report->SetStringField(TEXT("failure"),Failure.IsEmpty()&&!Success?Factory->Status:Failure);
+    Report->SetArrayField(TEXT("doors"),Rows);
+    FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
+    const bool Saved=FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("FactoryDoorStationReport.json")));
+    TestPhase=99;FPlatformMisc::RequestExitWithStatus(false,Success&&Saved?0:1);
+}

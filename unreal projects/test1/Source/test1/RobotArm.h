@@ -13,6 +13,13 @@ class URobotChaosPhysics;
 class UStaticMesh;
 class UStaticMeshComponent;
 
+/** Control outcome supplied to a process; independent of translated UI text. */
+struct FRobotControlFeedback
+{
+    bool bTrackingDeviation=false;
+    double LateralErrorMm=0,AngleErrorDegrees=0;
+};
+
 USTRUCT()
 struct FRobotJointSetup
 {
@@ -63,6 +70,7 @@ public:
 	UFUNCTION() bool CommandTCPWorld(const FTransform& TargetWorld);
     /** Accepts a queued fixed-orientation straight move; no tilt/detour fallback. */
     bool CommandLinearTCPWorld(const FTransform& TargetWorld);
+    bool CommandLinearTCPWorld(const FTransform& TargetWorld,double PeakSpeedCmPerSecond);
     bool IsMotionPlanning() const { return PendingMotion.IsValid()||(SegmentDuration>0&&!bMotionBlocked&&!MotionScene.IsGeometryReady()); }
     virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	/** Geometry context supplied by the task; touching a part is not a quality verdict. */
@@ -75,6 +83,7 @@ public:
 	UFUNCTION() bool CommandJointDegrees(const TArray<double>& AnglesDegrees);
 	UFUNCTION() FTransform GetTargetTCPWorld() const;
 	UFUNCTION() bool StepControl(double DeltaSeconds);
+    bool StepControlWithFeedback(double DeltaSeconds,FRobotControlFeedback& Feedback);
 	UFUNCTION() void Halt();
 	UFUNCTION() bool IsAtJointTarget(double ToleranceDegrees = 0.1) const;
 	UFUNCTION() bool SetInitialAngles(const TArray<double>& AnglesDegrees);

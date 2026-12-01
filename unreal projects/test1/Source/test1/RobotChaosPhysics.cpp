@@ -1,8 +1,11 @@
 #include "RobotChaosPhysics.h"
 #include "RobotArm.h"
 #include "FactoryPhysicsBody.h"
+#include "FactoryCollisionShape.h"
 #include "Components/BoxComponent.h"
 #include "PhysicsEngine/PhysicsConstraintComponent.h"
+#include "PhysicsEngine/PhysicsSettings.h"
+#include "Chaos/ChaosConstraintSettings.h"
 #include "Engine/World.h"
 #include "Engine/StaticMesh.h"
 
@@ -18,7 +21,7 @@ void URobotChaosPhysics::Clear()
 bool URobotChaosPhysics::Build(ARobotArm* Robot,const TArray<TObjectPtr<USceneComponent>>& Nodes)
 {
     Clear();Arm=Robot;if(!Robot||Nodes.Num()!=6||Robot->LinkMassKg.Num()!=6)return false;
-    if(!FMath::IsFinite(PositionGain)||PositionGain<0||!FMath::IsFinite(VelocityGain)||VelocityGain<0
+    if(!FMath::IsFinite(PositionGain)||PositionGain<=0||!FMath::IsFinite(VelocityGain)||VelocityGain<0
         ||!FMath::IsFinite(IntegralGain)||IntegralGain<0||!FMath::IsFinite(Robot->TorqueLimitScale)||Robot->TorqueLimitScale<=0
         ||Robot->JointDriveLimitNm.Num()!=6)return false;
     for(int I=0;I<6;++I)if(!Nodes[I]||!FMath::IsFinite(Robot->LinkMassKg[I])||Robot->LinkMassKg[I]<=0
@@ -27,24 +30,50 @@ bool URobotChaosPhysics::Build(ARobotArm* Robot,const TArray<TObjectPtr<USceneCo
         P.SpawnCollisionHandlingOverride=ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
         return GetWorld()->SpawnActor<AFactoryPhysicsBody>(P);};
     Base=Spawn();if(!Base)return false;
-    Base->ConfigureBox(Robot->GetActorTransform(),FVector(25,25,5),100,false);
+    FBox BaseBounds(ForceInit);
+    for(const auto& Binding:Robot->MeshBindings)if(Binding.JointIndex<0&&Binding.Mesh)
+        BaseBounds+=Binding.Mesh->GetBoundingBox().TransformBy(Binding.RelativePoseCm.ToMatrixWithScale());
+    if(!BaseBounds.IsValid){Clear();return false;}
+    Base->PartId=Robot->GetName()+TEXT("/base");
+    Base->ConfigureBox(FTransform(BaseBounds.GetCenter())*Robot->GetActorTransform(),BaseBounds.GetExtent(),100,false);
+    if(!CastChecked<UFactoryCollisionShape>(Base->Body)->UseComponentHulls(Robot->GetRootComponent(),BaseBounds))
+    {Clear();return false;}
     for(int I=0;I<6;++I)
     {
         // Each link only uses its bound meshes, not all downstream child links.
         FBox Bounds(ForceInit);
         for(const auto& Binding:Robot->MeshBindings)if(Binding.JointIndex==I&&Binding.Mesh)
             Bounds+=Binding.Mesh->GetBoundingBox().TransformBy(Binding.RelativePoseCm.ToMatrixWithScale());
-        if(!Bounds.IsValid)Bounds=FBox(FVector(-5),FVector(5));
+        if(!Bounds.IsValid){Clear();return false;}
         auto* B=Spawn();if(!B){Clear();return false;}
         B->PartId=FString::Printf(TEXT("%s/link_%d"),*Robot->GetName(),I);
         B->ShapeInVisual=FTransform(Bounds.GetCenter());
-        B->ConfigureBox(B->ShapeInVisual*Nodes[I]->GetComponentTransform(),Bounds.GetExtent()*.85,Robot->LinkMassKg[I],false);
-        if(Robot->LinkCOMCm.IsValidIndex(I))B->Body->SetCenterOfMass(Robot->LinkCOMCm[I]-Bounds.GetCenter());
+        B->ConfigureBox(B->ShapeInVisual*Nodes[I]->GetComponentTransform(),Bounds.GetExtent(),Robot->LinkMassKg[I],false);
+        if(!CastChecked<UFactoryCollisionShape>(B->Body)->UseComponentHulls(Nodes[I],Bounds))
+        {B->Destroy();Clear();return false;}
+        B->Body->SetMassOverrideInKg(NAME_None,Robot->LinkMassKg[I],true);
+        // Loaded six-link chains need tighter constraint convergence than loose
+        // props. Improve the iterative solve; do not use projection/pose snaps.
+        B->Body->BodyInstance.SetPositionSolverIterationCount(32);
+        B->Body->BodyInstance.SetVelocitySolverIterationCount(8);
+
         B->Visual=Nodes[I];B->Body->SetCollisionObjectType(ECC_GameTraceChannel1);
         if(I>0)B->PrimaryActorTick.AddPrerequisite(Links[I-1],Links[I-1]->PrimaryActorTick);
         Links.Add(B);
     }
-    for(auto B:Links)B->EnableDynamics(true);
+    for(int I=0;I<Links.Num();++I)
+    {
+        auto* B=Links[I].Get();
+        B->EnableDynamics(true);
+        if(Robot->LinkCOMCm.IsValidIndex(I))
+        {
+            // UE COMNudge is relative to the cooked mass center. A compound
+            // mesh hull does not generally have the AABB center as its COM.
+            const FVector CookedCenter=B->Body->GetComponentTransform().InverseTransformPosition(B->Body->GetCenterOfMass());
+            const FVector Desired=Robot->LinkCOMCm[I]-B->ShapeInVisual.GetLocation();
+            B->Body->SetCenterOfMass(Desired-CookedCenter);
+        }
+    }
     for(int I=0;I<6;++I)
     {
         auto* Parent=I?Links[I-1].Get():Base.Get();auto* Child=Links[I].Get();
@@ -54,19 +83,29 @@ bool URobotChaosPhysics::Build(ARobotArm* Robot,const TArray<TObjectPtr<USceneCo
         const double Mid=(Robot->Joints[I].MinimumDegrees+Robot->Joints[I].MaximumDegrees)*.5;
         const double Half=(Robot->Joints[I].MaximumDegrees-Robot->Joints[I].MinimumDegrees)*.5;
         const auto Anchor=FTransform(Basis,Zero.GetLocation());
-        auto* J=AFactoryPhysicsBody::Connect(Robot,Parent->Body,Child->Body,Anchor);
+        // UE ConstraintInstance uses body/frame 1 as child, 2 as parent;
+        // Chaos swaps these into solver parent/child order. Respect that order
+        // for both relative-angle targets and angular velocity feed-forward.
+        auto* J=AFactoryPhysicsBody::Connect(Robot,Child->Body,Parent->Body,Anchor);
         J->SetAngularTwistLimit(Half<179.9?ACM_Limited:ACM_Free,FMath::Min(Half,179.9));
         FTransform PFrame(Basis*FQuat(FVector::ForwardVector,FMath::DegreesToRadians(Mid)),Zero.GetLocation());
         FTransform CFrame(Basis*FQuat(FVector::ForwardVector,Robot->GetAnglesRadians()[I]),Zero.GetLocation());
-        J->SetConstraintReferenceFrame(EConstraintFrame::Frame1,PFrame.GetRelativeTransform(Parent->Body->GetComponentTransform()));
-        J->SetConstraintReferenceFrame(EConstraintFrame::Frame2,CFrame.GetRelativeTransform(Child->Body->GetComponentTransform()));
+        J->SetConstraintReferenceFrame(EConstraintFrame::Frame1,CFrame.GetRelativeTransform(Child->Body->GetComponentTransform()));
+        J->SetConstraintReferenceFrame(EConstraintFrame::Frame2,PFrame.GetRelativeTransform(Parent->Body->GetComponentTransform()));
+        J->SetAngularDriveMode(EAngularDriveMode::TwistAndSwing);
+        J->SetOrientationDriveTwistAndSwing(true,false);
+        J->SetAngularVelocityDriveTwistAndSwing(true,false);
+        J->SetAngularDriveAccelerationMode(false);
         Joints.Add(J);
     }
-    // Coarse OBBs overlap at joint housings. Exempt only pairs already overlapping
-    // in the calibrated reset pose. Other self pairs and other robots still collide.
+    // Imported housings can occupy the same volume in their reset assembly.
+    // Only exempt pairs with actual convex overlap in that calibrated pose.
     for(int A=0;A<6;++A)for(int B=A+2;B<6;++B)
     {
         if(!Links[A]->Body->Bounds.GetBox().Intersect(Links[B]->Body->Bounds.GetBox()))continue;
+        const auto* BodyA=Links[A]->Body.Get();
+        if(!BodyA->BodyInstance.OverlapTestForBody(BodyA->GetComponentLocation(),BodyA->GetComponentQuat(),
+            &Links[B]->Body->BodyInstance))continue;
         auto* J=AFactoryPhysicsBody::Connect(Robot,Links[A]->Body,Links[B]->Body,FTransform::Identity);
         J->SetLinearXLimit(LCM_Free,0);J->SetLinearYLimit(LCM_Free,0);J->SetLinearZLimit(LCM_Free,0);
         J->SetAngularTwistLimit(ACM_Free,0);J->SetAngularSwing1Limit(ACM_Free,0);J->SetAngularSwing2Limit(ACM_Free,0);Joints.Add(J);
@@ -94,15 +133,34 @@ void URobotChaosPhysics::ReadState(TArray<double>& Q,TArray<double>& V) const
     }
 }
 void URobotChaosPhysics::SetReference(const TArray<double>& Q,const TArray<double>& V)
-{if(Q.Num()==6&&V.Num()==6){Reference=Q;Feed=V;}}
+{
+    if(Q.Num()!=6||V.Num()!=6)return;
+    bool Changed=Reference.Num()!=6||Feed.Num()!=6;
+    for(int I=0;I<6&&!Changed;++I)Changed=!FMath::IsNearlyEqual(Q[I],Reference[I],1.e-8)||!FMath::IsNearlyEqual(V[I],Feed[I],1.e-8);
+    Reference=Q;Feed=V;
+    // A motor target update must wake an articulation that slept while waiting
+    // for the carriage. Updating constraint parameters alone need not wake it.
+    if(Changed&&Active())for(auto B:Links)if(IsValid(B))B->Body->WakeAllRigidBodies();
+}
 void URobotChaosPhysics::SetPayload(UPrimitiveComponent* Body,double EstimatedMassKg)
-{Payload=Body;PayloadMassKg=Body?FMath::Max(0.,EstimatedMassKg):0;}
+{
+    Payload=Body;PayloadMassKg=Body?FMath::Max(0.,EstimatedMassKg):0;
+    // A known load handover invalidates the accumulated load/contact bias.
+    // Reset controller memory, not the physical pose or momentum.
+    Integral.Init(0,6);
+    if(Active())for(auto B:Links)if(IsValid(B))B->Body->WakeAllRigidBodies();
+}
 UPrimitiveComponent* URobotChaosPhysics::ToolBody() const {return Ready()?Links[5]->Body.Get():nullptr;}
 FTransform URobotChaosPhysics::TCPWorld() const
 {return Ready()&&Arm.IsValid()?Arm->ToolInLastJointCm*Links[5]->VisualPose():FTransform::Identity;}
 void URobotChaosPhysics::TickComponent(float Dt,ELevelTick Type,FActorComponentTickFunction* Tick)
 {
     Super::TickComponent(Dt,Type,Tick);if(!Active()||!Arm.IsValid()||Dt<=0)return;
+    // An energized position servo must keep evaluating small errors and the
+    // gravity/integral bias. Solver sleep would freeze a residual pose error
+    // even though the controller is still commanding a correction.
+    for(auto B:Links)if(IsValid(B))B->Body->WakeAllRigidBodies();
+    const double Step=FMath::Clamp(double(Dt),1.e-4,double(UPhysicsSettings::Get()->MaxPhysicsDeltaTime));
     TArray<double> Q,V;ReadState(Q,V);auto* R=Arm.Get();
     for(int I=0;I<6;++I)
     {
@@ -126,22 +184,46 @@ void URobotChaosPhysics::TickComponent(float Dt,ELevelTick Type,FActorComponentT
             const FVector LocalAxis=Payload->GetComponentQuat().UnrotateVector(Axis);
             Inertia+=PayloadMassKg*FVector::CrossProduct(Lever,Axis).SizeSquared()+FVector::DotProduct(LocalAxis*LocalAxis,Payload->GetInertiaTensor()/10000);
         }
-        const double Error=Reference[I]-Q[I],PreviousIntegral=Integral[I];Integral[I]=FMath::Clamp(Integral[I]+Error*Dt,-.25,.25);
+        const double Error=Reference[I]-Q[I],PreviousIntegral=Integral[I];Integral[I]=FMath::Clamp(Integral[I]+Error*Step,-.25,.25);
         const double DesiredVelocity=FMath::Clamp(Feed[I],-R->GetDefinitions()[I].MaxVelocityRadians,R->GetDefinitions()[I].MaxVelocityRadians);
         const double Limit=R->JointDriveLimitNm.IsValidIndex(I)?R->JointDriveLimitNm[I]*R->TorqueLimitScale:0;
-        // Implicit PD discretization: keep the motor stable when rendering is
-        // slower than the solver substeps. This still applies bounded torque;
-        // it never integrates or overwrites the physical joint angle.
-        const double Step=FMath::Clamp(double(Dt),1.e-4,1./15.);
-        const double Denominator=1+VelocityGain*Step+PositionGain*Step*Step;
-        const double Acceleration=(PositionGain*(Error+(DesiredVelocity-V[I])*Step)
-            +VelocityGain*(DesiredVelocity-V[I])+IntegralGain*Integral[I])/Denominator;
-        const double Request=Inertia*Acceleration-Gravity;
-        TorqueNm[I]=FMath::Clamp(Request,-Limit,Limit);
+        // UE interprets a zero drive force limit as unlimited. Loss of motor
+        // capacity must instead disable actuation and leave passive physics on.
+        if(!FMath::IsFinite(Limit)||Limit<=1.e-6)
+        {
+            Joints[I]->SetOrientationDriveTwistAndSwing(false,false);
+            Joints[I]->SetAngularVelocityDriveTwistAndSwing(false,false);
+            Integral[I]=0;TorqueNm[I]=0;continue;
+        }
+        if(!Joints[I]->ConstraintInstance.ProfileInstance.AngularDrive.TwistDrive.bEnablePositionDrive)
+        {
+            Joints[I]->SetOrientationDriveTwistAndSwing(true,false);
+            Joints[I]->SetAngularVelocityDriveTwistAndSwing(true,false);
+        }
+        const double Spring=Inertia*PositionGain,Damping=Inertia*VelocityGain;
+        const double Bias=Inertia*IntegralGain*Integral[I]-Gravity;
+        const double Request=Spring*Error+Damping*(DesiredVelocity-V[I])+Bias;
         if(FMath::Abs(Request)>Limit)Integral[I]=PreviousIntegral; // anti-windup
-        const FVector Torque=Axis*(TorqueNm[I]*10000);
-        Links[I]->Body->AddTorqueInRadians(Torque,NAME_None,false);
-        if(I)Links[I-1]->Body->AddTorqueInRadians(-Torque,NAME_None,false);
+        // PD runs in the solver. Slow integral/gravity feed-forward is an
+        // external torque with an equal-and-opposite parent reaction. Reserve
+        // its magnitude from the drive limit so the combined motor remains
+        // finite. Do not encode gravity as a displaced angular spring target:
+        // that preloads the position solver throughout a coupled articulation.
+        const double MinimumDriveBudgetNm=FMath::Min(1.e-4,Limit*.01);
+        const double FeedTorque=FMath::Clamp(Inertia*IntegralGain*Integral[I]-Gravity,-Limit+MinimumDriveBudgetNm,Limit-MinimumDriveBudgetNm);
+        const double DriveBudget=FMath::Max(MinimumDriveBudgetNm,Limit-FMath::Abs(FeedTorque));
+        // Controller demand estimate; NOT a measured solver/motor torque sensor.
+        TorqueNm[I]=FeedTorque+FMath::Clamp(Spring*Error+Damping*(DesiredVelocity-V[I]),-DriveBudget,DriveBudget);
+        const double Mid=FMath::DegreesToRadians((R->Joints[I].MinimumDegrees+R->Joints[I].MaximumDegrees)*.5);
+        const double SpringScale=Chaos::ConstraintSettings::AngularDriveStiffnessScale();
+        const double DampingScale=Chaos::ConstraintSettings::AngularDriveDampingScale();
+        Joints[I]->SetAngularDriveParams(Spring*10000/FMath::Max(SpringScale,1.e-6),Damping*10000/FMath::Max(DampingScale,1.e-6),DriveBudget*10000);
+        // Roll in FRotator uses the opposite sign to an axis-angle quaternion.
+        // Send the connector-space twist directly to avoid reversing the motor.
+        Joints[I]->ConstraintInstance.SetAngularOrientationTarget(FQuat(FVector::ForwardVector,Reference[I]-Mid));
+        Joints[I]->SetAngularVelocityTarget(FVector(DesiredVelocity/(2*PI),0,0));
+        Links[I]->Body->AddTorqueInRadians(Axis*(FeedTorque*10000));
+        if(I>0)Links[I-1]->Body->AddTorqueInRadians(-Axis*(FeedTorque*10000));
     }
 }
 void URobotChaosPhysics::EndPlay(const EEndPlayReason::Type Reason){Clear();Super::EndPlay(Reason);}

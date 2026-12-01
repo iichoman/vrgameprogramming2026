@@ -211,7 +211,8 @@ void AFactoryRuntime::CreatePanel()
     auto Top=SNew(SHorizontalBox);
     Top->AddSlot().FillWidth(1).VAlign(VAlign_Center)[SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Text).Text_Lambda([this](){return FText::FromString(TEXT("공장 시뮬레이터  ·  ")+StateText()+(bDirty?TEXT("  • 미저장"):TEXT("")));})];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("실행"),[this](){if(!StartCycle()){RefreshInspection();OpenDetails(EFactoryDetailTab::Problems);}},Editing)];
-    if(bUseAssemblyIntegration)Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("다음 공정"),[this](){SkipToNextProcess();},
+    if(bUseAssemblyIntegration && ChaosSimulation)Top->AddSlot().AutoWidth().Padding(3,0)[Button(FString::Printf(TEXT("배속 ×%d"),PlaybackRate),[this](){CyclePlaybackRate();})];
+    if(bUseAssemblyIntegration && !ChaosSimulation)Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("다음 공정"),[this](){SkipToNextProcess();},
         TAttribute<bool>::CreateLambda([this](){return !ChaosSimulation&&IsValid(TestAssemblyLine)&&TestAssemblyLine->CanSkipToNextProcess();}))];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("정지"),[this](){StopCycle();},TAttribute<bool>::CreateLambda([this](){return RunState>=EFactoryRunState::Approach&&RunState<=EFactoryRunState::Verify;}))];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("편집 복귀"),[this](){ResetCycle();},TAttribute<bool>::CreateLambda([this](){return !CanEdit();}))];

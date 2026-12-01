@@ -251,6 +251,7 @@ FString FFactoryLayout::ToJson() const
     auto Offsets=MakeShared<FJsonObject>();TArray<FString> PartKeys;PartOffsetsCm.GetKeys(PartKeys);PartKeys.Sort();
     for(const auto& K:PartKeys){const auto P=PartOffsetsCm[K];Offsets->SetArrayField(K,{MakeShared<FJsonValueNumber>(P.X),MakeShared<FJsonValueNumber>(P.Y),MakeShared<FJsonValueNumber>(P.Z)});}
     Root->SetObjectField(TEXT("part_offsets_cm"),Offsets);
+    Root->SetBoolField(TEXT("cabin_cells_initialized"),bCabinCellsInitialized);
     Root->SetBoolField(TEXT("tasks_initialized"),bTasksInitialized);
     TArray<TSharedPtr<FJsonValue>> TaskValues;
     for(const auto& T:Tasks){auto O=MakeShared<FJsonObject>();
@@ -307,6 +308,7 @@ bool FFactoryLayout::FromJson(const FString& Json, FFactoryLayout& Out, FString&
     if (!HallValue || !ItemValue || !JobValue)
     { Error = TEXT("배치 파일에 공장 크기, 항목 목록 또는 작업 연결 정보가 없습니다."); return false; }
     FFactoryLayout Candidate;Candidate.LayoutVersion=int32(Version);
+    Root->TryGetBoolField(TEXT("cabin_cells_initialized"),Candidate.bCabinCellsInitialized);
     if (!ReadNumber((*HallValue)->AsObject(), TEXT("length_cm"), Candidate.LengthCm)
         || !ReadNumber((*HallValue)->AsObject(), TEXT("width_cm"), Candidate.WidthCm))
     { Error = TEXT("공장 크기는 유효한 숫자 두 개로 지정해야 합니다."); return false; }
