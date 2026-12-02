@@ -39,6 +39,13 @@ struct FFactoryVisualOverride
 
 enum class EFactoryRunState : uint8 { Editing, Approach, Pickup, Lift, Transfer, Align, Verify, Complete, Stopped, Fault };
 
+// Read-only presentation snapshot; the cell owns the inspection decision.
+struct FFactoryWheelScanView
+{
+    FString State=TEXT("대기"),Evidence=TEXT("미측정"),Detail;
+    FLinearColor Color=FLinearColor(.55f,.60f,.65f);
+};
+
 /** Play-mode layout editing and one wheel transfer. Native C++ only. */
 UCLASS(NotBlueprintable)
 class TEST1_API AFactoryRuntime : public AActor
@@ -168,6 +175,7 @@ public:
     void UpdateWheelCloseup(float DeltaSeconds);
     int32 WheelCloseupActiveIndex() const;
     FString WheelCloseupStatus() const;
+    FFactoryWheelScanView WheelCloseupInspection(int32 Step) const;
     float WheelCloseupScanProgress() const;
     bool WheelCloseupScanFrame(FVector2D& Center,FVector2D& Across,FVector2D& Up,int32& Samples) const;
     int32 WheelCloseupScanStep() const;
@@ -278,6 +286,7 @@ private:
     UPROPERTY(Transient) TObjectPtr<UTextureRenderTarget2D> WheelCloseupTarget;
     TSharedPtr<FSlateBrush> WheelCloseupBrush;
     bool bWheelCloseupVisible=false;
+    bool bWheelCloseupCompact=true;
     int32 WheelCloseupIndex=INDEX_NONE; // INDEX_NONE follows the active wheel task.
     float WheelCloseupCaptureDelay=0;
     FVector2D WheelCloseupWindowOffset=FVector2D::ZeroVector;

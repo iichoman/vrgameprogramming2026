@@ -84,7 +84,6 @@ FString AFactoryRuntime::WheelCloseupStatus() const
             return TEXT("Chaos 휠 작업 연결 대기");
         FString Result=FString::Printf(TEXT("%s · %s 휠 · %s\nChaos 물리 위치 근접 영상 · 영상 인식은 미연결"),
             WheelCloseupIndex==INDEX_NONE?TEXT("자동 추적"):TEXT("고정 보기"),WheelName(Index),*Stage);
-        if(Index==0)Result+=TEXT("\n")+ChaosSimulation->WheelLaserSummary();
         return Result;
     }
     const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
@@ -108,11 +107,58 @@ FString AFactoryRuntime::WheelCloseupStatus() const
             Result+=FString::Printf(TEXT("\n빨간 레이저 훑기 %d/3 · %s · 광선 %d/5 측정 중"),
                 Step+1,ScanNames[FMath::Clamp(Step,0,2)],Cell->ScanRayIndex);
         }
-        Result+=TEXT("\n")+Cell->GetLaserInspectionSummary();
     }
     else
         Result+=TEXT("\n레이저 3단계 검사: 현재 왼쪽 앞 휠만 지원");
     return Result;
+}
+
+FFactoryWheelScanView AFactoryRuntime::WheelCloseupInspection(int32 Step) const
+{
+    FFactoryWheelScanView View;
+    if(Step<0||Step>2)return View;
+    int Hits=0;double Time=-1,Residual=0,Limit=Step==0?0:5.;
+    bool Valid=false,Active=false,Enabled=false,Running=false;
+    FString Failure;
+    const bool Chaos=IsValid(ChaosSimulation)&&ChaosSimulation->IsPrepared();
+    if(Chaos)
+    {
+        FFactoryChaosLaserReading Reading;
+        Enabled=ChaosSimulation->bEnableFrontLeftLaser;
+        ChaosSimulation->ReadWheelLaser(Step,Reading,Active);
+        Hits=Reading.HitCount;Time=Reading.SampleTime;Residual=Reading.ResidualMm;
+        Valid=Reading.bValid;Failure=Reading.Failure;Running=ChaosSimulation->bRunning;
+    }
+    else if(const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr)
+    {
+        Enabled=Cell->bLaserScanFrontLeftHub;
+        const FWheelHubScanReading* Readings[]={&Cell->FrontLeftDockScan,&Cell->FrontLeftPreMountScan,&Cell->FrontLeftFinalWheelScan};
+        const auto& Reading=*Readings[Step];
+        Hits=Reading.HitCount;Time=Reading.MeasuredAt;Residual=Reading.ResidualMm;
+        Valid=Reading.bValid;Failure=Reading.FailureReason;
+        const auto* Lane=Cell->LaneForWheel(0);
+        const EWheelStage Stages[]={EWheelStage::ScanDock,EWheelStage::ScanPreMount,EWheelStage::ScanFinal};
+        Active=Lane&&Lane->Stage==Stages[Step];Running=Lane&&InWheelWork(Lane->Stage);
+        if(Step==2)Limit=Cell->QualityToleranceMm;
+    }
+    if(!Enabled){View.State=TEXT("비활성");View.Detail=TEXT("레이저 검사가 꺼져 있습니다.");return View;}
+    View.Detail=TEXT("왼쪽 앞 휠 · 가상 8 cm 구형 프록시 / 광선 5개\n합격 조건: 명중 3/5 이상 · 중심 잔차 1 mm 이하");
+    if(Step>0)View.Detail+=FString::Printf(TEXT("\n이전 검사 중심과 차이 %.1f mm 이하"),Limit);
+    View.Detail+=TEXT("\n카메라 영상은 관찰용이며 영상 인식 결과가 아닙니다.");
+    if(!Failure.IsEmpty())
+    {View.State=TEXT("실패");View.Color=FLinearColor(1.f,.22f,.15f);View.Detail+=TEXT("\n실패 이유: ")+Failure;}
+    else if(Valid){View.State=TEXT("통과");View.Color=FLinearColor(.25f,.9f,.5f);}
+    else if(Active){View.State=TEXT("측정 중");View.Color=FLinearColor(1.f,.65f,.15f);}
+    else if(Time<0&&Hits>0&&!Running){View.State=TEXT("중단 · 미완료");View.Color=FLinearColor(1.f,.65f,.15f);}
+    if(Time>=0)
+        View.Evidence=Hits>=3
+            ?FString::Printf(TEXT("명중 %d/5 · 잔차 %.2f/1 mm · %.2f s"),Hits,Residual,Time)
+            :FString::Printf(TEXT("명중 %d/5 · 잔차 산출 불가 · %.2f s"),Hits,Time);
+    else if(Active||Hits>0)
+        View.Evidence=FString::Printf(TEXT("명중 %d/5 · 잔차/시각은 완료 후 표시"),Hits);
+    else View.Evidence=TEXT("미측정 · 명중 ≥3/5 · 잔차 ≤1 mm");
+    if(!Failure.IsEmpty())View.Evidence+=TEXT("\n")+Failure;
+    return View;
 }
 
 float AFactoryRuntime::WheelCloseupScanProgress() const

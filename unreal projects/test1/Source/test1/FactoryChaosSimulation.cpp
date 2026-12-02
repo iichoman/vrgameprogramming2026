@@ -171,6 +171,7 @@ void UFactoryChaosSimulation::ClearInstalledPairs()
 }
 void UFactoryChaosSimulation::Clear()
 {
+    SensorDemoMode=0;SensorDemoStarted=SensorReceivedSample=SensorReceivedAt=-1;PendingObservations.Reset();
     bRunning=false;
     ClearWheelLaserVisual();
     ClearInstalledPairs();
@@ -497,6 +498,10 @@ bool UFactoryChaosSimulation::AdvanceWheelLaser(FFactoryChaosJob& J,int32 Step,d
     const FVector Relative=J.LaserOrigin-ActualCenter;
     const double B=FVector::DotProduct(Relative,Direction);
     const double Discriminant=B*B-(Relative.SizeSquared()-64.);
+    auto& Samples=J.Laser[Step];
+    Samples.RayOrigins.Add(J.LaserOrigin);
+    Samples.RayEnds.Add(J.LaserOrigin+Direction*1500.);
+    Samples.RayHits.Add(false);
     if(Discriminant>=0)
     {
         const double Root=FMath::Sqrt(Discriminant);
@@ -504,7 +509,12 @@ bool UFactoryChaosSimulation::AdvanceWheelLaser(FFactoryChaosJob& J,int32 Step,d
         if(Distance>=0&&Distance<=1500)
         {
             const FVector Hit=J.LaserOrigin+Direction*Distance;
-            J.LaserCenterSamples.Add(Hit-(Hit-ActualCenter).GetSafeNormal()*8.);
+            Samples.RayEnds.Last()=Hit;
+            Samples.RayHits.Last()=true;
+            Samples.HitPoints.Add(Hit);
+            // Change the reported range, never the body pose or the hit/miss result.
+            const FVector MeasuredHit=Hit+Direction*(SensorDemoMode==3&&J.LaserRayIndex==2?1.:0.);
+            J.LaserCenterSamples.Add(MeasuredHit-(MeasuredHit-ActualCenter).GetSafeNormal()*8.);
             ++J.Laser[Step].HitCount;
         }
     }
@@ -545,22 +555,69 @@ bool UFactoryChaosSimulation::BeginRecovery(FFactoryChaosJob& J,const FRobotCont
     UE_LOG(LogTemp,Display,TEXT("CHAOS_RECOVERY task=%s attempt=%d from_stage=%d error_mm=%.3f angle_deg=%.3f"),*J.Task.Id,J.RecoveryAttempts,J.ResumeStage,Feedback.LateralErrorMm,Feedback.AngleErrorDegrees);
     return true;
 }
+void UFactoryChaosSimulation::SetSensorDemo(int32 Mode)
+{
+    if(Mode<0||Mode>3||!IsPrepared())return;
+    SensorDemoMode=Mode;SensorDemoStarted=Clock;PendingObservations.Reset();bPublishMeasurements=true;
+    UE_LOG(LogTemp,Display,TEXT("CHAOS_SENSOR_DEMO mode=%d time=%.3f delay_s=%.2f range_outlier_mm=%.1f"),
+        Mode,Clock,Mode==2?.30:0.,Mode==3?10.:0.);
+}
+FFactoryChaosObservation UFactoryChaosSimulation::ObserveSensor(const FString& Id)
+{
+    if(SensorDemoMode==1)return {};
+    FFactoryChaosObservation Reading=ObservationProvider->Observe(Id,Clock);
+    if(SensorDemoMode==2)
+    {
+        auto& Queue=PendingObservations.FindOrAdd(Id);
+        Queue.Add({Reading,Clock+.30});
+        Reading={};int32 Consumed=0;
+        for(const auto& Pending:Queue)
+        {
+            if(Pending.Due>Clock)break;
+            Reading=Pending.Reading;++Consumed;
+        }
+        if(Consumed)Queue.RemoveAt(0,Consumed);
+        if(Queue.Num()>64)Queue.RemoveAt(0,Queue.Num()-64);
+        if(Reading.SampleTime>=0)Reading.Source+=TEXT(" / 300 ms 전달 지연");
+    }
+    if(Id==TEXT("vehicle_1")&&Reading.SampleTime>=0)
+    {SensorReceivedSample=Reading.SampleTime;SensorReceivedAt=Clock;}
+    return Reading;
+}
+FString UFactoryChaosSimulation::SensorDemoSummary() const
+{
+    const TCHAR* Modes[]={TEXT("정상"),TEXT("자세 관측 끊김"),TEXT("자세 전달 지연 300 ms"),TEXT("레이저 3번째 광선 +10 mm")};
+    FString Out=FString::Printf(TEXT("센서 입력: %s · 시뮬레이션 %.2f s"),Modes[SensorDemoMode],Clock);
+    if(!bPublishMeasurements)Out+=TEXT("\n자세 센서 전달 스위치 꺼짐");
+    if(SensorDemoStarted>=0)Out+=FString::Printf(TEXT("\n입력 변경 %.2f s"),SensorDemoStarted);
+    if(SensorReceivedSample>=0)
+        Out+=FString::Printf(TEXT("\n차체 최근 수신: 취득 %.2f s / 수신 %.2f s"),SensorReceivedSample,SensorReceivedAt);
+    else Out+=TEXT("\n차체 수신 표본 없음");
+    if(VehicleSampleTime>=0)
+        Out+=FString::Printf(TEXT("\n마지막 채택 %.2f s · 경과 %.0f / 허용 %.0f ms · %s"),
+            VehicleSampleTime,(Clock-VehicleSampleTime)*1000,MaxSampleAge*1000,
+            Clock-VehicleSampleTime>MaxSampleAge?TEXT("만료"):TEXT("유효"));
+    else Out+=TEXT("\n채택된 차체 관측 없음");
+    Out+=TEXT("\n오차 입력은 다음 왼쪽 앞 휠 스캔에 적용됩니다.");
+    if(!Failure.IsEmpty())Out+=TEXT("\n공정 중단: ")+Failure+TEXT("\n입력을 복원해도 자동 재가동하지 않습니다. 편집 복귀 후 다시 실행하세요.");
+    return Out;
+}
 void UFactoryChaosSimulation::Sample()
 {
     if(!bPublishMeasurements||Clock-LastSample<SamplePeriod)return;
     LastSample=Clock;
     if(!ObservationProvider)ObservationProvider=MakeShared<FIdealChaosObservationProvider>(this);
-    const FFactoryChaosObservation VehicleReading=ObservationProvider->Observe(TEXT("vehicle_1"),Clock);
+    const FFactoryChaosObservation VehicleReading=ObserveSensor(TEXT("vehicle_1"));
     if(VehicleReading.Fresh(Clock,MaxSampleAge))
     {MeasuredVehicle=VehicleReading.Pose;VehicleSampleTime=VehicleReading.SampleTime;VehicleObservationSource=VehicleReading.Source;}
-    const FFactoryChaosObservation CarriageReading=ObservationProvider->Observe(TEXT("carriage_1"),Clock);
+    const FFactoryChaosObservation CarriageReading=ObserveSensor(TEXT("carriage_1"));
     if(CarriageReading.Fresh(Clock,MaxSampleAge))
     {MeasuredCarriage=CarriageReading.Pose;MeasuredCarriageVelocity=CarriageReading.VelocityCmPerSecond;
         CarriageSampleTime=CarriageReading.SampleTime;CarriageObservationSource=CarriageReading.Source;}
     for(auto& Pair:Parts)
     {
         auto& P=Pair.Value;if(!P.Rigid.IsValid())continue;
-        const FFactoryChaosObservation Reading=ObservationProvider->Observe(P.Id,Clock);
+        const FFactoryChaosObservation Reading=ObserveSensor(P.Id);
         if(!Reading.Fresh(Clock,MaxSampleAge))continue;
         P.Measured=Reading.Pose;P.SpeedMps=Reading.VelocityCmPerSecond.Size()/100;
         P.SampleTime=Reading.SampleTime;P.ObservationConfidence=Reading.Confidence;P.ObservationSource=Reading.Source;
@@ -1099,6 +1156,18 @@ FString UFactoryChaosSimulation::WheelLaserSummary() const
         return Out;
     }
     return TEXT("Chaos 휠 레이저: 작업 연결 대기");
+}
+bool UFactoryChaosSimulation::ReadWheelLaser(int32 Step,FFactoryChaosLaserReading& Reading,bool& Active) const
+{
+    Active=false;
+    if(Step<0||Step>2||!bEnableFrontLeftLaser)return false;
+    for(const auto& J:Jobs)if(J.Task.Id==TEXT("wheel_fl"))
+    {
+        Reading=J.Laser[Step];
+        Active=bRunning&&J.ActiveLaserStep==Step;
+        return true;
+    }
+    return false;
 }
 FString UFactoryChaosSimulation::ActiveProcessName() const
 {

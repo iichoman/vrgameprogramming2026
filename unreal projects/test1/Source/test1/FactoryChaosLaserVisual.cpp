@@ -1,4 +1,5 @@
 #include "FactoryChaosSimulation.h"
+#include "FactoryPhysicsBody.h"
 #include "ProceduralMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Materials/MaterialInstanceDynamic.h"
@@ -17,8 +18,19 @@ void UFactoryChaosSimulation::ClearWheelLaserVisual()
 void UFactoryChaosSimulation::UpdateWheelLaserVisual()
 {
     FVector Origin,Center;FQuat Rotation;float Progress=0;
-    if(!ActiveWheelLaserVisual(Origin,Center,Rotation,Progress))
+    const bool Sweeping=ActiveWheelLaserVisual(Origin,Center,Rotation,Progress);
+    const FFactoryChaosLaserReading* Evidence=nullptr;
+    for(const auto& J:Jobs)if(J.Task.Id==TEXT("wheel_fl"))
+    {
+        if(Sweeping)Evidence=&J.Laser[J.ActiveLaserStep];
+        else for(int32 Step=2;Step>=0;--Step)
+            if(J.Laser[Step].SampleTime>=0&&Clock-J.Laser[Step].SampleTime<=2.)
+            {Evidence=&J.Laser[Step];break;}
+    }
+    if(!Sweeping&&!Evidence)
     {WheelLaserVisualSeconds=0;ClearWheelLaserVisual();return;}
+    if(!Sweeping){Origin=Evidence->Origin;Center=Evidence->MeasuredCenter;
+        Rotation=Vehicle.IsValid()?Vehicle->VisualPose().GetRotation():FQuat::Identity;Progress=1;}
     WheelLaserVisualSeconds+=GetWorld()?GetWorld()->GetDeltaSeconds():.05;
     if(WheelLaserSheet&&WheelLaserVisualSeconds<.05)return;
     WheelLaserVisualSeconds=0;
@@ -67,6 +79,8 @@ void UFactoryChaosSimulation::UpdateWheelLaserVisual()
             WheelLaserWhite->SetVectorParameterValue(TEXT("Tint"),FLinearColor(1.f,.92f,.82f));
             WheelLaserWhite->SetScalarParameterValue(TEXT("Glow"),2.f);
             WheelLaserContour->SetMaterial(0,WheelLaserWhite);
+            WheelLaserContour->SetMaterial(1,WheelLaserWhite);
+            WheelLaserSheet->SetMaterial(2,WheelLaserRed);
             WheelLaserContact->SetMaterial(0,WheelLaserWhite);
         }
     }
@@ -106,5 +120,35 @@ void UFactoryChaosSimulation::UpdateWheelLaserVisual()
     WheelLaserSheet->CreateMeshSection_LinearColor(1,Trail,SheetTriangles,Normals,UVs,Colors,Tangents,false);
     WheelLaserContour->CreateMeshSection_LinearColor(0,ContourVertices,ContourTriangles,Normals,UVs,Colors,Tangents,false);
     WheelLaserContact->SetWorldLocation(LineCenter);
-    WheelLaserContact->SetVisibility(true);
+    // The broad sweep is illustrative; only recorded rays/points are evidence.
+    // Do not place a fake measurement dot at the illustration's moving center.
+    WheelLaserContact->SetVisibility(false);
+    if(!Sweeping){WheelLaserSheet->ClearAllMeshSections();WheelLaserContour->ClearAllMeshSections();}
+    TArray<FVector> Rays,Points;TArray<int32> RayTriangles,PointTriangles;
+    auto Ribbon=[&](TArray<FVector>& Vertices,TArray<int32>& Triangles,
+        const FVector& A,const FVector& B,const FVector& Side)
+    {
+        const int32 Base=Vertices.Num();
+        Vertices.Append({Local(A-Side),Local(A+Side),Local(B-Side),Local(B+Side)});
+        Triangles.Append({Base,Base+1,Base+2,Base+2,Base+1,Base+3,
+            Base+2,Base+1,Base,Base+3,Base+1,Base+2});
+    };
+    if(Evidence)
+    {
+        for(int32 I=0;I<Evidence->RayEnds.Num();++I)
+        {
+            const FVector A=Evidence->RayOrigins[I],B=Evidence->RayEnds[I];
+            // A miss is not drawn as a surface hit. Limit the visible ray to 80 cm.
+            const bool Hit=Evidence->RayHits[I];
+            const FVector End=Hit?B:A+(B-A).GetSafeNormal()*80.;
+            Ribbon(Rays,RayTriangles,A,End,Up*.035);
+            if(Hit)
+            {
+                Ribbon(Points,PointTriangles,B-Across*.55,B+Across*.55,Up*.09);
+                Ribbon(Points,PointTriangles,B-Up*.55,B+Up*.55,Across*.09);
+            }
+        }
+    }
+    if(!Rays.IsEmpty())WheelLaserSheet->CreateMeshSection_LinearColor(2,Rays,RayTriangles,Normals,UVs,Colors,Tangents,false);
+    if(!Points.IsEmpty())WheelLaserContour->CreateMeshSection_LinearColor(1,Points,PointTriangles,Normals,UVs,Colors,Tangents,false);
 }

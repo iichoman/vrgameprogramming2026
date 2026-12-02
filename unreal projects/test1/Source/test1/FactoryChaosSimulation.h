@@ -64,6 +64,9 @@ struct FFactoryChaosLaserReading
     int32 HitCount=0;
     bool bValid=false;
     FString Failure;
+    // Historical samples used by the decision, in world cm. Origins may move per ray.
+    TArray<FVector> RayOrigins,RayEnds,HitPoints;
+    TArray<bool> RayHits;
 };
 struct FFactoryChaosJob
 {
@@ -109,6 +112,9 @@ public:
         FQuat& BodyRotation,FString& Stage) const;
     bool ActiveWheelLaserVisual(FVector& Origin,FVector& Center,FQuat& Rotation,float& Progress) const;
     FString WheelLaserSummary() const;
+    bool ReadWheelLaser(int32 Step,FFactoryChaosLaserReading& Reading,bool& Active) const;
+    void SetSensorDemo(int32 Mode);
+    FString SensorDemoSummary() const;
     void SetObservationProvider(TSharedPtr<IFactoryChaosObservationProvider> Provider)
     {ObservationProvider=MoveTemp(Provider);}
     UPROPERTY(EditAnywhere,Category="Chaos|Transport",meta=(Units="kg")) double ChassisMassKg=600;
@@ -141,6 +147,13 @@ public:
     void TickDoorCheck(double Dt);
     bool TickCycleCheck();
 private:
+    // 0 normal, 1 dropout, 2 delayed observation delivery, 3 laser range outlier.
+    int32 SensorDemoMode=0;
+    double SensorDemoStarted=-1;
+    double SensorReceivedSample=-1,SensorReceivedAt=-1;
+    struct FPendingObservation {FFactoryChaosObservation Reading;double Due=0;};
+    TMap<FString,TArray<FPendingObservation>> PendingObservations;
+    FFactoryChaosObservation ObserveSensor(const FString& Id);
     bool PrepareDoorTestInput();
     AFactoryRuntime* Runtime() const;
     TArray<TWeakObjectPtr<AFactoryPhysicsBody>> Bodies;
