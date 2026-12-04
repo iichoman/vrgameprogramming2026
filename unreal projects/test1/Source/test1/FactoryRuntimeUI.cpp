@@ -518,10 +518,17 @@ void AFactoryRuntime::CreatePanel()
                             ?FLinearColor(1.f,.45f,.2f):FLinearColor(.8f,.9f,1.f));})
                         .Text_Lambda([this](){return FText::FromString(ChaosSimulation
                             ?ChaosSimulation->DoorProgressSummary(WheelCloseupIndex):TEXT("문 공정 연결 대기"));})]]];
+            Closeup->AddSlot().AutoHeight()[SNew(SCheckBox)
+                .IsChecked_Lambda([this](){return bDoorInspectionMarkers?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+                .OnCheckStateChanged_Lambda([this](ECheckBoxState State){bDoorInspectionMarkers=State==ECheckBoxState::Checked;})
+                [SNew(STextBlock).Font(Small).Text(FText::FromString(TEXT("힌지 표시 · 청록: 목표 / 노랑: 관측")))]];
+            if(bWheelCloseupEvidence)Closeup->AddSlot().AutoHeight()[SNew(SBox).MaxDesiredHeight(110)
+                [SNew(SScrollBox)+SScrollBox::Slot()[SNew(STextBlock).Font(Font).AutoWrapText(true)
+                    .Text_Lambda([this](){return FText::FromString(ChaosSimulation?ChaosSimulation->DoorInspectionSummary(WheelCloseupIndex):TEXT("문 관측 대기"));})]]];
         }
         auto Toggles=SNew(SHorizontalBox);
         Toggles->AddSlot().FillWidth(1)[Button(bWheelCloseupControls?TEXT("카메라 조절 접기"):TEXT("카메라 조절"),[this](){bWheelCloseupControls=!bWheelCloseupControls;bNeedsPanel=true;})];
-        if(!bDoorOnlyPreview)Toggles->AddSlot().FillWidth(1)[Button(bWheelCloseupEvidence?TEXT("검사 수치 접기"):TEXT("검사 수치 보기"),[this](){bWheelCloseupEvidence=!bWheelCloseupEvidence;bNeedsPanel=true;})];
+        Toggles->AddSlot().FillWidth(1)[Button(bWheelCloseupEvidence?TEXT("검사 수치 접기"):TEXT("검사 수치 보기"),[this](){bWheelCloseupEvidence=!bWheelCloseupEvidence;bNeedsPanel=true;})];
         Closeup->AddSlot().AutoHeight().Padding(0,4)[Toggles];
         if(bWheelCloseupControls)
         {

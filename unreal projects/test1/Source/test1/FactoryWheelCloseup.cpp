@@ -7,6 +7,7 @@
 #include "Engine/TextureRenderTarget2D.h"
 #include "Styling/SlateBrush.h"
 #include "Engine/World.h"
+#include "DrawDebugHelpers.h"
 
 namespace
 {
@@ -266,6 +267,16 @@ void AFactoryRuntime::ToggleWheelCloseup()
 
 void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
 {
+    if(bDoorOnlyPreview&&bDoorInspectionMarkers&&ChaosSimulation)
+    {
+        FFactoryDoorInspectionView View;
+        if(ChaosSimulation->DoorInspectionFrame(WheelCloseupIndex,View)&&View.Fresh)
+        {
+            DrawDebugSphere(GetWorld(),View.Target,1.5,12,FColor::Cyan,false,0,0,.6);
+            DrawDebugSphere(GetWorld(),View.Observed,1.,12,FColor::Yellow,false,0,0,.6);
+            DrawDebugLine(GetWorld(),View.Observed,View.Target,FColor::Yellow,false,0,0,.6);
+        }
+    }
     if(!bWheelCloseupVisible||!IsValid(WheelCloseupCapture)||!IsValid(TestAssemblyLine))return;
     auto* Cell=TestAssemblyLine->WheelCell.Get();
     if(!IsValid(Cell))return;
