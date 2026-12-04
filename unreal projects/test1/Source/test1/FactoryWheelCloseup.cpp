@@ -6,6 +6,7 @@
 #include "Components/SceneCaptureComponent2D.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Styling/SlateBrush.h"
+#include "Engine/World.h"
 
 namespace
 {
@@ -44,6 +45,11 @@ bool InWheelWork(EWheelStage Stage)
 int32 AFactoryRuntime::WheelCloseupActiveIndex() const
 {
     if(WheelCloseupIndex>=0&&WheelCloseupIndex<4)return WheelCloseupIndex;
+    if(bDoorOnlyPreview)
+    {
+        int32 Index=INDEX_NONE,JobStage=0;FVector Door,Hinge;FQuat Rotation;FString Stage;
+        return ChaosSimulation&&ChaosSimulation->DoorCloseupTarget(INDEX_NONE,Index,Door,Hinge,Rotation,Stage,JobStage)?Index:INDEX_NONE;
+    }
     if(IsValid(ChaosSimulation)&&ChaosSimulation->IsPrepared())
     {
         int32 Index=INDEX_NONE;FVector Wheel,Hub;FQuat Rotation;FString Stage;
@@ -77,13 +83,22 @@ int32 AFactoryRuntime::WheelCloseupActiveIndex() const
 
 FString AFactoryRuntime::WheelCloseupStatus() const
 {
+    if(bDoorOnlyPreview)
+    {
+        int32 Index=INDEX_NONE,JobStage=0;FVector Door,Hinge;FQuat Rotation;FString Stage;
+        if(!ChaosSimulation||!ChaosSimulation->DoorCloseupTarget(WheelCloseupIndex,Index,Door,Hinge,Rotation,Stage,JobStage))
+            return TEXT("문 근접 카메라 · 실행 후 문 조립을 추적합니다.");
+        return FString::Printf(TEXT("%s · %s문 · %s\n초점: %s"),
+            WheelCloseupIndex==INDEX_NONE?TEXT("자동 추적"):TEXT("선택한 문 고정"),WheelName(Index),*Stage,*WheelCloseupFocusLabel);
+    }
     if(IsValid(ChaosSimulation)&&ChaosSimulation->IsPrepared())
     {
         int32 Index=INDEX_NONE;FVector Wheel,Hub;FQuat Rotation;FString Stage;
         if(!ChaosSimulation->WheelCloseupTarget(WheelCloseupIndex,Index,Wheel,Hub,Rotation,Stage))
             return TEXT("Chaos 휠 작업 연결 대기");
-        FString Result=FString::Printf(TEXT("%s · %s 휠 · %s\nChaos 물리 위치 근접 영상 · 영상 인식은 미연결"),
+        FString Result=FString::Printf(TEXT("%s · %s 휠 · %s"),
             WheelCloseupIndex==INDEX_NONE?TEXT("자동 추적"):TEXT("고정 보기"),WheelName(Index),*Stage);
+        if(!WheelCloseupFocusLabel.IsEmpty())Result+=TEXT("\n초점: ")+WheelCloseupFocusLabel;
         return Result;
     }
     const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
@@ -220,7 +235,7 @@ void AFactoryRuntime::ToggleWheelCloseup()
     {Status=TEXT("근접 카메라: 휠 조립 라인 연결이 필요합니다.");return;}
     // The close-up is specifically a laser inspection view; enable its supported
     // front-left scan before the next cycle so opening the view is sufficient.
-    if(!IsValid(ChaosSimulation))TestAssemblyLine->WheelCell->bLaserScanFrontLeftHub=true;
+    if(!bDoorOnlyPreview&&!IsValid(ChaosSimulation))TestAssemblyLine->WheelCell->bLaserScanFrontLeftHub=true;
     if(!IsValid(WheelCloseupCapture))
     {
         WheelCloseupTarget=NewObject<UTextureRenderTarget2D>(this,TEXT("WheelCloseupFeed"));
@@ -243,6 +258,7 @@ void AFactoryRuntime::ToggleWheelCloseup()
         WheelCloseupBrush->SetResourceObject(WheelCloseupTarget);
     }
     bWheelCloseupVisible=true;
+    bWheelCloseupFocusReady=false;
     WheelCloseupCaptureDelay=0;
     UpdateWheelCloseup(0);
     bNeedsPanel=true;
@@ -255,15 +271,56 @@ void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
     if(!IsValid(Cell))return;
     WheelCloseupCaptureDelay-=FMath::Max(0.f,DeltaSeconds);
     if(WheelCloseupCaptureDelay>0)return;
-    WheelCloseupCaptureDelay=.1f; // 10 Hz keeps the extra render pass bounded.
+    WheelCloseupCaptureDelay=.1f;
+    if(bDoorOnlyPreview)
+    {
+        int32 Index=INDEX_NONE,JobStage=0;FVector Door,Hinge;FQuat Rotation;FString Stage;
+        if(!ChaosSimulation||!ChaosSimulation->DoorCloseupTarget(WheelCloseupIndex,Index,Door,Hinge,Rotation,Stage,JobStage))return;
+        const bool Aligning=JobStage>=4&&JobStage<=6;
+        const FVector Desired=Aligning?Hinge:Door;
+        WheelCloseupFocusLabel=Aligning?TEXT("문 힌지 · 정렬/삽입"):JobStage>=7?TEXT("장착된 문 · 해제/후퇴/닫힘"):TEXT("문 전체 · 파지/운반");
+        if(!bWheelCloseupFocusReady||WheelCloseupFocusIndex!=Index){WheelCloseupFocus=Desired;DoorCloseupViewSlot=0;}
+        else WheelCloseupFocus=FMath::Lerp(WheelCloseupFocus,Desired,1.-FMath::Exp(-.8));
+        bWheelCloseupFocusReady=true;WheelCloseupFocusIndex=Index;
+        const double Side=Index<2?-1.:1.;
+        const double Distance=WheelCloseupDistanceCm*(Aligning?.85:1.55);
+        const FVector Offset(-65,Side*Distance,Aligning?45.:75.);
+        const FQuat Manual=FRotator(WheelCloseupPitchDeg,WheelCloseupYawDeg,0).Quaternion();
+        FVector Camera=WheelCloseupFocus+Rotation.RotateVector(Manual.RotateVector(Offset));
+        // Use a few bounded visibility queries at the capture rate. Manual
+        // rotation takes priority; this only adjusts the default automatic view.
+        if(FMath::IsNearlyZero(WheelCloseupYawDeg)&&FMath::IsNearlyZero(WheelCloseupPitchDeg))
+        {
+            static const double Angles[]={0.,-35.,35.,-65.,65.};
+            auto Position=[&](int32 Slot){return WheelCloseupFocus+Rotation.RotateVector(FRotator(0,Angles[Slot],0).RotateVector(Offset));};
+            auto Visibility=[&](const FVector& Position)
+            {
+                FHitResult Hit;FCollisionQueryParams Query(SCENE_QUERY_STAT(DoorCloseupVisibility),false,this);
+                const double DistanceToFocus=FVector::Distance(Position,WheelCloseupFocus);
+                return GetWorld()->LineTraceSingleByChannel(Hit,Position,WheelCloseupFocus,ECC_Visibility,Query)
+                    ?FMath::Clamp(Hit.Distance/FMath::Max(1.,DistanceToFocus),0.,1.):1.;
+            };
+            double Score=Visibility(Position(DoorCloseupViewSlot));
+            if(Score<.90)
+                for(int32 Slot=0;Slot<5;++Slot)
+                {
+                    const double Candidate=Visibility(Position(Slot));
+                    if(Candidate>Score+.08){Score=Candidate;DoorCloseupViewSlot=Slot;}
+                }
+            Camera=Position(DoorCloseupViewSlot);
+            if(Score<.90)WheelCloseupFocusLabel+=TEXT(" · 가림 있음: 수동 회전 가능");
+        }
+        WheelCloseupCapture->SetWorldLocationAndRotation(Camera,(WheelCloseupFocus-Camera).Rotation());
+        WheelCloseupCapture->CaptureScene();return;
+    }
     int32 Index=WheelCloseupActiveIndex();
     if(Index<0||Index>=4)return;
-    FVector Wheel,Hub;FQuat BodyRotation;
+    FVector Wheel,Hub;FQuat BodyRotation;int32 JobStage=0;
     const bool bChaos=IsValid(ChaosSimulation)&&ChaosSimulation->IsPrepared();
     if(bChaos)
     {
         FString Stage;
-        if(!ChaosSimulation->WheelCloseupTarget(WheelCloseupIndex,Index,Wheel,Hub,BodyRotation,Stage))return;
+        if(!ChaosSimulation->WheelCloseupTarget(WheelCloseupIndex,Index,Wheel,Hub,BodyRotation,Stage,&JobStage))return;
     }
     else
     {
@@ -276,11 +333,45 @@ void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
         &&(Lane->Stage==EWheelStage::Idle||Lane->Stage==EWheelStage::ApproachPickup
             ||Lane->Stage==EWheelStage::RecheckHub||Lane->Stage==EWheelStage::ScanDock
             ||Lane->Stage==EWheelStage::ScanPreMount);
-    const FVector Focus=bWatchingHubScan?Hub:(FVector::Distance(Wheel,Hub)<100?(Wheel+Hub)*.5:Wheel);
+    bool HubFocus=bWatchingHubScan;
+    bool MountedFocus=false;
+    if(bChaos)
+    {
+        HubFocus=JobStage>=4&&JobStage<=6;
+        MountedFocus=JobStage>=7&&JobStage<=8;
+        if(Index==0)
+        {
+            for(int32 Step=0;Step<3;++Step)
+            {
+                FFactoryChaosLaserReading Reading;bool Active=false;
+                if(!ChaosSimulation->ReadWheelLaser(Step,Reading,Active))continue;
+                const bool Recent=Reading.SampleTime>=0&&ChaosSimulation->Clock-Reading.SampleTime>=0
+                    &&ChaosSimulation->Clock-Reading.SampleTime<2.;
+                if(Active||Recent){HubFocus=Step<2;MountedFocus=Step==2;}
+            }
+        }
+    }
+    else if(Lane)
+    {
+        HubFocus|=Lane->Stage==EWheelStage::ApproachMount||Lane->Stage==EWheelStage::Align
+            ||Lane->Stage==EWheelStage::Fasten;
+        MountedFocus=Lane->Stage==EWheelStage::ScanFinal||Lane->Stage==EWheelStage::Release
+            ||Lane->Stage==EWheelStage::Retract;
+    }
+    const FVector DesiredFocus=HubFocus?Hub:Wheel;
+    WheelCloseupFocusLabel=HubFocus?TEXT("허브 · 검사/장착 위치"):MountedFocus?TEXT("장착된 휠 · 유지 검사"):TEXT("휠 · 파지/운반");
+    // Follow the observed target with bounded smoothing; switching wheels snaps
+    // to the new target rather than travelling through the vehicle interior.
+    if(!bWheelCloseupFocusReady||WheelCloseupFocusIndex!=Index)
+        WheelCloseupFocus=DesiredFocus;
+    else WheelCloseupFocus=FMath::Lerp(WheelCloseupFocus,DesiredFocus,1.-FMath::Exp(-8.*.1));
+    bWheelCloseupFocusReady=true;WheelCloseupFocusIndex=Index;
+    const FVector Focus=WheelCloseupFocus;
     const double Side=Index<2?-1.:1.;
     const FVector DefaultOffset(-70,Side*WheelCloseupDistanceCm,65);
     const FQuat ManualRotation=FRotator(WheelCloseupPitchDeg,WheelCloseupYawDeg,0).Quaternion();
     const FVector Camera=Focus+BodyRotation.RotateVector(ManualRotation.RotateVector(DefaultOffset));
     WheelCloseupCapture->SetWorldLocationAndRotation(Camera,(Focus-Camera).Rotation());
     WheelCloseupCapture->CaptureScene();
+
 }
