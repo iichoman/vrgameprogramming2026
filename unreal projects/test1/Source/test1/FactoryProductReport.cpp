@@ -1,4 +1,5 @@
 #include "FactoryChaosSimulation.h"
+#include "FactoryRuntime.h"
 #include "FactoryPhysicsConstraint.h"
 #include "FactoryPhysicsBody.h"
 #include "VehicleProcessTest.h"
@@ -39,6 +40,7 @@ void UFactoryChaosSimulation::RecordPhysicsSettings(FJsonObject& Report)
 
 void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
 {
+    if(Runtime()&&Runtime()->bDoorOnlyPreview)return;
     if(!ProductId.IsValid())return;
     // Isolated station and fault-injection runs write their own test reports.
     for(const TCHAR* Flag:{TEXT("FactoryChaosTest"),TEXT("FactoryModuleStationTest"),TEXT("FactoryDoorStationTest"),

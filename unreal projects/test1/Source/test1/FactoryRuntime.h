@@ -55,6 +55,8 @@ public:
     AFactoryRuntime();
     // Explicit test-cell binding. Does not search the world or replace standalone demos.
     UPROPERTY(EditAnywhere, Category="Factory|Integration") bool bUseAssemblyIntegration = false;
+    UPROPERTY(EditAnywhere, Category="Factory|Integration") bool bDoorOnlyPreview = false;
+    bool bDoorPreviewStarted=false;
     UPROPERTY(EditInstanceOnly, Category="Factory|Integration") TObjectPtr<AAutonomousAssemblyLine> TestAssemblyLine;
     UFUNCTION() bool RunAssemblyIntegrationChecks();
     FString AssemblyMetrics() const;
@@ -163,6 +165,7 @@ public:
     bool bCreateZone = false;
     bool bDirty = false;
     bool bTopView = true;
+    bool bProgressDetailsOpen=false;
     EFactoryRunState RunState = EFactoryRunState::Editing;
     double SimulationSeconds = 0;
     double TravelCm = 0;
@@ -287,6 +290,7 @@ private:
     TSharedPtr<FSlateBrush> WheelCloseupBrush;
     bool bWheelCloseupVisible=false;
     bool bWheelCloseupCompact=true;
+    bool bWheelCloseupControls=false,bWheelCloseupEvidence=false;
     int32 WheelCloseupIndex=INDEX_NONE; // INDEX_NONE follows the active wheel task.
     float WheelCloseupCaptureDelay=0;
     FVector2D WheelCloseupWindowOffset=FVector2D::ZeroVector;
@@ -295,6 +299,18 @@ private:
     float WheelCloseupYawDeg=0;
     float WheelCloseupPitchDeg=0;
     float WheelCloseupDistanceCm=165;
+    FVector WheelCloseupFocus=FVector::ZeroVector;
+    int32 WheelCloseupFocusIndex=INDEX_NONE;
+    bool bWheelCloseupFocusReady=false;
+    FString WheelCloseupFocusLabel;
+    int32 DoorCloseupViewSlot=0;
+    bool bDoorInspectionMarkers=true;
+    int32 CloseupQuality=1;
+    double CloseupNextCaptureReal=0,CloseupStatsWall=0,CloseupStatsSim=0;
+    int32 CloseupStatsFrames=0,CloseupStatsCaptures=0;
+    double CloseupMeasuredFps=0,CloseupMeasuredRate=0,CloseupMeasuredCaptures=0;
+    void SetCloseupQuality(int32 Quality);
+    FString CloseupPerformanceSummary() const;
     TSharedPtr<SWidget> Panel;
     TSharedPtr<FFactoryInspectionModel> InspectionState;
     TSharedPtr<SScrollBox> PanelScroll;

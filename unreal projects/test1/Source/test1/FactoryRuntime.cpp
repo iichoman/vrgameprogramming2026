@@ -348,6 +348,12 @@ void AFactoryRuntime::Tick(float Dt)
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryInspectionAutoTest"))&&!bUIProbeDone&&GetWorld()->GetTimeSeconds()>.8)
     {bUIProbeDone=true;const bool Ok=RunInspectionChecks();FPlatformMisc::RequestExitWithStatus(false,Ok?0:1);return;}
     EditorTick();
+    if(bDoorOnlyPreview&&!bDoorPreviewStarted)
+    {
+        bDoorPreviewStarted=true;
+        FocusObject(TEXT("vehicle_1"));
+        OpenDetails(EFactoryDetailTab::Process);
+    }
     if(bUseAssemblyIntegration && IsValid(TestAssemblyLine)){if(!ChaosSimulation||!ChaosSimulation->IsPrepared())TestAssemblyLine->DrawSensorVisualization();}
     else if(WheelProcess)WheelProcess->DrawFeatureVisualization();
     if(GetWorld()->GetTimeSeconds()>=Inspection().NextRefresh){RefreshInspection();Inspection().NextRefresh=GetWorld()->GetTimeSeconds()+.1;}

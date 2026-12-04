@@ -93,6 +93,13 @@ struct FFactoryChaosJob
     bool bHaltedAtWithdrawalEnd=false;
 };
 
+struct FFactoryDoorInspectionView
+{
+    FVector Observed=FVector::ZeroVector,Target=FVector::ZeroVector;
+    double SampleTime=-1,Age=0,ErrorMm=0,AngleDeg=0,SpeedMps=0,GripGapMm=0;
+    bool Fresh=false,Grip=false,Mounted=false;
+};
+
 /** Factory production path: world physics clock, observed state, no internal pose integrator. */
 UCLASS(NotBlueprintable)
 class TEST1_API UFactoryChaosSimulation : public UActorComponent
@@ -109,10 +116,15 @@ public:
     void PublishInspection();
     bool PartPose(const FString& Id,FTransform& Pose) const;
     bool WheelCloseupTarget(int32 PreferredIndex,int32& WheelIndex,FVector& Wheel,FVector& Hub,
-        FQuat& BodyRotation,FString& Stage) const;
+        FQuat& BodyRotation,FString& Stage,int32* JobStage=nullptr) const;
     bool ActiveWheelLaserVisual(FVector& Origin,FVector& Center,FQuat& Rotation,float& Progress) const;
     FString WheelLaserSummary() const;
     bool ReadWheelLaser(int32 Step,FFactoryChaosLaserReading& Reading,bool& Active) const;
+    bool DoorCloseupTarget(int32 PreferredIndex,int32& Index,FVector& Door,FVector& Hinge,
+        FQuat& VehicleRotation,FString& Stage,int32& JobStage) const;
+    FString DoorProgressSummary(int32 PreferredIndex) const;
+    bool DoorInspectionFrame(int32 Index,FFactoryDoorInspectionView& View) const;
+    FString DoorInspectionSummary(int32 Index) const;
     void SetSensorDemo(int32 Mode);
     FString SensorDemoSummary() const;
     void SetObservationProvider(TSharedPtr<IFactoryChaosObservationProvider> Provider)
@@ -131,6 +143,8 @@ public:
     UPROPERTY(VisibleAnywhere,Category="Chaos|State") int BodyCount=0;
     UPROPERTY(VisibleAnywhere,Category="Chaos|State") int CompletedTasks=0;
     UPROPERTY(VisibleAnywhere,Category="Chaos|State") FString Failure;
+    FString FailureTask,FailureEvidence;
+    int32 FailureStage=INDEX_NONE;
     UPROPERTY(VisibleAnywhere,Category="Chaos|State") double AppliedTransportForceN=0;
     UPROPERTY(VisibleAnywhere,Category="Chaos|State") double ActualVacuumPressurePa=0;
     TMap<FString,FFactoryChaosPart> Parts;
