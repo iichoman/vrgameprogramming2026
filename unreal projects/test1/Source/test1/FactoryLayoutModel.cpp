@@ -279,6 +279,26 @@ FString FFactoryLayout::ToJson() const
         Object->SetStringField(TEXT("type_id"), Item.EffectiveTypeId());
         Object->SetStringField(TEXT("role"), Item.Role); Object->SetArrayField(TEXT("position_cm"), JsonVector(Item.Position));
         Object->SetArrayField(TEXT("size_cm"), JsonVector(Item.Size)); Object->SetNumberField(TEXT("yaw_deg"), Item.Yaw);
+        if(Item.Kind==EFactoryItemKind::ArticulatedRobot)
+        {
+            auto Settings=MakeShared<FJsonObject>();
+            Settings->SetNumberField(TEXT("Travel"),Item.Robot.Travel);
+            Settings->SetNumberField(TEXT("Approach"),Item.Robot.Approach);
+            Settings->SetNumberField(TEXT("Return"),Item.Robot.Return);
+            Settings->SetNumberField(TEXT("PositionMm"),Item.Robot.PositionMm);
+            Settings->SetNumberField(TEXT("AngleDeg"),Item.Robot.AngleDeg);
+            Settings->SetNumberField(TEXT("Friction"),Item.Robot.Friction);
+            Settings->SetNumberField(TEXT("GripN"),Item.Robot.GripN);
+            Settings->SetNumberField(TEXT("VacuumPa"),Item.Robot.VacuumPa);
+            Settings->SetBoolField(TEXT("sensors"),Item.Robot.SensorsConnected);
+            if(Item.Robot.CabinPorts.IsSet())
+            {
+                TArray<TSharedPtr<FJsonValue>> Ports;
+                for(const auto& P:Item.Robot.CabinPorts.GetValue())Ports.Add(MakeShared<FJsonValueString>(P));
+                Settings->SetArrayField(TEXT("cabin_ports"),Ports);
+            }
+            Object->SetObjectField(TEXT("robot_settings"),Settings);
+        }
         Array.Add(MakeShared<FJsonValueObject>(Object));
     }
     Root->SetArrayField(TEXT("items"), Array);
@@ -337,6 +357,35 @@ bool FFactoryLayout::FromJson(const FString& Json, FFactoryLayout& Out, FString&
         { Error = FString::Printf(TEXT("항목 %d의 필수 값, 종류 또는 용도가 올바르지 않습니다."), Index + 1); return false; }
         if (Version>=2 && !ReadString(Object,TEXT("type_id"),Item.TypeId))
         { Error=TEXT("설비 등록 ID(type_id)가 없습니다."); return false; }
+        if(Object->HasField(TEXT("robot_settings")))
+        {
+            const TSharedPtr<FJsonObject>* Settings=nullptr;
+            if(!Object->TryGetObjectField(TEXT("robot_settings"),Settings)||!Settings||!Settings->IsValid())
+            {Error=TEXT("로봇 설정 형식 오류");return false;}
+            if((*Settings)->HasField(TEXT("cabin_ports")))
+            {
+                const TArray<TSharedPtr<FJsonValue>>* Values=nullptr;
+                if(!(*Settings)->TryGetArrayField(TEXT("cabin_ports"),Values)||Values->Num()>16){Error=TEXT("시트·유리 작업 목록 오류");return false;}
+                TArray<FString> Ports;
+                for(const auto& V:*Values){FString P;if(!V||!V->TryGetString(P)||Ports.Contains(P)||!P.StartsWith(TEXT("module:"))){Error=TEXT("작업 포트 중복 또는 형식 오류");return false;}Ports.Add(P);}
+                Item.Robot.CabinPorts=MoveTemp(Ports);
+            }
+            auto ReadSetting=[&](const TCHAR* Name,double& Value,double Min,double Max)
+            {
+                return !(*Settings)->HasField(Name)||((*Settings)->TryGetNumberField(Name,Value)
+                    && FMath::IsFinite(Value)&&Value>=Min&&Value<=Max);
+            };
+            if(!ReadSetting(TEXT("Travel"),Item.Robot.Travel,0.1,1.0)
+                ||!ReadSetting(TEXT("Approach"),Item.Robot.Approach,0.1,1.0)
+                ||!ReadSetting(TEXT("Return"),Item.Robot.Return,0.1,1.0)
+                ||!ReadSetting(TEXT("PositionMm"),Item.Robot.PositionMm,0.1,5.0)
+                ||!ReadSetting(TEXT("AngleDeg"),Item.Robot.AngleDeg,0.05,1.0)
+                ||!ReadSetting(TEXT("Friction"),Item.Robot.Friction,0.0,2.0)
+                ||!ReadSetting(TEXT("GripN"),Item.Robot.GripN,0.0,10000.0)
+                ||!ReadSetting(TEXT("VacuumPa"),Item.Robot.VacuumPa,0.0,100000.0)
+                || ((*Settings)->HasField(TEXT("sensors"))&&!(*Settings)->TryGetBoolField(TEXT("sensors"),Item.Robot.SensorsConnected)))
+            {Error=TEXT("로봇 설정 범위 오류 · ")+Item.Id;return false;}
+        }
         Candidate.Items.Add(MoveTemp(Item));
     }
     const TSharedPtr<FJsonObject> Job = (*JobValue)->AsObject();

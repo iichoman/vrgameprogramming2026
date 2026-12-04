@@ -341,6 +341,7 @@ void AFactoryRuntime::Tick(float Dt)
     {bUIProbeDone=true;const bool Ok=RunDirectEditChecks();FPlatformMisc::RequestExitWithStatus(false,Ok?0:1);return;}
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryInspectionAutoTest"))&&!bUIProbeDone&&GetWorld()->GetTimeSeconds()>.8)
     {bUIProbeDone=true;const bool Ok=RunInspectionChecks();FPlatformMisc::RequestExitWithStatus(false,Ok?0:1);return;}
+    if(FixedProduction())TickSupply(Dt);
     EditorTick();
     if(bUseAssemblyIntegration && IsValid(TestAssemblyLine)){if(!ChaosSimulation||!ChaosSimulation->IsPrepared())TestAssemblyLine->DrawSensorVisualization();}
     else if(WheelProcess)WheelProcess->DrawFeatureVisualization();
@@ -421,7 +422,7 @@ void AFactoryRuntime::AddItem(EFactoryItemKind Kind)
 { AddRegisteredItem(FFactoryLayout::KindName(Kind),CameraCentre); }
 void AFactoryRuntime::DeleteSelected()
 {
-    if(!CanEdit()||SelectedId.IsEmpty())return;
+    if(FixedProduction()||!CanEdit()||SelectedId.IsEmpty())return;
     BeginEdit();Layout.ProcessOrder.Remove(SelectedId);
     if(Layout.StationId==SelectedId)Layout.StationId.Empty();if(Layout.SupplyId==SelectedId)Layout.SupplyId.Empty();if(Layout.HandlerId==SelectedId)Layout.HandlerId.Empty();
     for(auto It=Layout.AssemblyBindings.CreateIterator();It;++It)if(It.Value()==SelectedId)It.RemoveCurrent();
@@ -485,6 +486,22 @@ bool AFactoryRuntime::LoadLayout(const FString& Slot)
     const bool FromBackup=!IFileManager::Get().FileExists(*Path);
     if(!FFileHelper::LoadFileToString(Json,*(FromBackup?Path+TEXT(".bak"):Path))){Status=TEXT("저장된 배치 파일을 읽을 수 없습니다.");return false;}
     if(!FFactoryLayout::FromJson(Json,Candidate,Error)){Status=TEXT("불러오기 거부: ")+Error;return false;}
+    if(FixedProduction())
+    {
+        FFactoryLayout Fixed=Layout;
+        for(auto& Item:Fixed.Items)
+            if(const auto* Saved=Candidate.Find(Item.Id);Saved && Saved->EffectiveTypeId()==Item.EffectiveTypeId())
+                Item.Robot=Saved->Robot;
+        if(Candidate.bTasksInitialized)
+        {
+            for(const auto& Task:Candidate.Tasks)
+                if(!Task.RobotId.IsEmpty() && !Fixed.Find(Task.RobotId))
+                {Status=TEXT("기본 생산라인에 없는 로봇의 작업 할당입니다 · ")+Task.RobotId;return false;}
+            Fixed.Tasks=Candidate.Tasks;
+        }
+        if(!FactoryTasks::Validate(Fixed,Error)){Status=Error;return false;}
+        Candidate=MoveTemp(Fixed);
+    }
     EnsureRegistry();if(!Registry->Validate(Candidate,Error)){Status=Error;return false;}
     if(bUseAssemblyIntegration){for(const auto& I:Candidate.Items)if(!IsPaletteTypeAllowed(I.EffectiveTypeId())){Status=TEXT("조립 모드에서 지원하지 않는 설비입니다.");return false;}}
     BeginEdit();Layout=MoveTemp(Candidate);SelectedId.Empty();if(bUseAssemblyIntegration&&!InitializeAssemblyCatalog())return false;Rebuild();EndEdit();SavedSnapshot=FromBackup?FString():Layout.ToJson();RefreshDirty();FitView();Status=TEXT("배치 ")+Slot+(FromBackup?TEXT(" 백업 복구 완료 · 다시 저장하세요."):TEXT(" 불러오기 완료"));return true;
@@ -552,13 +569,35 @@ bool AFactoryRuntime::ValidateRun(FString& Error) const
         {Error=TEXT("설비 바닥 영역 겹침: ")+Layout.Items[A].DisplayName()+TEXT(" / ")+Layout.Items[B].DisplayName();return false;}
     return WheelProcess&&WheelProcess->Validate(Error);
 }
+void AFactoryRuntime::RequestVehicle()
+{
+    if(!FixedProduction()||RunState==EFactoryRunState::Fault||RunState==EFactoryRunState::Stopped)return;
+    if(!SupplyEnabled){SupplyEnabled=true;NextSupply=SupplyClock+SupplyPeriod;}
+    if(PendingVehicles<1024)++PendingVehicles;
+    bNeedsPanel=true;
+}
+void AFactoryRuntime::TickSupply(double Dt)
+{
+    SupplyClock+=Dt;
+    if(!SupplyEnabled)return;
+    if(RunState==EFactoryRunState::Fault||RunState==EFactoryRunState::Stopped){SupplyEnabled=false;PendingVehicles=0;return;}
+    if(SupplyMode==ESupplyMode::Periodic && SupplyClock>=NextSupply)
+    {
+        const int32 Due=1+FMath::FloorToInt((SupplyClock-NextSupply)/SupplyPeriod);
+        PendingVehicles=FMath::Min(PendingVehicles+Due,1024);NextSupply+=Due*SupplyPeriod;
+    }
+    if(PendingVehicles==0 || (!CanEdit()&&RunState!=EFactoryRunState::Complete))return;
+    if(RunState==EFactoryRunState::Complete){AssemblyProcess->Reset();Inspection().Sensors.Empty();Inspection().InteractionIssue.Reset();}
+    if(!CanEdit()||!StartCycle()){SupplyEnabled=false;PendingVehicles=0;bNeedsPanel=true;return;}
+    --PendingVehicles;bNeedsPanel=true;
+}
 bool AFactoryRuntime::StartCycle(){Inspection().StartError.Empty();const bool OK=bUseAssemblyIntegration?AssemblyProcess->Start():(WheelProcess&&WheelProcess->Start());if(!OK)Inspection().StartError=Status;return OK;}
-void AFactoryRuntime::StopCycle(){if(bUseAssemblyIntegration)AssemblyProcess->Stop();else if(WheelProcess)WheelProcess->Stop();}
+void AFactoryRuntime::StopCycle(){SupplyEnabled=false;PendingVehicles=0;if(bUseAssemblyIntegration)AssemblyProcess->Stop();else if(WheelProcess)WheelProcess->Stop();}
 bool AFactoryRuntime::SkipToNextProcess()
 {
     return bUseAssemblyIntegration&&AssemblyProcess&&AssemblyProcess->SkipToNextProcess();
 }
-void AFactoryRuntime::ResetCycle(){if(bUseAssemblyIntegration)AssemblyProcess->Reset();else if(WheelProcess)WheelProcess->Reset();if(InspectionState){InspectionState->Sensors.Empty();InspectionState->NextRefresh=0;InspectionState->StartError.Empty();InspectionState->InteractionIssue.Reset();}bNeedsPanel=true;}
+void AFactoryRuntime::ResetCycle(){SupplyEnabled=false;PendingVehicles=0;ExitedVehicles=0;SupplyClock=0.;NextSupply=SupplyPeriod;PreviousExit=CompletionInterval=-1.;if(bUseAssemblyIntegration)AssemblyProcess->Reset();else if(WheelProcess)WheelProcess->Reset();if(InspectionState){InspectionState->Sensors.Empty();InspectionState->NextRefresh=0;InspectionState->StartError.Empty();InspectionState->InteractionIssue.Reset();}bNeedsPanel=true;}
 void AFactoryRuntime::StepSimulation(double Dt){if(bUseAssemblyIntegration){Status=TEXT("Chaos 시간은 월드 물리 틱에서 진행합니다. 동기 StepSimulation 반복은 지원하지 않습니다.");return;}if(WheelProcess)WheelProcess->Step(Dt);}
 FString AFactoryRuntime::StateText() const
 {

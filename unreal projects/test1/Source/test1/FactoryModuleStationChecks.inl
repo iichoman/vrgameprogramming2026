@@ -153,6 +153,7 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
         return;
     }
     Clock+=Dt;
+    AdvanceFeeds(Dt);
     UpdateVacuumGrips(Dt);
     Sample();
     const bool Docked=DriveCarriage(Dt);

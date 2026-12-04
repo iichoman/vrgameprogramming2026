@@ -5,9 +5,25 @@
 // Plain layout data, independent of rendered meshes and actors. All lengths are cm.
 enum class EFactoryItemKind : uint8 { Zone, VehicleStation, WheelSupply, CartesianHandler, Conveyor, ArticulatedRobot };
 
+struct FFactoryRobotSettings
+{
+    double Travel=1.0;
+    double Approach=1.0;
+    double Return=1.0;
+    double PositionMm=5.0;
+    double AngleDeg=1.0;
+    double Friction=0.75;
+    double GripN=2000.0;
+    double VacuumPa=60000.0;
+    // Unset imports the stock cabin recipe. An explicit empty list is unassigned.
+    TOptional<TArray<FString>> CabinPorts;
+    bool SensorsConnected=true;
+};
+
 struct FFactoryLayoutItem
 {
     FString Id;
+    FFactoryRobotSettings Robot;
     FString TypeId; // Registry ID; empty legacy values resolve from Kind.
     FString NameKo;
     FString NameEn;

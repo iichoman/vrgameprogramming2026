@@ -5,6 +5,7 @@ bool ARobotArm::QueueTCPMotion(const FTransform& World,bool bLinear)
     if(!bInitialized||!World.IsValid()||!World.GetScale3D().Equals(FVector::OneVector,1.e-6))
     {LastStatus=TEXT("유효하지 않은 TCP 이동 요청");return false;}
     FTransform From=GetTCPWorld();
+    bFollowingTaughtRoute=false;
     if(ChaosPhysics&&ChaosPhysics->Active())
     {
         TArray<double> Velocity;ChaosPhysics->ReadState(Angles,Velocity);
@@ -71,6 +72,27 @@ bool ARobotArm::AdvanceMotionPlanning()
     const double Begin=FPlatformTime::Seconds(),BudgetEnd=Begin+(LimitFrame?FMath::Min(.0015,.004-FrameUsed):.0015);
     ON_SCOPE_EXIT{if(LimitFrame)FrameUsed+=FPlatformTime::Seconds()-Begin;};
     auto& R=*PendingMotion;
+    auto Install=[&]()
+    {
+        ActiveTrajectory=MoveTemp(R.Trial);
+        ActiveTrajectory.Duration/=FMath::Clamp(FactorySpeedFraction,.1,1.);
+        MotionPath=ActiveTrajectory.Samples;
+        Targets=MotionPath.Last();SegmentStart=Angles;SegmentElapsed=0;SegmentDuration=ActiveTrajectory.Duration;
+        PlannedMotionSeconds=SegmentDuration;PlannedWaypoints=MotionPath.Num()-1;MotionIndex=MotionPath.Num()-1;
+        if(!bTorqueDynamics)for(auto& Controller:Controllers)Controller.IntegralErrorSeconds=0;
+        bMotionBlocked=false;
+    };
+    if(!R.bTriedTaughtRoute)
+    {
+        R.bTriedTaughtRoute=true;
+        if(FactoryTaughtRoute::Load(FactoryRouteId,R,Definitions))
+        {
+            Install();bFollowingTaughtRoute=true;++TaughtRouteHits;
+            UE_LOG(LogTemp,Display,TEXT("FACTORY_TAUGHT_ROUTE %s"),*FactoryRouteId);
+            PendingMotion.Reset();LastStatus=TEXT("검증 경로 · PID 추종");return true;
+        }
+        ++PlannedRouteCount;
+    }
     auto Reject=[&](const FString& Detail)
     {
         LastStatus=(R.bLinear?TEXT("직선 삽입 차단 · 회전 우회 없음 · "):TEXT("이동 경로 차단 · "))+Detail;
@@ -270,9 +292,8 @@ bool ARobotArm::AdvanceMotionPlanning()
             {
                 // Keep the full continuous reference. No waypoint stop/start
                 // cycle and no geometry shortcut that can cut an insertion arc.
-                ActiveTrajectory=MoveTemp(R.Trial);MotionPath=ActiveTrajectory.Samples;
-                Targets=MotionPath.Last();SegmentStart=Angles;SegmentElapsed=0;SegmentDuration=ActiveTrajectory.Duration;
-                PlannedMotionSeconds=SegmentDuration;PlannedWaypoints=MotionPath.Num()-1;MotionIndex=MotionPath.Num()-1;
+                FactoryTaughtRoute::Bake(FactoryRouteId,R);
+                Install();
                 UE_LOG(LogTemp,Display,TEXT("MOTION_READY %s linear=%d route=%d work=%u active_wall_s=%.3f duration=%.3f wrist_delta=%.2f"),
                     *GetName(),R.bLinear,R.Route,R.PlanningOperations,R.ElapsedPlanning+FPlatformTime::Seconds()-Begin,SegmentDuration,FMath::RadiansToDegrees(Targets[5]-R.Start[5]));
                 if(!bTorqueDynamics)for(auto& C:Controllers)C.IntegralErrorSeconds=0;

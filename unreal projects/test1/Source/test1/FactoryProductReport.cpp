@@ -1,4 +1,7 @@
 #include "FactoryChaosSimulation.h"
+#include "FactoryRuntime.h"
+#include "FactoryInspection.h"
+#include "RobotArm.h"
 #include "FactoryPhysicsConstraint.h"
 #include "FactoryPhysicsBody.h"
 #include "VehicleProcessTest.h"
@@ -42,20 +45,33 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
     if(!ProductId.IsValid())return;
     // Isolated station and fault-injection runs write their own test reports.
     for(const TCHAR* Flag:{TEXT("FactoryChaosTest"),TEXT("FactoryModuleStationTest"),TEXT("FactoryDoorStationTest"),
-        TEXT("FactoryChaosWheelsOnly"),TEXT("FactoryChaosBreakGripTest"),TEXT("FactoryChaosRecoveryTest")})
+        TEXT("FactoryChaosWheelsOnly"),TEXT("FactoryChaosBreakGripTest"),TEXT("FactoryChaosRecoveryTest"),TEXT("FactoryNoGripTest")})
         if(FParse::Param(FCommandLine::Get(),Flag))return;
     auto Report=MakeShared<FJsonObject>();
     RecordPhysicsSettings(*Report);
     const FString Id=ProductId.ToString(EGuidFormats::Digits);
     Report->SetStringField(TEXT("product_id"),Id);
-    Report->SetStringField(TEXT("recipe"),TEXT("Camry_final_assembly_seat_rows_v2"));
+    Report->SetStringField(TEXT("recipe"),TEXT("Camry_fixed_line_front_first_v3"));
     Report->SetBoolField(TEXT("passed"),Passed);
     Report->SetStringField(TEXT("failure"),Failure);
     Report->SetNumberField(TEXT("duration_s"),Clock);
+    Report->SetNumberField(TEXT("prepare_wall_s"),PreparationWallSeconds);
+    Report->SetNumberField(TEXT("transport_s"),TransferSeconds);
+    Report->SetNumberField(TEXT("assembly_and_inspection_s"),AssemblySeconds);
+    if(Passed&&Runtime()->CompletionInterval>=0.)Report->SetNumberField(TEXT("exit_interval_s"),Runtime()->CompletionInterval);
+    int32 Reused=0,Planned=0;double Wait=0;
+    for(const auto& J:Jobs)Wait+=J.PlannerWaitSeconds;
+    for(auto Arm:Robots)if(Arm.IsValid()){Reused+=Arm->TaughtRouteHits;Planned+=Arm->PlannedRouteCount;}
+    Report->SetNumberField(TEXT("robot_planner_wait_sum_s"),Wait);
+    double ContactWall=0.;
+    for(const auto& Pair:Parts)ContactWall+=Pair.Value.ContactPlanWallSeconds;
+    Report->SetNumberField(TEXT("contact_planning_wall_s"),ContactWall);
+    Report->SetNumberField(TEXT("taught_route_hits"),Reused);
+    Report->SetNumberField(TEXT("online_plans"),Planned);
     Report->SetNumberField(TEXT("operations_required"),OperationCount());
     Report->SetNumberField(TEXT("operations_completed"),CompletedTasks);
     const TCHAR* Stages[]={TEXT("dock_wheel_station"),TEXT("wheels"),TEXT("dock_cabin_station"),TEXT("cabin"),
-        TEXT("dock_door_station"),TEXT("doors"),TEXT("final_inspection")};
+        TEXT("dock_door_station"),TEXT("doors"),TEXT("final_inspection"),TEXT("outfeed")};
     Report->SetStringField(TEXT("line_stage"),Stages[static_cast<uint8>(LineStage)]);
     if(LineStage==ELineStage::Cabin && ModuleSequence.IsValidIndex(ModuleIndex))
     {
@@ -82,6 +98,7 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
         Row->SetStringField(TEXT("task"),Task);
         Row->SetStringField(TEXT("part"),Source);
         Row->SetStringField(TEXT("equipment"),Equipment);
+        Row->SetNumberField(TEXT("contact_planning_wall_s"),Part->ContactPlanWallSeconds);
         if(const auto* SeatSet=SeatRow(Source))
         {
             Row->SetNumberField(TEXT("observed_pickups"),SeatSet->PickupCount);
@@ -157,6 +174,28 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
     for(const auto& Source:ModuleSequence)Record(Source,Source,FFactoryModuleStation::UsesGlassArm(Source)?TEXT("glazing_robot"):TEXT("seat_robot"));
     for(const auto& Job:Jobs)if(Job.Task.PartType!=TEXT("wheel"))Record(Job.Task.Id,Job.Task.PartId,Job.Task.RobotId,&Job);
     Report->SetArrayField(TEXT("operations"),Rows);
+    TArray<TSharedPtr<FJsonValue>> Channels;
+    for(const auto& Pair:Runtime()->Inspection().Sensors)
+    {
+        const auto& Sensor=Pair.Value.Latest;
+        if(Sensor.ObjectId.IsEmpty() || (!Parts.Contains(Sensor.ObjectId) && !Runtime()->Layout.Find(Sensor.ObjectId) && Sensor.ObjectId!=TEXT("vehicle_1")))continue;
+        auto Channel=MakeShared<FJsonObject>();
+        Channel->SetStringField(TEXT("id"),Pair.Key);
+        Channel->SetStringField(TEXT("object"),Sensor.ObjectId);
+        Channel->SetStringField(TEXT("unit"),Sensor.Unit);
+        TArray<TSharedPtr<FJsonValue>> Samples;
+        for(const auto& Point:Pair.Value.History)
+        {
+            auto Sample=MakeShared<FJsonObject>();
+            Sample->SetNumberField(TEXT("simulation_s"),Point.Time);
+            if(Point.Valid)Sample->SetNumberField(TEXT("value"),Point.Value);
+            Sample->SetBoolField(TEXT("valid"),Point.Valid);
+            Samples.Add(MakeShared<FJsonValueObject>(Sample));
+        }
+        Channel->SetArrayField(TEXT("recent_samples"),Samples);
+        Channels.Add(MakeShared<FJsonValueObject>(Channel));
+    }
+    Report->SetArrayField(TEXT("sensors"),Channels);
     const FString Directory=FPaths::ProjectSavedDir()/TEXT("FactoryProducts");
     const FString File=Directory/(Id+TEXT(".json"));
     FString Json;

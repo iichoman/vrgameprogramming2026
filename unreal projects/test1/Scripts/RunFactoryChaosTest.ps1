@@ -1,9 +1,12 @@
-param(
+﻿param(
     [ValidateSet('Physics','Cycle','Lifecycle','Cabin','Doors')][string]$Mode='Physics',
     [ValidateRange(0,86400)][int]$TimeoutSeconds=0,
     [ValidateRange(15,240)][double]$ControlHz=120,
     [switch]$SkipBuild,
     [switch]$WheelsOnly,
+    [switch]$BakeRoutes,
+    [switch]$TwoProducts,
+    [ValidateRange(0.1,1.0)][double]$WheelSpeed=1.0,
     [switch]$ContactTrace,
     [switch]$ShowGame,
     [ValidateSet('1','2','3')][string]$CollisionCullCm,
@@ -12,7 +15,7 @@ param(
     [string]$ModuleCase,
     [ValidateSet('Seat_Front_Row','Seat_Rear_Row','Seat_Front_L','Seat_Front_R','Seat_Rear_Cushion','Seat_Rear_Back_L','Seat_Rear_Back_R','Seat_Rear_Bolster_L','Seat_Rear_Bolster_R','Windshield','RearGlass')]
     [string[]]$ModuleCases,
-    [ValidateSet('None','ImpulseRecovery','BrokenGrip')][string]$Disturbance='None',
+    [ValidateSet('None','ImpulseRecovery','BrokenGrip','ZeroGripSetting')][string]$Disturbance='None',
     [string]$EngineRoot='C:\Program Files\Epic Games\UE_5.8'
 )
 $ErrorActionPreference='Stop'
@@ -45,6 +48,10 @@ if($ShowGame){
 }else{$arguments+='-nullrhi'}
 if(($WheelsOnly -or $Disturbance -ne 'None') -and $Mode -ne 'Cycle'){throw 'WheelsOnly and Disturbance require -Mode Cycle.'}
 if($WheelsOnly){$arguments+='-FactoryChaosWheelsOnly'}
+if(($BakeRoutes -or $TwoProducts) -and $Mode -notin 'Cycle','Doors'){throw 'Route baking requires a Cycle or Doors test.'}
+if($TwoProducts -and ($WheelsOnly -or $Mode -ne 'Cycle' -or $Disturbance -ne 'None')){throw 'TwoProducts requires a complete production cycle.'}
+if($BakeRoutes){$arguments+='-FactoryBakeRoutes'}
+if($TwoProducts){$arguments+='-FactoryTwoProducts'}
 if($ContactTrace){
     if($Mode -ne 'Cabin'){throw 'ContactTrace requires -Mode Cabin.'}
     $arguments+=@('-FactoryContactTrace','-trace=cpu,frame','-tracetailmb=16','-statnamedevents')
@@ -67,6 +74,12 @@ if($ModuleCases){
 }
 if($Disturbance -eq 'ImpulseRecovery'){$arguments+='-FactoryChaosRecoveryTest'}
 if($Disturbance -eq 'BrokenGrip'){$arguments+='-FactoryChaosBreakGripTest'}
+if($Disturbance -eq 'ZeroGripSetting'){$arguments+='-FactoryNoGripTest';$reports.Cycle='FactoryZeroGripReport.json'}
+if($PSBoundParameters.ContainsKey('WheelSpeed')){
+    if($Mode -ne 'Cycle' -or !$WheelsOnly -or $Disturbance -ne 'None'){throw 'WheelSpeed requires Cycle -WheelsOnly with no disturbance.'}
+    $arguments+='-FactoryWheelSpeed='+$WheelSpeed.ToString([Globalization.CultureInfo]::InvariantCulture)
+    $reports.Cycle='FactoryWheelSpeedReport.json'
+}
 $started=[DateTime]::UtcNow
 $quoted=@($arguments | ForEach-Object {'"'+$_+'"'})
 $process=Start-Process -FilePath $exe -ArgumentList $quoted -WorkingDirectory $project -WindowStyle $windowStyle -PassThru

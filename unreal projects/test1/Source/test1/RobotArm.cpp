@@ -1,4 +1,4 @@
-﻿#include "RobotArm.h"
+#include "RobotArm.h"
 #include "RobotChaosPhysics.h"
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -10,6 +10,7 @@
 #include "Misc/App.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "FactoryTaughtRoute.h"
 #include "RobotCommercialProfile.h"
 
 namespace
@@ -253,6 +254,14 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
             Halt();bMotionBlocked=true;
             LastStatus=Detail+TEXT(" · 구동 정지");
             return false;
+        }
+        if(bFollowingTaughtRoute && ActiveTrajectory.Samples.Num()>1 && !PendingMotion)
+        {
+            FString Contact;
+            if(!MotionScene.Clear(*this,Reference,Contact))
+            {
+                Halt();bMotionBlocked=true;LastStatus=TEXT("동작 중 경로 간섭 · ")+Contact;return false;
+            }
         }
         ChaosPhysics->SetReference(Reference,Feed);
         CurrentAnglesDegrees.Reset();TargetAnglesDegrees.Reset();

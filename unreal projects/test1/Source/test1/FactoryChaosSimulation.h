@@ -1,6 +1,7 @@
 #pragma once
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
+#include "FactoryLayoutModel.h"
 #include "FactoryTaskModel.h"
 #include "FactoryModuleStation.h"
 #include "FactoryRearSeatParts.h"
@@ -28,8 +29,14 @@ struct FFactoryChaosPart
     FVector PickupPosition = FVector::ZeroVector;
     double GripObservedAt = -1, MountedObservedAt = -1, CarriedDistanceCm = 0;
     uint32 StationToolId = 0;
+    FString SensorRobotId;
+    FFactoryRobotSettings Settings;
     double EmptyToolTravelCm = 0.;
+    double ContactPlanWallSeconds = 0.;
     TArray<FFactorySeatMountPoint> RowDatums;
+    FVector FeedGoal=FVector::ZeroVector,FeedAxis=FVector::ForwardVector;
+    double FeedIntegral=0.;
+    bool bFeedArrived=false;
     bool bMounted=false;
     UPhysicsConstraintComponent* CreateAssemblyMount(AActor* Owner,AFactoryPhysicsBody& Car,const FTransform& Pose) const;
     bool IsRetainedOn(const AFactoryPhysicsBody* Car) const;
@@ -109,7 +116,7 @@ private:
     TArray<TPair<TWeakObjectPtr<USceneComponent>,FTransform>> ResetVisuals;
     TArray<UPhysicsConstraintComponent*> Connections;
     TArray<FFactoryChaosJob> Jobs;
-    enum class ELineStage : uint8 { DockWheels, Wheels, DockCabin, Cabin, DockDoors, Doors, Inspection };
+    enum class ELineStage : uint8 { DockWheels, Wheels, DockCabin, Cabin, DockDoors, Doors, Inspection, Outfeed };
     ELineStage LineStage = ELineStage::DockWheels;
     FTransform WheelStation,CabinDock,DoorStation;
     // This component owns one product's parts, jobs and station progress.
@@ -145,6 +152,11 @@ private:
     FVector RailAxis=FVector::ForwardVector;
 
     double PhaseTime=0,StableTime=0,LastSample=-1,TotalMassKg=0;
+    bool ConfigureFeed(FFactoryChaosPart& Part,const FTransform& Pickup);
+    void AdvanceFeeds(double Dt);
+    void AddTransferBed(FVector From,FVector To,double WidthCm);
+    TArray<TWeakObjectPtr<UStaticMeshComponent>> TransferBeds;
+    double PreparationWallSeconds=0,TransferSeconds=0,AssemblySeconds=0;
     bool Prepare();
     AFactoryPhysicsBody* AddBody(USceneComponent* Root,const FString& Id,double Mass,FBox Bounds);
     void StepJob(FFactoryChaosJob& Job,double Dt);

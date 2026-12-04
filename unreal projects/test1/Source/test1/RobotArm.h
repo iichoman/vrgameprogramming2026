@@ -51,6 +51,10 @@ class TEST1_API ARobotArm : public AActor
 public:
 	ARobotArm();
     UPROPERTY(VisibleAnywhere, Category="Robot|Chaos") TObjectPtr<URobotChaosPhysics> ChaosPhysics;
+    FString FactoryRouteId;
+    double FactorySpeedFraction=1.;
+    bool bFollowingTaughtRoute=false;
+    int32 TaughtRouteHits=0, PlannedRouteCount=0;
     bool PrepareChaos();
     void ReleaseChaos();
 	UPROPERTY(EditAnywhere, Category="Robot|Calibration") TArray<FRobotJointSetup> Joints;

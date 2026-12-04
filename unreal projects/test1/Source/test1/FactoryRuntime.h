@@ -80,6 +80,7 @@ public:
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 
     // UI interface; edits are rejected outside Editing, including after Stop.
+    bool FixedProduction() const {return bUseAssemblyIntegration && ChaosSimulation!=nullptr;}
     bool CanEdit() const { return RunState == EFactoryRunState::Editing; }
     void SelectItem(const FString& Id);
     void SetHallSize(double LengthM, double WidthM);
@@ -122,6 +123,13 @@ public:
     bool SaveLayout(const FString& Slot = TEXT("A"));
     bool LoadLayout(const FString& Slot = TEXT("A"));
     void RestoreDefault();
+    enum class ESupplyMode : uint8 { Manual, Periodic, OnCompletion };
+    ESupplyMode SupplyMode=ESupplyMode::Manual;
+    double SupplyPeriod=120.,SupplyClock=0,NextSupply=0,PreviousExit=-1,CompletionInterval=-1;
+    int32 PendingVehicles=0,ExitedVehicles=0;
+    bool SupplyEnabled=false;
+    void RequestVehicle();
+    void TickSupply(double Dt);
     bool StartCycle();
     bool SkipToNextProcess();
     UFUNCTION() bool RunProcessEntryChecks();

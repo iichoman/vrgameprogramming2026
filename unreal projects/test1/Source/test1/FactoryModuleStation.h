@@ -42,6 +42,7 @@ struct FFactoryModuleStation
 {
     static bool UsesGlassArm(const FString& Id) {return Id.EndsWith(TEXT("Windshield"))||Id.EndsWith(TEXT("RearGlass"));}
     static const TCHAR* Group(const FString& Id) {return UsesGlassArm(Id)?TEXT("고정 유리 장착"):Id.Contains(TEXT("Seat_Front"))?TEXT("전석 조립"):TEXT("후석 조립");}
+    static TArray<FString> DefaultPorts(bool Glass);
     static bool Handles(const FString& ModuleId);
     static FTransform SupplyPose(const FString& ModuleId, const FTransform& DockedVehicleWorld,
                                  const FTransform& MountInVehicle);
@@ -70,6 +71,8 @@ private:
     FString PartId;
     FTransform DriveBase, Reference, ToolInPart, GripInPart, Supply, ReleasePose;
     FTransform ParkPose, AboveSupply, PickupStandoff;
+    TArray<FVector> RejectedSeatPads;
+    bool bBackingAwayFromPad=false;
     FVector PreviousToolPosition = FVector::ZeroVector;
     bool bReusingTool = false;
     double Elapsed = 0, Stable = 0;

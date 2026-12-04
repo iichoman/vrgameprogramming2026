@@ -49,12 +49,14 @@ void AFactoryRuntime::CancelEdit()
 void AFactoryRuntime::SelectHall(){if(!CanEdit())return;CancelEdit();SelectedId.Empty();Inspection().LooseSelection=TEXT("hall");bHallSelected=true;RefreshHighlights();OpenDetails(EFactoryDetailTab::Layout);}
 void AFactoryRuntime::BeginPlacement(const FString& Id)
 {
+    if(FixedProduction())return;
     if(!CanEdit())return;CancelEdit();EnsureRegistry();const auto* D=Registry->Find(Id);if(!D)return;if(!IsPaletteTypeAllowed(Id)){Status=TEXT("현재 모드에서 지원하지 않는 설비입니다.");return;}
     PendingTypeId=Id;bCreateZone=D->Kind==TEXT("zone");bHallSelected=false;
     Status=bCreateZone?TEXT("바닥에서 드래그하여 구역 만들기 · Esc 취소"):D->NameKo+TEXT(": 바닥을 클릭해 배치 · Esc 취소");
 }
 void AFactoryRuntime::AddRegisteredItem(const FString& Id,const FVector2D& Point)
 {
+    if(FixedProduction())return;
     if(!CanEdit()||Layout.Items.Num()>=128)return;EnsureRegistry();const auto* D=Registry->Find(Id);if(!D)return;if(!IsPaletteTypeAllowed(Id)){Status=TEXT("현재 모드에서 지원하지 않는 설비입니다.");return;}
     if(AFactoryCabinArm::IsHandler(Id) && Layout.Items.ContainsByPredicate([&](const auto& I){return I.TypeId==Id;}))
     {Status=D->NameKo+TEXT("은 이미 배치돼 있습니다. 기존 설비를 선택해 이동하세요.");return;}
@@ -163,10 +165,19 @@ void AFactoryRuntime::ViewportPointer(FVector2D Pixel,FKey Button,bool Pressed)
     if(Button!=EKeys::LeftMouseButton)return;
     if(!CanEdit()){if(Pressed){FString Id=HitPart(Pixel);if(Id.IsEmpty())Id=HitRobot(Pixel);if(Id.IsEmpty())Id=HitInspectable(Pixel);if(!Id.IsEmpty())SelectObject(Id);}return;}
     if(!Pressed){OnPointerUp();return;}
+    if(FixedProduction() && !bRobotPopup)
+    {
+        FString Id=HitRobot(Pixel);
+        if(Id.IsEmpty())Id=HitPart(Pixel);
+        if(Id.IsEmpty())Id=HitInspectable(Pixel);
+        if(!Id.IsEmpty())SelectObject(Id);
+        return;
+    }
     const FString Part=HitPart(Pixel);
     if(bRobotPopup&&!PendingTaskId.IsEmpty())
     {if(!Part.IsEmpty())ChoosePart(Part);else{Status=TEXT("운반할 실제 부품을 클릭하세요. Esc로 취소합니다.");bNeedsPanel=true;}return;}
     if(bRobotPopup&&HitTaskTarget(Pixel))return;
+    if(FixedProduction()){CloseRobotPopup();return;}
     if(!Part.IsEmpty())
     {
         SelectObject(Part);RefreshHighlights();FTransform P;PartWorld(Part,P);
