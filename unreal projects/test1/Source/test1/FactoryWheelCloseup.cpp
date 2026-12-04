@@ -8,6 +8,7 @@
 #include "Styling/SlateBrush.h"
 #include "Engine/World.h"
 #include "DrawDebugHelpers.h"
+#include "HAL/PlatformTime.h"
 
 namespace
 {
@@ -89,7 +90,7 @@ FString AFactoryRuntime::WheelCloseupStatus() const
         int32 Index=INDEX_NONE,JobStage=0;FVector Door,Hinge;FQuat Rotation;FString Stage;
         if(!ChaosSimulation||!ChaosSimulation->DoorCloseupTarget(WheelCloseupIndex,Index,Door,Hinge,Rotation,Stage,JobStage))
             return TEXT("문 근접 카메라 · 실행 후 문 조립을 추적합니다.");
-        return FString::Printf(TEXT("%s · %s문 · %s\n초점: %s"),
+        return (CloseupQuality==2?FString(TEXT("영상 일시정지 · 물리/센서는 계속 동작\n")):FString())+FString::Printf(TEXT("%s · %s문 · %s\n초점: %s"),
             WheelCloseupIndex==INDEX_NONE?TEXT("자동 추적"):TEXT("선택한 문 고정"),WheelName(Index),*Stage,*WheelCloseupFocusLabel);
     }
     if(IsValid(ChaosSimulation)&&ChaosSimulation->IsPrepared())
@@ -267,6 +268,17 @@ void AFactoryRuntime::ToggleWheelCloseup()
 
 void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
 {
+    const double Now=FPlatformTime::Seconds();
+    if(CloseupStatsWall<=0)CloseupStatsWall=Now;
+    ++CloseupStatsFrames;CloseupStatsSim+=DeltaSeconds;
+    if(Now-CloseupStatsWall>=1.)
+    {
+        const double Wall=Now-CloseupStatsWall;
+        CloseupMeasuredFps=CloseupStatsFrames/Wall;
+        CloseupMeasuredRate=CloseupStatsSim/Wall;
+        CloseupMeasuredCaptures=CloseupStatsCaptures/Wall;
+        CloseupStatsWall=Now;CloseupStatsFrames=CloseupStatsCaptures=0;CloseupStatsSim=0;
+    }
     if(bDoorOnlyPreview&&bDoorInspectionMarkers&&ChaosSimulation)
     {
         FFactoryDoorInspectionView View;
@@ -280,9 +292,10 @@ void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
     if(!bWheelCloseupVisible||!IsValid(WheelCloseupCapture)||!IsValid(TestAssemblyLine))return;
     auto* Cell=TestAssemblyLine->WheelCell.Get();
     if(!IsValid(Cell))return;
-    WheelCloseupCaptureDelay-=FMath::Max(0.f,DeltaSeconds);
-    if(WheelCloseupCaptureDelay>0)return;
-    WheelCloseupCaptureDelay=.1f;
+    if(CloseupQuality==2)return; // Keep the last image; sensing and physics continue.
+    if(WheelCloseupCaptureDelay>0&&Now<CloseupNextCaptureReal)return;
+    WheelCloseupCaptureDelay=1;
+    CloseupNextCaptureReal=Now+(CloseupQuality==0?.2:.1);
     if(bDoorOnlyPreview)
     {
         int32 Index=INDEX_NONE,JobStage=0;FVector Door,Hinge;FQuat Rotation;FString Stage;
@@ -322,7 +335,7 @@ void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
             if(Score<.90)WheelCloseupFocusLabel+=TEXT(" · 가림 있음: 수동 회전 가능");
         }
         WheelCloseupCapture->SetWorldLocationAndRotation(Camera,(WheelCloseupFocus-Camera).Rotation());
-        WheelCloseupCapture->CaptureScene();return;
+        WheelCloseupCapture->CaptureScene();++CloseupStatsCaptures;return;
     }
     int32 Index=WheelCloseupActiveIndex();
     if(Index<0||Index>=4)return;
@@ -384,5 +397,22 @@ void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
     const FVector Camera=Focus+BodyRotation.RotateVector(ManualRotation.RotateVector(DefaultOffset));
     WheelCloseupCapture->SetWorldLocationAndRotation(Camera,(Focus-Camera).Rotation());
     WheelCloseupCapture->CaptureScene();
+    ++CloseupStatsCaptures;
+}
 
+void AFactoryRuntime::SetCloseupQuality(int32 Quality)
+{
+    CloseupQuality=FMath::Clamp(Quality,0,2);
+    if(WheelCloseupTarget&&CloseupQuality!=2)
+    {
+        WheelCloseupTarget->ResizeTarget(CloseupQuality==0?320:640,CloseupQuality==0?180:360);
+    }
+    WheelCloseupCaptureDelay=0;CloseupNextCaptureReal=0;bNeedsPanel=true;
+}
+FString AFactoryRuntime::CloseupPerformanceSummary() const
+{
+    const TCHAR* Quality=CloseupQuality==0?TEXT("절약 320×180 / 최대 5회·초"):
+        CloseupQuality==1?TEXT("표준 640×360 / 최대 10회·초"):TEXT("영상 일시정지 · 마지막 화면 유지");
+    return FString::Printf(TEXT("%s\n실측 화면 %.1f FPS · 근접 촬영 %.1f회/초\n월드 시간/현실 시간 %.2f배 · 물리 계산 가속 보장값 아님"),
+        Quality,CloseupMeasuredFps,CloseupMeasuredCaptures,CloseupMeasuredRate);
 }

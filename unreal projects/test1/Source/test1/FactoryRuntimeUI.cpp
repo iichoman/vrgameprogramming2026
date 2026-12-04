@@ -552,6 +552,13 @@ void AFactoryRuntime::CreatePanel()
         ViewControls->AddSlot().Padding(2)[Button(TEXT("시점 초기화"),[this](){WheelCloseupYawDeg=WheelCloseupPitchDeg=0;WheelCloseupDistanceCm=165;WheelCloseupCaptureDelay=0;})];
         ViewControls->AddSlot().Padding(2)[Button(TEXT("창 중앙으로"),[this](){WheelCloseupWindowOffset=FVector2D::ZeroVector;})];
         Closeup->AddSlot().AutoHeight().Padding(0,3,0,0)[ViewControls];
+        auto QualityControls=SNew(SHorizontalBox);
+        QualityControls->AddSlot().FillWidth(1)[Button(TEXT("절약 촬영"),[this](){SetCloseupQuality(0);})];
+        QualityControls->AddSlot().FillWidth(1)[Button(TEXT("표준 촬영"),[this](){SetCloseupQuality(1);})];
+        QualityControls->AddSlot().FillWidth(1)[Button(TEXT("영상 일시정지"),[this](){SetCloseupQuality(2);})];
+        Closeup->AddSlot().AutoHeight()[QualityControls];
+        Closeup->AddSlot().AutoHeight()[SNew(STextBlock).Font(Small).AutoWrapText(true)
+            .Text_Lambda([this](){return FText::FromString(CloseupPerformanceSummary());})];
         }
         auto WindowControls=SNew(SHorizontalBox);
         WindowControls->AddSlot().FillWidth(1)[Button(bWheelCloseupCompact?TEXT("창 크게"):TEXT("창 작게"),[this](){bWheelCloseupCompact=!bWheelCloseupCompact;bNeedsPanel=true;})];
