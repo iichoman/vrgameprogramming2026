@@ -50,6 +50,8 @@ FString ModuleDisplayName(const FString& Id)
 }
 }
 
+UFactoryChaosSimulation::~UFactoryChaosSimulation() = default;
+
 UFactoryChaosSimulation::UFactoryChaosSimulation()
 {PrimaryComponentTick.bCanEverTick=true;PrimaryComponentTick.TickGroup=TG_PrePhysics;}
 AFactoryRuntime* UFactoryChaosSimulation::Runtime() const {return Cast<AFactoryRuntime>(GetOwner());}
@@ -160,7 +162,7 @@ void UFactoryChaosSimulation::Clear()
     for(auto& P:ResetVisuals)if(P.Key.IsValid())P.Key->SetWorldTransform(P.Value,false,nullptr,ETeleportType::TeleportPhysics);
     FrontRow.Reset();RearRow.Reset();RearSeatParts.Reset();
     FrontSeatAttachments.Reset();
-    ResetVisuals.Reset();Jobs.Reset();BodyCount=CompletedTasks=0;Clock=PhaseTime=StableTime=TotalMassKg=0;LastSample=-1;LineStage=ELineStage::DockWheels;Failure.Empty();
+    ResetVisuals.Reset();Jobs.Reset();BodyCount=CompletedTasks=0;Clock=PhaseTime=StableTime=TotalMassKg=0;LastSample=FinalInspectionAt=-1.;LineStage=ELineStage::DockWheels;Failure.Empty();
 }
 bool UFactoryChaosSimulation::Prepare()
 {
@@ -532,7 +534,9 @@ bool UFactoryChaosSimulation::Move(FFactoryChaosJob& J,const FTransform& Goal)
         const double PrecisionSpeed=(DoorInsertion?2.5:EmptyWheelRetreat?10.:5.)/FMath::Pow(2.,J.RecoveryAttempts);
         const auto& Settings=Parts.FindChecked(J.Task.PartId).Settings;
         J.Robot->FactorySpeedFraction=J.Stage==8?Settings.Return:(J.Stage==1||J.Stage==4||J.Stage==5)?Settings.Approach:Settings.Travel;
-        const bool Accepted=(J.Stage==5||J.Stage==8||J.Stage==10)?J.Robot->CommandLinearTCPWorld(Goal,PrecisionSpeed):J.Robot->CommandTCPWorld(Goal);
+        const bool DoorRelease=J.Stage==8&&J.Task.PartType==TEXT("door");
+        const bool Accepted=DoorRelease?J.Robot->CommandUnloadedRetreat(Goal,PrecisionSpeed):
+            (J.Stage==5||J.Stage==8||J.Stage==10)?J.Robot->CommandLinearTCPWorld(Goal,PrecisionSpeed):J.Robot->CommandTCPWorld(Goal);
         if(!Accepted){Fault(J.Task.Id+TEXT(" · 경로 계획 실패: ")+J.Robot->LastStatus,&J);return false;}
     }
     // A contact-limited pickup need not reach the unloaded joint target. The
@@ -788,6 +792,23 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
             const FTransform Released=J.Robot->GetTCPWorld();
             FTransform End=Released;
             End.AddToTranslation(Door?LeadIn*25.:Out*30.);
+            if(Door)
+            {
+                // Unload the pad normal to the open panel before retreating
+                // diagonally past the adjacent rack and its waiting door.
+                FVector Direction=(Mount.GetRotation()*Closed.GetRotation().Inverse()).RotateVector(Out);
+                const auto& DoorBody=*P->Rigid.Get();
+                if(DoorBody.LastContact.StartsWith(J.Robot->GetName()) &&
+                    GetWorld()->GetTimeSeconds()-DoorBody.LastContactTimeSeconds<.15)
+                {
+                    FVector Normal=DoorBody.LastContactNormalWorld.GetSafeNormal();
+                    if(Normal.Dot(Direction)<0.)Normal=-Normal;
+                    if(Normal.Dot(Direction)>.75)Direction=Normal;
+                }
+                auto PadClear=Released;
+                PadClear.AddToTranslation(2.5*Direction);
+                J.DoorPadClearanceInVehicle=PadClear.GetRelativeTransform(MeasuredVehicle);
+            }
             J.ReleasedTCPInVehicle=MeasuredVehicle.InverseTransformPosition(Released.GetLocation());
             J.WithdrawalEndInVehicle=End.GetRelativeTransform(MeasuredVehicle);
             P->bMounted=!Door;Next();
@@ -797,8 +818,9 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
     {
         if(!J.WithdrawalEndInVehicle.IsSet()||UFactoryPhysicsConstraint::Broken(P->Mount))
         {Fault(TEXT("후퇴 기준점 또는 부품 장착 연결 소실"),&J);return;}
-        Goal=J.WithdrawalEndInVehicle.GetValue()*MeasuredVehicle;
-        const FVector Start=MeasuredVehicle.TransformPosition(J.ReleasedTCPInVehicle);
+        const bool ClearingPad=J.DoorPadClearanceInVehicle.IsSet();
+        Goal=(ClearingPad?J.DoorPadClearanceInVehicle.GetValue():J.WithdrawalEndInVehicle.GetValue())*MeasuredVehicle;
+        const FVector Start=MeasuredVehicle.TransformPosition(J.PadClearanceEndInVehicle.Get(J.ReleasedTCPInVehicle));
         const FVector Direction=(Goal.GetLocation()-Start).GetSafeNormal();
         const FTransform Actual=J.Robot->GetTCPWorld();
         const FVector Remaining=Goal.GetLocation()-Actual.GetLocation();
@@ -818,7 +840,17 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
                 &&Tool->GetPhysicsAngularVelocityInRadians().Size()<=.01;
             J.Stable=Measured?J.Stable+Dt:0.;
             if(J.Stable<.2)return;
-            J.VerifiedWithdrawalCm=FVector::DotProduct(Actual.GetLocation()-Start,Direction);
+            if(ClearingPad)
+            {
+                const double PadTravel=FVector::DotProduct(Actual.GetLocation()-Start,Direction);
+                J.DoorPadClearanceInVehicle.Reset();
+                J.PadClearanceEndInVehicle=MeasuredVehicle.InverseTransformPosition(Actual.GetLocation());
+                J.bHaltedAtWithdrawalEnd=false;J.bCommanded=false;J.Elapsed=J.Stable=0.;
+                UE_LOG(LogTemp,Display,TEXT("DOOR_PAD_CLEAR task=%s travel_cm=%.3f"),*J.Task.Id,PadTravel);
+                return;
+            }
+            const FVector Released=MeasuredVehicle.TransformPosition(J.ReleasedTCPInVehicle);
+            J.VerifiedWithdrawalCm=FVector::DotProduct(Actual.GetLocation()-Released,(Goal.GetLocation()-Released).GetSafeNormal());
             UE_LOG(LogTemp,Display,TEXT("WITHDRAWAL_VERIFIED task=%s travel_cm=%.3f error_mm=%.3f"),
                 *J.Task.Id,J.VerifiedWithdrawalCm,Remaining.Size()*10.);
             if(Door){J.Stage=11;J.Elapsed=J.Stable=0;J.bCommanded=false;}
@@ -924,6 +956,7 @@ void UFactoryChaosSimulation::TickComponent(float Dt,ELevelTick Type,FActorCompo
         }
         else if((StableTime+=Dt)>=.5)
         {
+            FinalInspectionAt=Clock;
             FTransform Exit=DoorStation;Exit.AddToTranslation(RailAxis*300.);
             TransferTo(Exit,ELineStage::Outfeed);
         }
@@ -939,7 +972,17 @@ void UFactoryChaosSimulation::TickComponent(float Dt,ELevelTick Type,FActorCompo
             R->CompletionInterval=R->PreviousExit>=0?R->SupplyClock-R->PreviousExit:-1.;
             R->PreviousExit=R->SupplyClock;++R->ExitedVehicles;
             bRunning=false;R->RunState=EFactoryRunState::Complete;R->LastCycleSeconds=R->SimulationSeconds;
+            if(R->RecentOutfeeds.Num()==2)R->RecentOutfeeds.RemoveAt(0);
+            R->RecentOutfeeds.Add(FString::Printf(TEXT("%d호차 %s · %d/%d · %.1f초"),
+                R->ExitedVehicles,*ProductId.ToString(EGuidFormats::Digits).Left(8),CompletedTasks,OperationCount(),R->LastCycleSeconds));
             WriteProductResult(true);
+            if(FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosCycleTest")) && FParse::Param(FCommandLine::Get(),TEXT("FactoryTwoProducts")))
+            {
+                // Record at the physical exit before supply can begin the next
+                // product on the next runtime tick. Exercise automatic supply.
+                TestValues.Add(TEXT("outfeed/")+ProductId.ToString(EGuidFormats::Digits),R->ExitedVehicles);
+                if(R->ExitedVehicles==1)TestValues.Add(TEXT("first_exit"),R->SupplyClock);
+            }
             if(R->SupplyEnabled&&R->SupplyMode==AFactoryRuntime::ESupplyMode::OnCompletion)R->RequestVehicle();
         }
         else if(PhaseTime>90.)
@@ -1086,7 +1129,7 @@ FString UFactoryChaosSimulation::Summary() const
     if(!Failure.IsEmpty())Out+=Failure+TEXT("\n");
     const TCHAR* Phases[]={TEXT("휠 공정 반입"),TEXT("휠 장착"),TEXT("실내 공정 이송"),TEXT("시트·유리 장착"),TEXT("도어 공정 이송"),TEXT("도어 장착"),TEXT("최종 유지 검사"),TEXT("완성차 반출")};
     Out+=FString::Printf(TEXT("차체 %s · %s\n"),*ProductId.ToString(EGuidFormats::Digits).Left(8),Phases[static_cast<uint8>(LineStage)]);
-    for(const FString Name:{FString(TEXT("후석 조립")),FString(TEXT("전석 조립")),FString(TEXT("고정 유리 장착"))})
+    for(const FString Name:{FString(TEXT("전석 조립")),FString(TEXT("후석 조립")),FString(TEXT("고정 유리 장착"))})
     {
         const double* StartTime=GroupStart.Find(Name);
         if(!StartTime){Out+=Name+TEXT(" · 대기\n");continue;}

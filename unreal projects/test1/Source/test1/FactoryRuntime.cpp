@@ -342,11 +342,14 @@ void AFactoryRuntime::Tick(float Dt)
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryInspectionAutoTest"))&&!bUIProbeDone&&GetWorld()->GetTimeSeconds()>.8)
     {bUIProbeDone=true;const bool Ok=RunInspectionChecks();FPlatformMisc::RequestExitWithStatus(false,Ok?0:1);return;}
     if(FixedProduction())TickSupply(Dt);
-    EditorTick();
-    if(bUseAssemblyIntegration && IsValid(TestAssemblyLine)){if(!ChaosSimulation||!ChaosSimulation->IsPrepared())TestAssemblyLine->DrawSensorVisualization();}
-    else if(WheelProcess)WheelProcess->DrawFeatureVisualization();
     if(GetWorld()->GetTimeSeconds()>=Inspection().NextRefresh){RefreshInspection();Inspection().NextRefresh=GetWorld()->GetTimeSeconds()+.1;}
-    UpdateObjectHighlights();
+    if(FApp::CanEverRender())
+    {
+        EditorTick();
+        if(bUseAssemblyIntegration && IsValid(TestAssemblyLine)){if(!ChaosSimulation||!ChaosSimulation->IsPrepared())TestAssemblyLine->DrawSensorVisualization();}
+        else if(WheelProcess)WheelProcess->DrawFeatureVisualization();
+        UpdateObjectHighlights();
+    }
     /* Legacy input replaced by the Slate viewport surface.
     if(bDragging && CanEdit())
     {
@@ -569,12 +572,18 @@ bool AFactoryRuntime::ValidateRun(FString& Error) const
         {Error=TEXT("설비 바닥 영역 겹침: ")+Layout.Items[A].DisplayName()+TEXT(" / ")+Layout.Items[B].DisplayName();return false;}
     return WheelProcess&&WheelProcess->Validate(Error);
 }
-void AFactoryRuntime::RequestVehicle()
+void AFactoryRuntime::RequestVehicle(int32 Count)
 {
-    if(!FixedProduction()||RunState==EFactoryRunState::Fault||RunState==EFactoryRunState::Stopped)return;
+    if(!FixedProduction()||Count<=0||RunState==EFactoryRunState::Fault||RunState==EFactoryRunState::Stopped)return;
     if(!SupplyEnabled){SupplyEnabled=true;NextSupply=SupplyClock+SupplyPeriod;}
-    if(PendingVehicles<1024)++PendingVehicles;
+    PendingVehicles+=FMath::Min(Count,1024-PendingVehicles);
     bNeedsPanel=true;
+}
+void AFactoryRuntime::StartTwoVehicleBatch()
+{
+    if(!FixedProduction() || PendingVehicles || (!CanEdit() && RunState!=EFactoryRunState::Complete))return;
+    SupplyMode=ESupplyMode::Manual;
+    RequestVehicle(2);
 }
 void AFactoryRuntime::TickSupply(double Dt)
 {
@@ -597,7 +606,7 @@ bool AFactoryRuntime::SkipToNextProcess()
 {
     return bUseAssemblyIntegration&&AssemblyProcess&&AssemblyProcess->SkipToNextProcess();
 }
-void AFactoryRuntime::ResetCycle(){SupplyEnabled=false;PendingVehicles=0;ExitedVehicles=0;SupplyClock=0.;NextSupply=SupplyPeriod;PreviousExit=CompletionInterval=-1.;if(bUseAssemblyIntegration)AssemblyProcess->Reset();else if(WheelProcess)WheelProcess->Reset();if(InspectionState){InspectionState->Sensors.Empty();InspectionState->NextRefresh=0;InspectionState->StartError.Empty();InspectionState->InteractionIssue.Reset();}bNeedsPanel=true;}
+void AFactoryRuntime::ResetCycle(){SupplyEnabled=false;PendingVehicles=0;ExitedVehicles=0;RecentOutfeeds.Reset();SupplyClock=0.;NextSupply=SupplyPeriod;PreviousExit=CompletionInterval=-1.;if(bUseAssemblyIntegration)AssemblyProcess->Reset();else if(WheelProcess)WheelProcess->Reset();if(InspectionState){InspectionState->Sensors.Empty();InspectionState->NextRefresh=0;InspectionState->StartError.Empty();InspectionState->InteractionIssue.Reset();}bNeedsPanel=true;}
 void AFactoryRuntime::StepSimulation(double Dt){if(bUseAssemblyIntegration){Status=TEXT("Chaos 시간은 월드 물리 틱에서 진행합니다. 동기 StepSimulation 반복은 지원하지 않습니다.");return;}if(WheelProcess)WheelProcess->Step(Dt);}
 FString AFactoryRuntime::StateText() const
 {
@@ -611,7 +620,7 @@ FString AFactoryRuntime::StateText() const
 }
 FString AFactoryRuntime::BindingText() const
 {
-    if(bUseAssemblyIntegration){FString Text=TEXT("차체 반입 → 휠 4개 → 후석 조립 → 전석 조립 → 고정 유리 → 도어 4개 → 최종 검사\n");
+    if(bUseAssemblyIntegration){FString Text=TEXT("차체 반입 → 휠 4개 → 앞좌석 2개 → 후석 부품 5개 → 고정 유리 2개 → 도어 4개 → 최종 검사·반출\n");
         for(const auto& T:Layout.Tasks){const auto* S=FactoryTasks::Find(T.Id);const auto* I=Layout.Find(T.RobotId);
             Text+=(S?S->Label:T.Id)+TEXT(": ")+(I?I->NameKo:TEXT("미할당"))+TEXT("\n");}return Text;}
     auto Name=[&](const FString& Id){auto* I=Layout.Find(Id);return I?I->NameKo:TEXT("미지정");};

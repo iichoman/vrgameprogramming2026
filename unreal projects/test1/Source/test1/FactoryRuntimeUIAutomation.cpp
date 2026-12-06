@@ -3,6 +3,8 @@
 #include "Framework/Application/SlateApplication.h"
 #include "Layout/WidgetPath.h"
 #include "Widgets/SWindow.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Text/STextBlock.h"
 #include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
 #include "Dom/JsonObject.h"
@@ -21,7 +23,9 @@ bool AFactoryRuntime::RunUIChecks()
     auto IsSurface=[&](FVector2D Local){return App.LocateWindowUnderMouse(Absolute(Local),{Window.ToSharedRef()}).ContainsWidget(ViewportSurface.Get());};
     Check(TEXT("viewport_surface_receives_empty_canvas_hits"),IsSurface({Size.X*.65,Size.Y*.4}));
     Check(TEXT("toolbar_blocks_background_hit"),!IsSurface({50,50}));
-    Check(TEXT("bottom_palette_blocks_background_hit"),!IsSurface({Size.X*.6,Size.Y-40}));
+    const bool BottomIsViewport=IsSurface({Size.X*.6,Size.Y-40});
+    if(FixedProduction())Check(TEXT("fixed_layout_leaves_bottom_viewport_active"),BottomIsViewport);
+    else Check(TEXT("bottom_palette_blocks_background_hit"),!BottomIsViewport);
     auto Mouse=[&](FVector2D From,FVector2D To,FKey Button)
     {
         const FVector2D A=Absolute(From),B=Absolute(To);const TSet<FKey> Held={Button};
@@ -64,6 +68,49 @@ bool AFactoryRuntime::RunUIChecks()
     if(TextInput){App.SetKeyboardFocus(TextInput.ToSharedRef(),EFocusCause::SetDirectly);App.ProcessKeyDownEvent(FKeyEvent(EKeys::Z,Ctrl,0,false,0,0));}
     Check(TEXT("text_input_ctrl_z_does_not_undo_layout"),TextInput.IsValid()&&Layout.ToJson()==BeforeText);
     UndoEdit();bSnap=true;SelectedId.Empty();History.Clear();SavedSnapshot=Layout.ToJson();RefreshDirty();
+#if !UE_BUILD_SHIPPING
+    if(FixedProduction())
+    {
+        auto Click=[this](const FString& Caption)
+        {
+            TFunction<TSharedPtr<SButton>(TSharedRef<SWidget>)> Find;
+            Find=[&](TSharedRef<SWidget> Widget)->TSharedPtr<SButton>
+            {
+                if(Widget->GetTypeAsString()==TEXT("SButton"))
+                {
+                    auto Button=StaticCastSharedRef<SButton>(Widget);
+                    auto Content=Button->GetContent();
+                    if(Content->GetTypeAsString()==TEXT("STextBlock") &&
+                        StaticCastSharedRef<STextBlock>(Content)->GetText().ToString()==Caption)return Button;
+                }
+                auto* Children=Widget->GetChildren();
+                for(int32 I=0;Children && I<Children->Num();++I)if(auto Found=Find(Children->GetChildAt(I)))return Found;
+                return nullptr;
+            };
+            auto Button=Find(Panel.ToSharedRef());
+            if(!Button || !Button->IsEnabled())return false;
+            Button->SimulateClick();
+            CreatePanel();
+            return true;
+        };
+        const auto* Seat=Layout.Items.FindByPredicate([](const auto& I){return I.TypeId==TEXT("seat_robot");});
+        const FString Id=Seat?Seat->Id:FString();
+        const bool Listed=Click(TEXT("로봇 편집")) && Inspection().Tab==EFactoryDetailTab::Robots;
+        Check(TEXT("production_robot_list_opens_seat_inspector"),Listed && Seat && Click(ObjectName(Id)) &&
+            SelectedId==Id && Inspection().Tab==EFactoryDetailTab::Selection);
+        const auto Before=Layout.ToJson();
+        const bool Connected=Seat && Seat->Robot.SensorsConnected;
+        const bool Changed=Click(Connected?TEXT("센서 연결됨 · 분리"):TEXT("센서 분리됨 · 연결"));
+        const bool Applied=Changed && Layout.Find(Id) && Layout.Find(Id)->Robot.SensorsConnected!=Connected;
+        if(Applied)UndoEdit();
+        Check(TEXT("robot_edit_is_applied_and_undoable"),Applied && Layout.ToJson()==Before);
+        const bool Queued=Click(TEXT("2대 연속 생산"));
+        const bool TwoQueued=Queued && SupplyEnabled && PendingVehicles==2 && SupplyMode==ESupplyMode::Manual;
+        Click(TEXT("2대 연속 생산"));
+        Check(TEXT("two_vehicle_button_queues_exactly_two"),TwoQueued && PendingVehicles==2);
+        ResetCycle();
+    }
+#endif
     auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),Pass);Report->SetArrayField(TEXT("checks"),Checks);
     Report->SetStringField(TEXT("scope"),TEXT("Synthetic Slate events and real rendered widget hit paths. No external mouse/OS input injection."));
     FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));

@@ -6,6 +6,29 @@
 // These regions select collision resolution only. No component is displaced.
 namespace FactoryRearSeatFit
 {
+    inline bool CushionPocket(const FBox& Bounds)
+    {
+        // Original FE surfaces first intersect after a 2 mm vertical lift
+        // along the rear upholstery lip and both side-bracket returns.
+        static const FBox Pocket(FVector(-343.,-69.,40.),FVector(-322.,69.,55.));
+        return Pocket.Intersect(Bounds);
+    }
+
+    inline bool BackrestCentreSeam(const FBox& Bounds)
+    {
+        // Contact at car-local (-118.34,-9.60,101.07) cm on the upper
+        // inboard edge of the installed left backrest. Keep both mating
+        // surfaces throughout the height of the seam in source coordinates.
+        static const FBox Seam(FVector(-378.,-17.,49.),FVector(-330.,-3.,110.));
+        return Seam.Intersect(Bounds);
+    }
+
+    inline bool RightBolsterSeam(const FBox& Bounds)
+    {
+        static const FBox Seam(FVector(-354.,48.,56.),FVector(-332.,59.,76.));
+        return Seam.Intersect(Bounds);
+    }
+
     inline bool UsesBackrestPort(const FString& Name)
     {
         return Name.StartsWith(TEXT("SM_Seat_Rear_Back_")) ||

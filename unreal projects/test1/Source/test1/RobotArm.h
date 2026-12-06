@@ -75,6 +75,7 @@ public:
     /** Accepts a queued fixed-orientation straight move; no tilt/detour fallback. */
     bool CommandLinearTCPWorld(const FTransform& TargetWorld);
     bool CommandLinearTCPWorld(const FTransform& TargetWorld,double PeakSpeedCmPerSecond);
+    bool CommandUnloadedRetreat(const FTransform& TargetWorld,double PeakSpeedCmPerSecond);
     bool IsMotionPlanning() const { return PendingMotion.IsValid()||(SegmentDuration>0&&!bMotionBlocked&&!MotionScene.IsGeometryReady()); }
     virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	/** Geometry context supplied by the task; touching a part is not a quality verdict. */

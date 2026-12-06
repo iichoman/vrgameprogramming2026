@@ -127,8 +127,10 @@ public:
     ESupplyMode SupplyMode=ESupplyMode::Manual;
     double SupplyPeriod=120.,SupplyClock=0,NextSupply=0,PreviousExit=-1,CompletionInterval=-1;
     int32 PendingVehicles=0,ExitedVehicles=0;
+    TArray<FString> RecentOutfeeds;
     bool SupplyEnabled=false;
-    void RequestVehicle();
+    void RequestVehicle(int32 Count=1);
+    void StartTwoVehicleBatch();
     void TickSupply(double Dt);
     bool StartCycle();
     bool SkipToNextProcess();

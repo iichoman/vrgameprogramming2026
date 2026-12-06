@@ -43,6 +43,27 @@ bool ARobotArm::QueueTCPMotion(const FTransform& World,bool bLinear)
     LastStatus=bLinear?TEXT("자세 유지 직선 경로 계산 중"):TEXT("현재 자세 기준 이동 경로 계산 중");
     return true; // Request accepted; IsAtJointTarget stays false until execution settles.
 }
+bool ARobotArm::CommandUnloadedRetreat(const FTransform& World,double PeakSpeedCmPerSecond)
+{
+    if(!ChaosPhysics || !ChaosPhysics->Active())return CommandLinearTCPWorld(World,PeakSpeedCmPerSecond);
+    const FTransform Actual=GetTCPWorld();
+    if(Actual.GetRotation().AngularDistance(World.GetRotation())>FMath::DegreesToRadians(.5))
+    {LastStatus=TEXT("빈 공구가 해제 시점의 자세에서 0.5도 이상 벗어났습니다.");return false;}
+    TArray<double> MeasuredAngles,Velocity;
+    ChaosPhysics->ReadState(MeasuredAngles,Velocity);
+    FTransform Nominal;
+    if(!FRobotKinematics::ForwardKinematics(Definitions,MeasuredAngles,ToolInLastJointCm,Nominal))return false;
+    Nominal=Nominal*GetActorTransform();
+    // Measure unloaded flange deflection at release. IK receives a translated
+    // stroke on its joint manifold, and the watchdog observes the physical stroke.
+    const FTransform SensorInFK=Actual.GetRelativeTransform(Nominal);
+    if(SensorInFK.GetTranslation().Size()>1. || SensorInFK.GetRotation().AngularDistance(FQuat::Identity)>FMath::DegreesToRadians(2.))
+    {LastStatus=TEXT("무부하 TCP 실측과 관절 모델의 편차가 보정 범위를 벗어났습니다.");return false;}
+    if(!CommandLinearTCPWorld(SensorInFK.Inverse()*World,PeakSpeedCmPerSecond))return false;
+    PendingMotion->MeasuredFrom=Actual;
+    PendingMotion->MeasuredGoal=World;
+    return true;
+}
 bool ARobotArm::CommandTCPWorld(const FTransform& World){return QueueTCPMotion(World,false);}
 bool ARobotArm::CommandLinearTCPWorld(const FTransform& World){return QueueTCPMotion(World,true);}
 bool ARobotArm::CommandLinearTCPWorld(const FTransform& World,double PeakSpeedCmPerSecond)
@@ -75,6 +96,12 @@ bool ARobotArm::AdvanceMotionPlanning()
     auto Install=[&]()
     {
         ActiveTrajectory=MoveTemp(R.Trial);
+        if(R.MeasuredGoal.IsSet())
+        {
+            ActiveTrajectory.bMeasuredRetreat=true;
+            ActiveTrajectory.StartTCP=R.MeasuredFrom.GetValue();
+            ActiveTrajectory.GoalTCP=R.MeasuredGoal.GetValue();
+        }
         ActiveTrajectory.Duration/=FMath::Clamp(FactorySpeedFraction,.1,1.);
         MotionPath=ActiveTrajectory.Samples;
         Targets=MotionPath.Last();SegmentStart=Angles;SegmentElapsed=0;SegmentDuration=ActiveTrajectory.Duration;

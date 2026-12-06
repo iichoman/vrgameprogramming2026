@@ -117,7 +117,9 @@ namespace
     // Each block is one exact hull vertex cloud. Independent compression caps
     // peak staging memory and allows malformed/truncated cache files to be
     // rejected before submitting any geometry to the solver.
-    constexpr int32 MaxCacheHulls=32000;
+    // Local seat/floor interface refinement puts the Camry shell above
+    // 34,000 sections. The independent raw-byte and per-hull limits remain.
+    constexpr int32 MaxCacheHulls=65536;
     constexpr int32 MaxHullVertices=2000000;
     constexpr int64 MaxRawBytes=512ll*1024*1024;
 
@@ -655,7 +657,7 @@ bool UFactoryCollisionShape::UseComponentHulls(USceneComponent* Visual,const FBo
     ConvexHulls=MoveTemp(Hulls);return CookGeometry(Key,true);
 }
 
-bool UFactoryCollisionShape::UseSurfaceSections(USceneComponent* Visual,const FBox& LocalBounds,double BaseCell,bool SplitX,double HalfThickness,const TArray<USceneComponent*>* SourceRoots,EFactorySurfaceProfile Profile,const TArray<USceneComponent*>* ReferenceRoots)
+bool UFactoryCollisionShape::UseSurfaceSections(USceneComponent* Visual,const FBox& LocalBounds,double BaseCell,bool SplitX,double HalfThickness,const TArray<USceneComponent*>* SourceRoots,EFactorySurfaceProfile Profile,const TArray<USceneComponent*>* ReferenceRoots,const FBox& CushionInterface)
 {
     if(!Visual||!LocalBounds.IsValid||!FMath::IsFinite(BaseCell)||BaseCell<=0||!FMath::IsFinite(HalfThickness)||HalfThickness<=0)return false;
     // A wrapped bumper / running gear is concave. Clip triangles into spatial
@@ -738,6 +740,22 @@ bool UFactoryCollisionShape::UseSurfaceSections(USceneComponent* Visual,const FB
     if(DoorFit&&!Key.IsEmpty())Key=FMD5::HashAnsiString(*(Key+TEXT("/camry-door-clearance-v1")));
     const ERailFit RailFit=FrontRailFit(Key);
     if(RailFit!=ERailFit::None)Key=FMD5::HashAnsiString(*(Key+TEXT("/camry-front-seat-rails-v1")));
+    if(!Key.IsEmpty()&&CushionInterface.IsValid)
+        Key=FMD5::HashAnsiString(*(Key+TEXT("/rear-cushion-interface-v3/")+CushionInterface.ToString()));
+    if(!Key.IsEmpty()&&SeatProfile&&CushionInterface.IsValid)
+        Key=FMD5::HashAnsiString(*(Key+TEXT("/bolster-cushion-facets-v1")));
+    const bool HasCushionPocket=Meshes.ContainsByPredicate([](const UStaticMeshComponent* M)
+    {
+        const FString N=M->GetStaticMesh()->GetName();
+        return N.StartsWith(TEXT("SM_Seat_Rear_"))&&!N.StartsWith(TEXT("SM_Seat_Rear_Fixtures"));
+    });
+    if(!Key.IsEmpty()&&HasCushionPocket)Key=FMD5::HashAnsiString(*(Key+TEXT("/source-cushion-pocket-v1")));
+    if(!Key.IsEmpty()&&Meshes.ContainsByPredicate([](const UStaticMeshComponent* M)
+        {return M->GetStaticMesh()->GetName().StartsWith(TEXT("SM_Seat_Rear_Back_"));}))
+        Key=FMD5::HashAnsiString(*(Key+TEXT("/centre-backrest-seam-v1")));
+    if(!Key.IsEmpty()&&Meshes.ContainsByPredicate([](const UStaticMeshComponent* M)
+        {const auto N=M->GetStaticMesh()->GetName();return N.StartsWith(TEXT("SM_Seat_Rear_Back_R"))||N.StartsWith(TEXT("SM_Seat_Rear_Bolster_R"));}))
+        Key=FMD5::HashAnsiString(*(Key+TEXT("/outboard-backrest-seam-v1")));
     if(DoorFit||BackrestFit||SeatProfile||Profile==EFactorySurfaceProfile::TrunkGlazingReturn||SourceRoots||RailFit!=ERailFit::None)
     {
         const auto* ModuleOwner=Cast<AVehicleProcessModule>(Visual->GetOwner());
@@ -760,14 +778,14 @@ bool UFactoryCollisionShape::UseSurfaceSections(USceneComponent* Visual,const FB
     if(!CollectCarrierSeatCells(BolsterMetal,Visual,LocalBounds.Min,CarrierCoarse,CarrierAperture))return false;
     const bool MeasuredShelf=!BolsterMetal.IsEmpty()&&(MeasuredCamry||MatchesRearShelfSources(Meshes,Visual,LocalBounds.Min));
     const FVector Center=LocalBounds.GetCenter(),Extent=LocalBounds.GetExtent();
-    double SkinCenterOffset=0.;
+    double SkinCenterOffset=0.,FacetSkin=HalfThickness;
     auto AddPolygon=[&](const FIntVector& Address,const FPolygon& Polygon,const FVector& Normal)
     {
         if(Polygon.Num()<3)return;
         auto& Points=Sections.FindOrAdd(Address);
         for(FVector P:Polygon)for(double Sign:{-1.,1.})
         {
-            const FVector V=P-Center+Normal*(Sign*HalfThickness+SkinCenterOffset);
+            const FVector V=P-Center+Normal*(Sign*FacetSkin+SkinCenterOffset);
             Points.FindOrAdd(FIntVector(FMath::RoundToInt(V.X*1000),FMath::RoundToInt(V.Y*1000),FMath::RoundToInt(V.Z*1000)))=V;
         }
     };
@@ -812,8 +830,11 @@ bool UFactoryCollisionShape::UseSurfaceSections(USceneComponent* Visual,const FB
         const bool BackrestMesh=FactoryRearSeatFit::UsesBackrestPort(AssetName);
         const bool LeftBackrestMesh=FactoryRearSeatFit::UsesLeftBackrestFit(AssetName);
         const bool LeftFoam=AssetName==TEXT("SM_Seat_Rear_Back_L_Seat");
+        const bool PocketMesh=HasCushionPocket&&AssetName.StartsWith(TEXT("SM_Seat_Rear_"))&&
+            !AssetName.StartsWith(TEXT("SM_Seat_Rear_Fixtures"));
+        const bool PocketFoam=PocketMesh&&AssetName.EndsWith(TEXT("_Seat"));
         double FoamInwardOffset=0.;
-        if(LeftFoam||FactoryRearSeatFit::ClosedFoamAtRightSeam(AssetName))
+        if(PocketFoam||LeftFoam||FactoryRearSeatFit::ClosedFoamAtRightSeam(AssetName))
         {
             // A closed, volumetric foam part has its physical boundary at its
             // exterior surface. Determine winding after the import transform.
@@ -836,6 +857,22 @@ bool UFactoryCollisionShape::UseSurfaceSections(USceneComponent* Visual,const FB
             const FVector Normal=FVector::CrossProduct(Triangle[1]-Triangle[0],Triangle[2]-Triangle[0]).GetSafeNormal();if(Normal.IsNearlyZero())continue;
             bool BackrestPort=false;
             SkinCenterOffset=0.;
+            FacetSkin=HalfThickness;
+            if(PocketMesh)
+            {
+                FBox SourceFacet(ForceInit);
+                for(int K=0;K<3;++K)SourceFacet+=FVector(Positions.VertexPosition(Indices[T+K]));
+                if(FactoryRearSeatFit::CushionPocket(SourceFacet) ||
+                    (AssetName.StartsWith(TEXT("SM_Seat_Rear_Back_"))&&FactoryRearSeatFit::BackrestCentreSeam(SourceFacet)) ||
+                    ((AssetName.StartsWith(TEXT("SM_Seat_Rear_Back_R"))||AssetName.StartsWith(TEXT("SM_Seat_Rear_Bolster_R")))&&
+                        FactoryRearSeatFit::RightBolsterSeam(SourceFacet)))
+                {
+                    FacetSkin=FMath::Min(HalfThickness,.01);
+                    if(PocketFoam)SkinCenterOffset=FMath::Sign(FoamInwardOffset)*FacetSkin;
+                    AddPolygon(FIntVector(-4096-MeshIndex,T,0),Triangle,Normal);
+                    continue;
+                }
+            }
             if(BackrestMesh)
             {
                 FBox AssetBox(ForceInit);
@@ -900,18 +937,42 @@ bool UFactoryCollisionShape::UseSurfaceSections(USceneComponent* Visual,const FB
             const bool DeckReturn=Profile==EFactorySurfaceProfile::TrunkGlazingReturn&&
                 TriangleBounds.Max.X>=Center.X+Extent.X/3.&&TriangleBounds.Max.Z>=Center.Z+.55*Extent.Z;
             const double ExistingCell=SeatPort||Hinge?1.25:BackrestPort||BolsterHardware?4.:DeckReturn?10.:Flange?FlangeCellCm:WheelHub?4.:Aperture?9.:BaseCell;
-            const double Cell=DoorTier?FMath::Min(ExistingCell,DoorTier==2?1.:4.):ExistingCell;
+            const bool CushionPatch=!BolsterHardware&&CushionInterface.IsValid&&CushionInterface.Intersect(TriangleBounds);
+            const double FeatureCell=DoorTier?FMath::Min(ExistingCell,DoorTier==2?1.:4.):ExistingCell;
+            const double Cell=CushionPatch?FMath::Min(FeatureCell,2.):FeatureCell;
             // Keep the folded return and the exterior sheet in different hulls.
             const FVector AbsNormal=Normal.GetAbs();
             const int32 FoldAxis=AbsNormal.X>AbsNormal.Y&&AbsNormal.X>AbsNormal.Z?0:AbsNormal.Y>AbsNormal.Z?1:2;
             // Partition folded brackets by their face orientation as well as
             // individual material mesh. Fine cells alone may still bridge a
             // curved hem to a neighbouring plate or to upholstery.
-            const int32 Group=DoorTier?FactoryDoorSurfaceFit::Group(MeshIndex,FoldAxis,Normal[FoldAxis],Cell):
+            // Opposing folds and neighbouring materials must not form a single
+            // solid across the shell, cushion base or tank mating surfaces.
+            const int32 Group=CushionPatch?6200+6*MeshIndex+2*FoldAxis+(Normal[FoldAxis]>0?1:0):
+                DoorTier?FactoryDoorSurfaceFit::Group(MeshIndex,FoldAxis,Normal[FoldAxis],Cell):
                 BackrestPort?4096+6*MeshIndex+2*FoldAxis+(Normal[FoldAxis]>0?1:0):
                 Hinge?1024+3*MeshIndex+FoldAxis:SeatPort?5+3*MeshIndex+FoldAxis:
                 BolsterHardware?512+3*MeshIndex+FoldAxis:DeckReturn?1+2*FoldAxis+(Normal[FoldAxis]>0?1:0):
                 Flange?2+FoldAxis:(Aperture||WheelHub)?1:0;
+            if(CushionPatch)
+            {
+                // Preserve whole FE facets. Intersecting a thin sheet with
+                // three grid planes creates slivers below Chaos cook precision.
+                // Two 0.2 mm numerical skins exceed the audited 0.30 mm
+                // hard-surface gap. Use the 0.1 mm interface skin used on glass.
+                FacetSkin=FMath::Min(HalfThickness,.01);
+                // At the narrow upholstery seam an 8 cm lump can span the
+                // bolster's concavity. Cook each original triangle separately.
+                if(SeatProfile)
+                {
+                    AddPolygon(FIntVector(-4096-MeshIndex,T,0),Triangle,Normal);
+                    continue;
+                }
+                const FVector Grid=(TriangleBounds.GetCenter()-LocalBounds.Min)/Cell;
+                AddPolygon(FIntVector(Group*100000+FMath::FloorToInt(Grid.X),
+                    FMath::FloorToInt(Grid.Y),FMath::FloorToInt(Grid.Z)),Triangle,Normal);
+                continue;
+            }
             const int Y0=FMath::FloorToInt((TriangleBounds.Min.Y-LocalBounds.Min.Y)/Cell),Y1=FMath::FloorToInt((TriangleBounds.Max.Y-LocalBounds.Min.Y)/Cell);
             const int Z0=FMath::FloorToInt((TriangleBounds.Min.Z-LocalBounds.Min.Z)/Cell),Z1=FMath::FloorToInt((TriangleBounds.Max.Z-LocalBounds.Min.Z)/Cell);
             const int X0=SplitX?FMath::FloorToInt((TriangleBounds.Min.X-LocalBounds.Min.X)/Cell):0;

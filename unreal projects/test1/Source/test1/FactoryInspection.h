@@ -4,7 +4,7 @@
 #include "Materials/MaterialInterface.h"
 #include "Components/StaticMeshComponent.h"
 
-enum class EFactoryDetailTab : uint8 { Selection, Problems, Process, Sensors, Results, Demo, Layout };
+enum class EFactoryDetailTab : uint8 { Selection, Problems, Process, Sensors, Results, Demo, Layout, Robots };
 enum class EFactoryIssueLevel : uint8 { Warning, Error };
 enum class EFactorySampleState : uint8 { Disconnected, Valid, Invalid, Stale };
 

@@ -33,6 +33,7 @@ struct FFactoryChaosPart
     FFactoryRobotSettings Settings;
     double EmptyToolTravelCm = 0.;
     double ContactPlanWallSeconds = 0.;
+    bool bUsedSeatRoute=false;
     TArray<FFactorySeatMountPoint> RowDatums;
     FVector FeedGoal=FVector::ZeroVector,FeedAxis=FVector::ForwardVector;
     double FeedIntegral=0.;
@@ -57,6 +58,8 @@ struct FFactoryChaosJob
     FTransform RecoveryTarget;
     FVector ReleasedTCPInVehicle=FVector::ZeroVector;
     TOptional<FTransform> WithdrawalEndInVehicle;
+    TOptional<FTransform> DoorPadClearanceInVehicle;
+    TOptional<FVector> PadClearanceEndInVehicle;
     double VerifiedWithdrawalCm=0.;
     bool bHaltedAtWithdrawalEnd=false;
 };
@@ -68,12 +71,14 @@ class TEST1_API UFactoryChaosSimulation : public UActorComponent
     GENERATED_BODY()
 public:
     UFactoryChaosSimulation();
+    virtual ~UFactoryChaosSimulation() override;
     bool Start();
     void Stop();
     void Clear();
     bool IsPrepared() const {return Vehicle.IsValid();}
     FString Summary() const;
     FString ActiveProcessName() const;
+    int32 OperationCount() const { return Jobs.Num()+ModuleSequence.Num(); }
     void PublishInspection();
     bool PartPose(const FString& Id,FTransform& Pose) const;
     UPROPERTY(EditAnywhere,Category="Chaos|Transport",meta=(Units="kg")) double ChassisMassKg=600;
@@ -104,7 +109,7 @@ public:
     void TickDoorCheck(double Dt);
     bool TickCycleCheck();
 private:
-    bool PrepareDoorTestInput();
+    bool InstallStationTestFixture(const TArray<FString>& Modules);
     AFactoryRuntime* Runtime() const;
     TArray<TWeakObjectPtr<AFactoryPhysicsBody>> Bodies;
     TArray<TWeakObjectPtr<AFactoryPhysicsBody>> InstalledBodies;
@@ -145,7 +150,7 @@ private:
     bool InspectProduct(FString& Detail) const;
     void WriteProductResult(bool Passed) const;
     static void RecordPhysicsSettings(FJsonObject& Report);
-    int32 OperationCount() const { return Jobs.Num()+ModuleSequence.Num(); }
+    void RecordRetainedPose(FJsonObject& Row,const FFactoryChaosPart& Part) const;
     FTransform MeasuredVehicle,MeasuredCarriage;
     FVector MeasuredCarriageVelocity=FVector::ZeroVector;
     FVector CarriageTarget;
@@ -157,6 +162,7 @@ private:
     void AddTransferBed(FVector From,FVector To,double WidthCm);
     TArray<TWeakObjectPtr<UStaticMeshComponent>> TransferBeds;
     double PreparationWallSeconds=0,TransferSeconds=0,AssemblySeconds=0;
+    double FinalInspectionAt=-1.;
     bool Prepare();
     AFactoryPhysicsBody* AddBody(USceneComponent* Root,const FString& Id,double Mass,FBox Bounds);
     void StepJob(FFactoryChaosJob& Job,double Dt);

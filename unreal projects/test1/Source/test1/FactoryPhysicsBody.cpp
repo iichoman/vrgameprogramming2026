@@ -123,7 +123,26 @@ bool AFactoryPhysicsBody::Configure(USceneComponent* Root,const FString& Id,doub
         if(Module&&!Seat&&!Glass)Body->SetUseCCD(false);
         auto* Shape=CastChecked<UFactoryCollisionShape>(Body);
         const double SkinCm=Wheel||Door||Glass||Axle||Id.Contains(TEXT("ExhaustSystem"))?.01:.02;
-        if(!Shape->UseSurfaceSections(Root,Bounds,CellCm,true,SkinCm,Shell?&ShellRoots:nullptr,Profile,ReferenceRoots.IsEmpty()?nullptr:&ReferenceRoots))
+        FBox CushionInterface(ForceInit);
+        if(Id==TEXT("module:Seat_Rear_Cushion"))CushionInterface=Bounds;
+        else if(Shell||Bolster||Id==TEXT("module:FuelSystem"))
+        {
+            const auto* OwnerModule=Cast<AVehicleProcessModule>(Root->GetOwner());
+            const AActor* Frame=Shell?Root->GetOwner():(OwnerModule?OwnerModule->VehicleFrame.Get():nullptr);
+            const FTransform PeerMount=Frame && OwnerModule && OwnerModule->bHasReferencePose?
+                OwnerModule->ReferencePoseInVehicle*Frame->GetActorTransform():Root->GetComponentTransform();
+            for(TActorIterator<AVehicleProcessModule> It(GetWorld());Frame&&It;++It)
+            {
+                if(It->VehicleFrame!=Frame||It->ModuleId!=TEXT("Seat_Rear_Cushion"))continue;
+                const FTransform Installed=It->bHasReferencePose?It->ReferencePoseInVehicle*Frame->GetActorTransform():It->GetActorTransform();
+                const FBox SeatBounds=VisibleBounds(It->GetRootComponent());
+                if(SeatBounds.IsValid)
+                    CushionInterface=SeatBounds.TransformBy(Installed.ToMatrixWithScale()*PeerMount.ToInverseMatrixWithScale()).ExpandBy(2.);
+                break;
+            }
+        }
+        if(!Shape->UseSurfaceSections(Root,Bounds,CellCm,true,SkinCm,Shell?&ShellRoots:nullptr,Profile,
+            ReferenceRoots.IsEmpty()?nullptr:&ReferenceRoots,CushionInterface))
         {
             UE_LOG(LogTemp,Error,TEXT("CHAOS_MESH_PROXY_FAILED part=%s"),*Id);
             return false;

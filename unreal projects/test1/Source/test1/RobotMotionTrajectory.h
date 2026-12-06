@@ -7,6 +7,7 @@ struct FRobotMotionTrajectory
     TArray<TArray<double>> Samples;
     FTransform StartTCP,GoalTCP;
     bool bLinear=false;
+    bool bMeasuredRetreat=false;
     double Duration=0;
 
     void SetDuration(const TArray<FRobotJointDefinition>& Joints)
@@ -59,6 +60,7 @@ struct FRobotMotionRequest
     enum class EPhase { Seeds, Build, Check, Preview };
     EPhase Phase=EPhase::Seeds;
     FTransform Base,From,Goal;
+    TOptional<FTransform> MeasuredFrom,MeasuredGoal;
     TArray<double> Start;
     TArray<TArray<double>> Seeds,Goals;
     TArray<FTransform> Stops;

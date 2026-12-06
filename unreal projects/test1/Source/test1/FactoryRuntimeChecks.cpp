@@ -186,6 +186,15 @@ void AFactoryRuntime::RunChecks()
 void AFactoryRuntime::CaptureRuntime(float Dt)
 {
     CaptureClock+=Dt;
+    if(FParse::Param(FCommandLine::Get(),TEXT("FactoryUIOnly")))
+    {
+        if(!bUIProbeDone && CaptureClock>2.)
+        {
+            bUIProbeDone=true;bUIProbePassed=RunUIChecks();
+            FPlatformMisc::RequestExitWithStatus(false,bUIProbePassed?0:1);
+        }
+        return;
+    }
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryInspectionCapture")))
     {
         const FString Folder=FPaths::ProjectSavedDir()/TEXT("FactoryInspectionPreview");IFileManager::Get().MakeDirectory(*Folder,true);

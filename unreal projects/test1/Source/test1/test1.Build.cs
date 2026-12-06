@@ -10,7 +10,7 @@ public class test1 : ModuleRules
 	
 		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput", "PhysicsCore" });
 
-		PrivateDependencyModuleNames.AddRange(new string[] { "Chaos", "RenderCore", "RHI", "Slate", "SlateCore", "Json", "UMG" });
+		PrivateDependencyModuleNames.AddRange(new string[] { "Chaos", "ChaosCore", "RenderCore", "RHI", "Slate", "SlateCore", "Json", "UMG" });
 		if (Target.bBuildEditor)
 		{
 			PrivateDependencyModuleNames.Add("UnrealEd"); // Editor-only undo transactions.

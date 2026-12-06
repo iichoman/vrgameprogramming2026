@@ -6,6 +6,7 @@ class AActor;
 class AFactoryCabinArm;
 class AFactoryPhysicsBody;
 class UPhysicsConstraintComponent;
+class FJsonObject;
 struct FFactoryChaosPart;
 
 enum class EFactoryModuleStep : uint8 { Running, Complete, Failed };
@@ -19,6 +20,7 @@ struct FFactorySeatMountPoint
 struct FFactorySeatDatumReading
 {
     int32 RigidSet=0;
+    FVector TargetWorld=FVector::ZeroVector;
     double SensedMm=0.,PhysicalMm=0.;
     double ErrorMm() const { return FMath::Max(SensedMm,PhysicalMm); }
 };
@@ -52,6 +54,9 @@ struct FFactoryModuleStation
     // Drop only the completed job. The mounted part belongs to the product,
     // while the same physical wrist and world drive continue to the next rack.
     void FinishJob();
+    bool SaveVerifiedRoute(const FFactoryChaosPart& Part) const;
+    static bool ProbeIngressWaypoint(AActor* Owner,const AFactoryPhysicsBody& Vehicle,const FFactoryChaosPart& Part,
+        int32 Waypoint,const FString& Offsets,FJsonObject& Report,FString& Error);
     void Clear();
 
     FString Status, Error;
@@ -71,7 +76,20 @@ private:
     FString PartId;
     FTransform DriveBase, Reference, ToolInPart, GripInPart, Supply, ReleasePose;
     FTransform ParkPose, AboveSupply, PickupStandoff;
+    FTransform EmptyStrokeStart;
+    double EmptyStrokeFraction=0.;
+    bool bEmptyStrokeStarted=false;
     TArray<FVector> RejectedSeatPads;
+    TArray<FTransform> ExitInVehicle;
+    TArray<FTransform> IngressInVehicle;
+    TOptional<FVector> CushionOffsetInVehicle;
+    double CushionPitchDegrees=0.;
+    TArray<double> TransitGapsCm;
+    double BackDockGapCm=0.;
+    TArray<TArray<double>> BackrestSectionGapsCm;
+    FTransform PlanningVehicle=FTransform::Identity,PlanningStart=FTransform::Identity;
+    bool WriteRoute(const FFactoryChaosPart& Part,const FString& File) const;
+    bool ReadRoute(const FFactoryChaosPart& Part,const AFactoryPhysicsBody& Vehicle,FTransform& Surface,const FString& File,TArray<FTransform>& PriorIngress,bool* Unchanged=nullptr);
     bool bBackingAwayFromPad=false;
     FVector PreviousToolPosition = FVector::ZeroVector;
     bool bReusingTool = false;
@@ -89,13 +107,21 @@ private:
     int32 ContactRetries = 0;
     bool bBackingOff = false;
     bool bSeatServo = false;
+    bool bLoadVelocityServo=false;
+    FVector LoadPositionIntegral=FVector::ZeroVector,LoadAngleIntegral=FVector::ZeroVector;
+    void SetLoadVelocityServo(bool Enable);
+    void DriveLoadVelocity(const FFactoryChaosPart& Part,const FTransform& Desired,double Dt,const FTransform* PreviousGoal=nullptr,
+        double FineCorrection=0.);
     double BolsterDescentHeightCm = 2.;
     double GuideFraction = 0.;
+    int32 RecheckedWaypoint=INDEX_NONE;
+    double PreviousRejoinRemainingCm=0.;
+    TOptional<FTransform> MeasuredGuideStartInVehicle;
     FVector DockPositionIntegralCm=FVector::ZeroVector;
     FVector DockRotationIntegralRad=FVector::ZeroVector;
     double SeatAxisLimitN=0, SeatTorqueLimitNm=0, PeakGripLinearImpulseNs=0, PeakGripAngularImpulseNms=0;
     bool Initialize(AActor* Owner, AFactoryPhysicsBody& Vehicle, FFactoryChaosPart& Part);
     EFactoryModuleStep Fail(const FString& Reason);
     void Next(EPhase NewPhase);
-    void Drive(const FTransform& Goal, double CmPerSecond, double Dt);
+    void Drive(const FTransform& Goal, double CmPerSecond, double Dt,double Rate=1.);
 };

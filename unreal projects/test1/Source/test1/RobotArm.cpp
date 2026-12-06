@@ -255,7 +255,37 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
             LastStatus=Detail+TEXT(" · 구동 정지");
             return false;
         }
-        if(bFollowingTaughtRoute && ActiveTrajectory.Samples.Num()>1 && !PendingMotion)
+        if(ActiveTrajectory.bMeasuredRetreat)
+        {
+            // The unloaded arm bends as its pad unloads. Correct measured
+            // cross-track and attitude before sending the nominal joint target.
+            const FTransform Actual=GetTCPWorld();
+            const FVector Start=ActiveTrajectory.StartTCP.GetTranslation();
+            const FVector Axis=(ActiveTrajectory.GoalTCP.GetTranslation()-Start).GetSafeNormal();
+            const FVector Delta=Start-Actual.GetTranslation();
+            const FVector Lateral=Delta-Axis*Delta.Dot(Axis);
+            FTransform Nominal;
+            if(!FRobotKinematics::ForwardKinematics(Definitions,Reference,ToolInLastJointCm,Nominal))return false;
+            FTransform Trim=Nominal*GetActorTransform();
+            Trim.AddToTranslation(.85*Lateral.GetClampedToMaxSize(.2));
+            const FQuat Error=ActiveTrajectory.GoalTCP.GetRotation()*Actual.GetRotation().Inverse();
+            Trim.SetRotation((FQuat::Slerp(FQuat::Identity,Error,.85)*Trim.GetRotation()).GetNormalized());
+            FRobotIKSettings Settings;
+            Settings.MaxRestarts=0;Settings.MaxIterations=12;
+            Settings.PositionToleranceCm=.015;Settings.OrientationToleranceRadians=FMath::DegreesToRadians(.03);
+            auto Sol=FRobotKinematics::SolveInverseKinematics(Definitions,ToolInLastJointCm,Trim.GetRelativeTransform(GetActorTransform()),Reference,Settings);
+            if(Sol.IsSuccess())
+            {
+                bool Nearby=true;
+                for(int32 J=0;J<Reference.Num();++J)
+                {
+                    FRobotMotionPlanner::ClosestEquivalent(Definitions[J],Reference[J],Sol.JointRadians[J]);
+                    Nearby &= FMath::Abs(Reference[J]-Sol.JointRadians[J])<=FMath::DegreesToRadians(1.);
+                }
+                if(Nearby)Reference=MoveTemp(Sol.JointRadians);
+            }
+        }
+        if((bFollowingTaughtRoute || ActiveTrajectory.bMeasuredRetreat) && ActiveTrajectory.Samples.Num()>1 && !PendingMotion)
         {
             FString Contact;
             if(!MotionScene.Clear(*this,Reference,Contact))

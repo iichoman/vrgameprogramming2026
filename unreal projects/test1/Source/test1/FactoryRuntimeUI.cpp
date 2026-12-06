@@ -160,11 +160,14 @@ void AFactoryRuntime::CreatePanel()
     // Top-level actions stay visible; property controls appear only for the active context.
     auto Top=SNew(SHorizontalBox);
     Top->AddSlot().FillWidth(1).VAlign(VAlign_Center)[SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Text).Text_Lambda([this](){return FText::FromString(TEXT("공장 시뮬레이터  ·  ")+StateText()+(bDirty?TEXT("  • 미저장"):TEXT("")));})];
-    Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("실행"),[this](){if(FixedProduction()){RequestVehicle();return;}if(!StartCycle()){RefreshInspection();OpenDetails(EFactoryDetailTab::Problems);}},Editing)];
     if(FixedProduction())
     {
+        Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("2대 연속 생산"),[this](){StartTwoVehicleBatch();},
+            TAttribute<bool>::CreateLambda([this](){return PendingVehicles==0 && (CanEdit()||RunState==EFactoryRunState::Complete);}))];
         Top->AddSlot().AutoWidth()[Button(TEXT("차체 공급 +1"),[this](){RequestVehicle();})];
+        Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("로봇 편집"),[this](){OpenDetails(EFactoryDetailTab::Robots);})];
     }
+    else Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("실행"),[this](){if(!StartCycle()){RefreshInspection();OpenDetails(EFactoryDetailTab::Problems);}},Editing)];
     if(bUseAssemblyIntegration && ChaosSimulation)Top->AddSlot().AutoWidth().Padding(3,0)[Button(FString::Printf(TEXT("배속 ×%d"),PlaybackRate),[this](){CyclePlaybackRate();})];
     if(bUseAssemblyIntegration && !ChaosSimulation)Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("다음 공정"),[this](){SkipToNextProcess();},
         TAttribute<bool>::CreateLambda([this](){return !ChaosSimulation&&IsValid(TestAssemblyLine)&&TestAssemblyLine->CanSkipToNextProcess();}))];
@@ -286,6 +289,19 @@ void AFactoryRuntime::CreatePanel()
                 Label(CurrentObjectId().StartsWith(TEXT("part_"))?TEXT("편집 모드에서 직접 드래그하여 공급 위치를 옮길 수 있습니다."):TEXT("현재 이 오브젝트는 조회만 가능합니다."));
             }
         }
+    }
+    else if(Model.Tab==EFactoryDetailTab::Robots)
+    {
+        Label(TEXT("편집할 로봇"),true);
+        for(const auto& Item:Layout.Items)
+        {
+            if(Item.Kind!=EFactoryItemKind::ArticulatedRobot)continue;
+            const FString Id=Item.Id;
+            Rows->AddSlot().AutoHeight().Padding(0,3)[Button(ObjectName(Id),[this,Id](){SelectObject(Id);FocusSelected();})];
+        }
+        if(!CanEdit())Label(TEXT("현재 설정을 조회할 수 있습니다. 값 변경은 편집 복귀 후 가능합니다."));
+        Pair(Button(TEXT("로봇 설정 저장"),[this](){SaveLayout(TEXT("A"));},Editing),
+            Button(TEXT("설정 불러오기"),[this](){LoadLayout(TEXT("A"));},Editing));
     }
     else if(Model.Tab==EFactoryDetailTab::Problems)
     {
@@ -441,7 +457,22 @@ void AFactoryRuntime::CreatePanel()
     Chip->AddSlot().AutoHeight().Padding(0,5)[SNew(STextBlock).Font(Small).ColorAndOpacity(Muted).Text(FText::FromString(TEXT("파랑: 선택  /  주황: 문제  /  빨강: 확인 중")))];
     Chip->AddSlot().AutoHeight()[SNew(SButton).IsFocusable(false).OnClicked_Lambda([this](){OpenDetails(EFactoryDetailTab::Problems);return FReply::Handled();})[
         SNew(STextBlock).Font(Font).ColorAndOpacity(Orange).Text_Lambda([this](){return FText::FromString(FString::Printf(TEXT("문제 %d건 · 상세 보기"),Inspection().Issues.Num()));})]];
-    if(bUseAssemblyIntegration)
+    if(FixedProduction())
+    {
+        Chip->AddSlot().AutoHeight().Padding(0,9,0,4)[SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Blue).Text_Lambda([this](){
+            return FText::FromString(FString::Printf(TEXT("반출 %d대 · 공급 대기 %d대"),ExitedVehicles,PendingVehicles));})];
+        Chip->AddSlot().AutoHeight()[SNew(STextBlock).Font(Font).AutoWrapText(true).Text_Lambda([this](){
+            if(!ChaosSimulation->Failure.IsEmpty())return FText::FromString(ChaosSimulation->Failure);
+            if(ChaosSimulation->bRunning)return FText::FromString(FString::Printf(TEXT("%s · 작업 %d/%d"),
+                *StateText(),ChaosSimulation->CompletedTasks,ChaosSimulation->OperationCount()));
+            return FText::FromString(RecentOutfeeds.IsEmpty()?TEXT("차체 공급 대기"):TEXT("최종 검사 및 반출 완료"));})];
+        Chip->AddSlot().AutoHeight()[SNew(STextBlock).Font(Small).AutoWrapText(true).Text_Lambda([this](){
+            FString Lines=FString::Join(RecentOutfeeds,TEXT("\n"));
+            if(CompletionInterval>=0.)Lines+=FString::Printf(TEXT("\n반출 간격 %.1f초"),CompletionInterval);
+            return FText::FromString(Lines);})];
+        Chip->AddSlot().AutoHeight().Padding(0,5)[Button(TEXT("공정 상세"),[this](){OpenDetails(EFactoryDetailTab::Process);})];
+    }
+    else if(bUseAssemblyIntegration)
     {
         Chip->AddSlot().AutoHeight().Padding(0,12,0,5)[SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Blue).Text(FText::FromString(TEXT("현재 작업 · 휠 공정")))];
         Chip->AddSlot().AutoHeight()[SNew(STextBlock).Font(Font).AutoWrapText(true).ColorAndOpacity(Orange).Text_Lambda([this](){return FText::FromString(DemoRecoveryText(IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr));})];

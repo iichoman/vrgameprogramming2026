@@ -21,9 +21,10 @@ constexpr FRearGroup RearGroups[] = {
 
 void FFactoryRearSeatParts::Jobs(TArray<FString>& Out)
 {
-    for (const auto& Group:RearGroups)
-        if (FCString::Strcmp(Group.Id,TEXT("Seat_Rear_Fixtures"))!=0)
-            Out.Add(FString(TEXT("module:"))+Group.Id);
+    // Seat the one-piece bench before the upright backrests and side returns
+    // close its two hook approach. Carry every piece through a rear door.
+    Out.Append({TEXT("module:Seat_Rear_Cushion"),TEXT("module:Seat_Rear_Back_L"),
+        TEXT("module:Seat_Rear_Bolster_R"),TEXT("module:Seat_Rear_Back_R"),TEXT("module:Seat_Rear_Bolster_L")});
 }
 
 double FFactoryRearSeatParts::MassKg(const FString& ModuleId)
