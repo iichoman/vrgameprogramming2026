@@ -1,6 +1,9 @@
 #include "FactorySensorChart.h"
 #include "FactoryRuntime.h"
 #include "FactoryChaosSimulation.h"
+#include "FactoryExperimentSettings.h"
+#include "FactoryAssemblyEquipment.h"
+#include "RobotArm.h"
 #include "FactoryProcessRunner.h"
 #include "AutonomousAssemblyLine.h"
 #include "AssemblySituationCatalog.h"
@@ -152,13 +155,18 @@ void AFactoryRuntime::CreatePanel()
     auto Label=[&](const FString& Value,bool Heading=false){Rows->AddSlot().AutoHeight().Padding(0,Heading?9:4)[SNew(STextBlock).Font(Heading?HeadingFont:Font).ColorAndOpacity(Heading?Blue:Text).Text(FText::FromString(Value)).AutoWrapText(true)];};
     auto Dynamic=[&](TFunction<FString()> Get){Rows->AddSlot().AutoHeight().Padding(0,5)[SNew(STextBlock).Font(Font).ColorAndOpacity(Text).AutoWrapText(true).Text_Lambda([Get](){return FText::FromString(Get());})];};
     auto Number=[&](const FString& Caption,TFunction<double()> Get,TFunction<void(double)> Set,double Min,double Max)
-    {Rows->AddSlot().AutoHeight().Padding(0,4)[SNew(SHorizontalBox)+SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)[SNew(STextBlock).Font(Font).Text(FText::FromString(Caption))]
+    {Rows->AddSlot().AutoHeight().Padding(0,4)[SNew(SHorizontalBox)+SHorizontalBox::Slot().FillWidth(1).Padding(0,0,8,0).VAlign(VAlign_Center)[SNew(STextBlock).Font(Font).AutoWrapText(true).Text(FText::FromString(Caption))]
         +SHorizontalBox::Slot().FillWidth(1)[SNew(SNumericEntryBox<double>).Font(Font).IsEnabled(Editing).AllowSpin(false).MinValue(Min).MaxValue(Max).MaxFractionalDigits(3)
             .Value_Lambda([Get]()->TOptional<double>{return Get();}).OnValueCommitted_Lambda([this,Generation,Get,Set](double V,ETextCommit::Type Commit){if(Generation==PanelGeneration&&CanEdit()&&Commit!=ETextCommit::OnCleared&&!FMath::IsNearlyEqual(V,Get(),.00001))Set(V);})]];};
     auto Pair=[&](TSharedRef<SWidget> A,TSharedRef<SWidget> B){Rows->AddSlot().AutoHeight().Padding(0,4)[SNew(SHorizontalBox)+SHorizontalBox::Slot().FillWidth(1).Padding(0,0,3,0)[A]+SHorizontalBox::Slot().FillWidth(1).Padding(3,0,0,0)[B]];};
 
     // Top-level actions stay visible; property controls appear only for the active context.
     auto Top=SNew(SHorizontalBox);
+    if(ChaosSimulation)Top->AddSlot().AutoWidth().Padding(0,0,10,0)[Button(TEXT("로봇 속도·설정"),[this](){
+        bExperimentPanelOpen=!bExperimentPanelOpen;
+        if(bExperimentPanelOpen&&RobotExperimentBaseline.IsEmpty())PinRobotBaseline();
+        bNeedsPanel=true;
+    })];
     Top->AddSlot().FillWidth(1).VAlign(VAlign_Center)[SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Text).Text_Lambda([this](){return FText::FromString(TEXT("공장 시뮬레이터  ·  ")+StateText()+(bDirty?TEXT("  • 미저장"):TEXT("")));})];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("실행"),[this](){if(FixedProduction()){RequestVehicle();return;}if(!StartCycle()){RefreshInspection();OpenDetails(EFactoryDetailTab::Problems);}},Editing)];
     if(FixedProduction())
@@ -230,6 +238,14 @@ void AFactoryRuntime::CreatePanel()
                     Setting(TEXT("운반 속도 비율"),&FFactoryRobotSettings::Travel,0.1,1.0);
                     Setting(TEXT("접근 속도 비율"),&FFactoryRobotSettings::Approach,0.1,1.0);
                     Setting(TEXT("후퇴 속도 비율"),&FFactoryRobotSettings::Return,0.1,1.0);
+                    if(Item->TypeId!=TEXT("seat_robot")&&Item->TypeId!=TEXT("glazing_robot"))
+                        Dynamic([this,Id](){
+                            const auto* EquipmentActor=Cast<AFactoryAssemblyEquipment>(Equipment.FindRef(Id).Get());
+                            const auto* Arm=EquipmentActor?EquipmentActor->GetArm():nullptr;
+                            if(!Arm||!ChaosSimulation||!ChaosSimulation->bRunning)return FString(TEXT("속도 관측 · 실행 중 표시"));
+                            return FString::Printf(TEXT("로봇 속도 · 현재 단계 비율 %.2f\n관절 명령 최고 %.1f °/s · Chaos 관측 최고 %.1f °/s"),
+                                Arm->FactorySpeedFraction,Arm->CommandedJointSpeedDegPerSec,Arm->MeasuredJointSpeedDegPerSec);
+                        });
                     Setting(TEXT("위치 허용오차 (mm)"),&FFactoryRobotSettings::PositionMm,0.1,5.0);
                     Setting(TEXT("각도 허용오차 (°)"),&FFactoryRobotSettings::AngleDeg,0.05,1.0);
                     if(Item->TypeId==TEXT("glazing_robot")||Item->TypeId.Contains(TEXT("door")))
@@ -414,8 +430,22 @@ void AFactoryRuntime::CreatePanel()
 
     else
     {
-        Label(TEXT("차체 공급"),true);
+        if(ChaosSimulation)
+        {
+            Label(TEXT("Chaos 물리 조건"),true);
+            Label(TEXT("편집 중 변경 · 다음 실행에 적용. 로봇별 속도·파지 설정은 로봇을 선택하세요."));
+            for(const auto& P:FactoryExperimentParameters())
+                Number(P.Label,[this,P](){return ChaosSimulation.Get()->*P.Member;},
+                    [this,P](double V){if(CanEdit()&&FMath::IsFinite(V)){
+                        ChaosSimulation.Get()->*P.Member=FMath::Clamp(V,P.Min,P.Max);
+                        ChaosSimulation->ExperimentSettingsStatus=TEXT("조건 변경됨 · 다음 실행에 적용 / 저장 필요");}},P.Min,P.Max);
+            Pair(Button(TEXT("조건 저장"),[this](){ChaosSimulation->SaveExperimentSettings();},Editing),
+                Button(TEXT("불러오기"),[this](){ChaosSimulation->LoadExperimentSettings();},Editing));
+            Dynamic([this](){return ChaosSimulation->ExperimentSettingsStatus;});
+            Label(TEXT("접촉 마찰은 생성된 차체·부품·운반대에 적용됩니다. 그리퍼 유지용 마찰계수는 로봇별 설정입니다."));
+        }
         auto ModeButton=[&](const TCHAR* Name,ESupplyMode Mode){Rows->AddSlot().AutoHeight()[Button(Name,[this,Mode](){SupplyMode=Mode;NextSupply=SupplyClock+SupplyPeriod;bNeedsPanel=true;})];};
+        Label(TEXT("차체 공급"),true);
         ModeButton(TEXT("수동 공급"),ESupplyMode::Manual);
         ModeButton(TEXT("주기 자동 공급"),ESupplyMode::Periodic);
         ModeButton(TEXT("완성차 반출 후 공급"),ESupplyMode::OnCompletion);
@@ -463,6 +493,8 @@ void AFactoryRuntime::CreatePanel()
         PanelBody->AddSlot().AutoHeight()[Tabs];PanelBody->AddSlot().FillHeight(1)[SAssignNew(PanelScroll,SScrollBox).ScrollBarAlwaysVisible(true)+SScrollBox::Slot()[Rows]];
         Overlay->AddSlot().HAlign(HAlign_Right).VAlign(VAlign_Fill).Padding(0,76,10,Model.PaletteOpen?140:85)[SNew(SBox).WidthOverride(420)[Card(PanelBody)]];
     }
+    if(bExperimentPanelOpen&&ChaosSimulation)
+        Overlay->AddSlot().HAlign(HAlign_Fill).VAlign(VAlign_Fill).Padding(10,76,10,16)[CreateExperimentPanel()];
     if(NewPanel)GEngine->GameViewport->AddViewportWidgetContent(Panel.ToSharedRef(),30);
     if(RestoreFocus||NewPanel)FSlateApplication::Get().SetKeyboardFocus(ViewportSurface.ToSharedRef(),EFocusCause::SetDirectly);
     if(NewPanel)FSlateApplication::Get().RegisterInputPreProcessor(MakeShared<FFactoryShortcutInput>(this,Panel.ToSharedRef(),ViewportSurface.ToSharedRef(),true),0);

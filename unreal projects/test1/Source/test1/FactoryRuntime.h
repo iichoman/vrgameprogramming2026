@@ -168,6 +168,17 @@ public:
     bool bNeedsPanel = false;
     uint64 PanelGeneration = 0;
     void CreatePanel();
+    bool bExperimentPanelOpen=false;
+    int32 ExperimentCategory=0;
+    TSharedRef<SWidget> CreateExperimentPanel();
+    FString ExperimentRobotId;
+    TMap<FString,FFactoryRobotSettings> RobotExperimentBaseline;
+    TMap<FString,TArray<FVector>> RobotSpeedHistory;
+    bool SetExperimentRobotValue(const FString& Id,double FFactoryRobotSettings::*Member,double Value,double Min,double Max);
+    void PinRobotBaseline();
+    bool RestoreRobotBaseline(const FString& Id);
+    FString RobotDifferenceText(const FString& Id) const;
+    void SampleRobotSpeeds();
     FFactoryInspectionModel& Inspection();
     FString CurrentObjectId() const;
     FString ObjectName(const FString& Id) const;
