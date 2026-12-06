@@ -1,5 +1,6 @@
 #include "FactoryChaosSimulation.h"
 #include "FactoryPhysicsBody.h"
+#include "PhysicalMaterials/PhysicalMaterial.h"
 #include "FactoryPhysicsConstraint.h"
 #include "FactoryRuntime.h"
 #include "AutonomousAssemblyLine.h"
@@ -87,6 +88,7 @@ bool UFactoryChaosSimulation::TickCycleCheck()
         }
         auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),OK);Report->SetStringField(TEXT("status"),R->Status);
         RecordPhysicsSettings(*Report);
+        RecordExperimentSettings(*Report);
         Report->SetStringField(TEXT("test_case"),FParse::Param(FCommandLine::Get(),TEXT("FactoryNoGripTest"))?TEXT("zero_grip_setting"):BreakTest?TEXT("broken_grip_must_stop"):RecoveryTest?TEXT("physical_impulse_recovery"):WheelsOnly?TEXT("four_wheels"):TEXT("full_cycle"));
         Report->SetNumberField(TEXT("wheel_tasks_completed"),WheelDone);Report->SetNumberField(TEXT("recovery_attempts"),RecoveryCount);
         Report->SetBoolField(TEXT("fault_injected"),TestValues.Contains(TEXT("injected")));
@@ -98,6 +100,9 @@ bool UFactoryChaosSimulation::TickCycleCheck()
             auto O=MakeShared<FJsonObject>();TArray<double> Q,V;Robot->ChaosPhysics->ReadState(Q,V);
             FTransform FK;FRobotKinematics::ForwardKinematics(Robot->GetDefinitions(),Q,Robot->ToolInLastJointCm,FK);FK*=Robot->GetActorTransform();
             O->SetStringField(TEXT("robot"),Robot->GetName());O->SetStringField(TEXT("actual_tcp"),Robot->GetTCPWorld().ToString());
+            O->SetNumberField(TEXT("speed_fraction"),Robot->FactorySpeedFraction);
+            O->SetNumberField(TEXT("peak_commanded_joint_speed_deg_s"),Robot->PeakCommandedJointSpeedDegPerSec);
+            O->SetNumberField(TEXT("peak_observed_joint_speed_deg_s"),Robot->PeakMeasuredJointSpeedDegPerSec);
             O->SetNumberField(TEXT("constraint_tcp_residual_cm"),FVector::Distance(FK.GetLocation(),Robot->GetTCPWorld().GetLocation()));
             O->SetNumberField(TEXT("constraint_tcp_residual_deg"),FMath::RadiansToDegrees(FK.GetRotation().AngularDistance(Robot->GetTCPWorld().GetRotation())));
             O->SetStringField(TEXT("last_status"),Robot->LastStatus);RobotRows.Add(MakeShared<FJsonValueObject>(O));
@@ -170,9 +175,62 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
     {
         auto* R=Runtime();if(!R||!R->TestAssemblyLine)return;
         R->TestAssemblyLine->ConfigureIncidentDemo(0);R->ResetCycle();
+        const FString SettingsTest=TEXT("FactoryExperimentSettings_test.json");
+        TArray<FString> RobotIds;for(const auto& Item:R->Layout.Items)if(Item.Kind==EFactoryItemKind::ArticulatedRobot)RobotIds.Add(Item.Id);
+        R->PinRobotBaseline();
+        if(RobotIds.Num()>=2)
+        {
+            const double Other=R->Layout.Find(RobotIds[1])->Robot.Travel;
+            const double Original=R->Layout.Find(RobotIds[0])->Robot.Travel;
+            Check(TEXT("robot_speed_edit_isolated_to_selected_robot"),R->SetExperimentRobotValue(RobotIds[0],&FFactoryRobotSettings::Travel,.65,.1,1.)&&
+                FMath::IsNearlyEqual(R->Layout.Find(RobotIds[0])->Robot.Travel,.65)&&FMath::IsNearlyEqual(R->Layout.Find(RobotIds[1])->Robot.Travel,Other));
+            Check(TEXT("robot_speed_rejects_out_of_range"),!R->SetExperimentRobotValue(RobotIds[0],&FFactoryRobotSettings::Travel,2.,.1,1.)&&FMath::IsNearlyEqual(R->Layout.Find(RobotIds[0])->Robot.Travel,.65));
+            Check(TEXT("robot_speed_baseline_restore_isolated"),R->RestoreRobotBaseline(RobotIds[0])&&FMath::IsNearlyEqual(R->Layout.Find(RobotIds[0])->Robot.Travel,Original)&&FMath::IsNearlyEqual(R->Layout.Find(RobotIds[1])->Robot.Travel,Other));
+        }
+        else Check(TEXT("robot_speed_test_has_two_robots"),false);
+        ContactFriction=.4;ContactRestitution=.1;
+        Check(TEXT("experiment_settings_save"),SaveExperimentSettings(SettingsTest));
+        ContactFriction=.9;ContactRestitution=.2;
+        Check(TEXT("experiment_settings_roundtrip"),LoadExperimentSettings(SettingsTest)&&
+            FMath::IsNearlyEqual(ContactFriction,.4)&&FMath::IsNearlyEqual(ContactRestitution,.1));
+        auto Invalid=MakeShared<FJsonObject>();RecordExperimentSettings(*Invalid);
+        auto InvalidValues=Invalid->GetObjectField(TEXT("experiment_settings"));
+        InvalidValues->SetNumberField(TEXT("contact_friction"),.8);
+        InvalidValues->SetNumberField(TEXT("sensor_max_age_s"),.005);
+        FString InvalidJson;FJsonSerializer::Serialize(Invalid,TJsonWriterFactory<>::Create(&InvalidJson));
+        FFileHelper::SaveStringToFile(InvalidJson,*(FPaths::ProjectSavedDir()/SettingsTest));
+        Check(TEXT("experiment_invalid_load_is_atomic"),!LoadExperimentSettings(SettingsTest)&&FMath::IsNearlyEqual(ContactFriction,.4));
+        const double ValidAge=MaxSampleAge;MaxSampleAge=.005;
+        Check(TEXT("experiment_invalid_save_rejected"),!SaveExperimentSettings(SettingsTest));MaxSampleAge=ValidAge;
+        SaveExperimentSettings(SettingsTest);
+        PinExperimentBaseline();ContactFriction=.8;
+        Check(TEXT("experiment_baseline_detects_changes"),ExperimentDifferenceText().Contains(TEXT("0.8")));
+        Check(TEXT("experiment_baseline_restores_conditions"),RestoreExperimentBaseline()&&FMath::IsNearlyEqual(ContactFriction,.4));
         const bool Prepared=Start();Check(TEXT("factory_physical_scene_created"),Prepared);
+        Check(TEXT("experiment_running_edits_rejected"),!SaveExperimentSettings(SettingsTest)&&!LoadExperimentSettings(SettingsTest));
+        if(!RobotIds.IsEmpty())Check(TEXT("robot_speed_edit_and_restore_locked_during_run"),!R->SetExperimentRobotValue(RobotIds[0],&FFactoryRobotSettings::Travel,.5,.1,1.)&&!R->RestoreRobotBaseline(RobotIds[0]));
         if(!Prepared){UE_LOG(LogTemp,Error,TEXT("CHAOS_SETUP %s"),*R->Status);Finish();return;}
+        Check(TEXT("experiment_run_captures_inputs"),ExperimentRuns.Num()==1&&FMath::IsNearlyEqual(ExperimentRuns.Last().Conditions.FindRef(TEXT("contact_friction")),.4));
+        Check(TEXT("experiment_baseline_locked_during_run"),!RestoreExperimentBaseline());
+        const double SnapshotFriction=ContactFriction;ContactFriction=.9;
+        Check(TEXT("experiment_history_inputs_are_immutable"),FMath::IsNearlyEqual(ExperimentRuns.Last().Conditions.FindRef(TEXT("contact_friction")),.4));
+        ContactFriction=SnapshotFriction;
+        Check(TEXT("experiment_export_rejects_running_snapshot"),!ExportExperimentRuns(TEXT("FactoryExperimentRuns_test.json")));
+        FinishExperimentRun(TEXT("사용자 정지"));FinishExperimentRun(TEXT("공정 이상"),TEXT("test reason"));
+        Check(TEXT("experiment_result_updates_without_duplicates"),ExperimentRuns.Num()==1&&ExperimentRuns.Last().Outcome==TEXT("공정 이상")&&ExperimentRuns.Last().Reason==TEXT("test reason"));
         bRunning=false;
+        Check(TEXT("experiment_export_saved"),ExportExperimentRuns(TEXT("FactoryExperimentRuns_test.json")));
+        FString Exported;TSharedPtr<FJsonObject> ExportRoot;
+        const bool ReadExport=FFileHelper::LoadFileToString(Exported,*(FPaths::ProjectSavedDir()/TEXT("FactoryExperimentRuns_test.json")))&&
+            FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Exported),ExportRoot)&&ExportRoot.IsValid();
+        Check(TEXT("experiment_export_preserves_conditions_and_result"),ReadExport&&ExportRoot->GetArrayField(TEXT("runs")).Num()==1&&
+            ExportRoot->GetArrayField(TEXT("runs"))[0]->AsObject()->GetStringField(TEXT("reason"))==TEXT("test reason")&&
+            FMath::IsNearlyEqual(ExportRoot->GetArrayField(TEXT("runs"))[0]->AsObject()->GetObjectField(TEXT("conditions"))->GetNumberField(TEXT("contact_friction")),.4));
+        bool Materials=true;
+        for(auto B:Bodies)Materials&=B.IsValid()&&B->Material&&
+            FMath::IsNearlyEqual(double(B->Material->Friction),ContactFriction,1.e-6)&&
+            FMath::IsNearlyEqual(double(B->Material->Restitution),ContactRestitution,1.e-6);
+        Check(TEXT("experiment_material_settings_applied_to_product_bodies"),Materials);
         Check(TEXT("all_registered_parts_have_chaos_bodies"),Parts.Num()>=8&&BodyCount>=34);
         bool CheckedProductMount=false;
         for(const auto& Entry:Parts)
