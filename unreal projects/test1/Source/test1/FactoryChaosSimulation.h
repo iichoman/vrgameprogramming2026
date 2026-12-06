@@ -61,6 +61,16 @@ struct FFactoryChaosJob
     bool bHaltedAtWithdrawalEnd=false;
 };
 
+// A run owns immutable input conditions; editing the next run must not rewrite evidence.
+struct FFactoryExperimentRun
+{
+    FString Name, Outcome, Process, Reason;
+    TMap<FString,double> Conditions;
+    TMap<FString,FFactoryRobotSettings> RobotConditions;
+    double Seconds=0, PeakCommand=0, PeakObserved=0;
+    int32 Completed=0, Required=0;
+};
+
 /** Factory production path: world physics clock, observed state, no internal pose integrator. */
 UCLASS(NotBlueprintable)
 class TEST1_API UFactoryChaosSimulation : public UActorComponent
@@ -75,6 +85,23 @@ public:
     FString Summary() const;
     FString ActiveProcessName() const;
     void PublishInspection();
+    bool SaveExperimentSettings(const FString& Filename=TEXT("FactoryExperimentSettings.json"));
+    bool LoadExperimentSettings(const FString& Filename=TEXT("FactoryExperimentSettings.json"));
+    FString ExperimentSettingsStatus;
+    FString ExperimentName=TEXT("실험 1");
+    TMap<FString,double> ExperimentBaseline;
+    TArray<FFactoryExperimentRun> ExperimentRuns;
+    void PinExperimentBaseline();
+    bool RestoreExperimentBaseline();
+    FString ExperimentDifferenceText() const;
+    bool ExportExperimentRuns(const FString& Filename=TEXT("FactoryExperimentRuns.json"));
+    void BeginExperimentRun();
+    void FinishExperimentRun(const FString& Outcome,const FString& Reason=FString());
+    int32 RequiredOperations() const {return OperationCount();}
+    FString ExperimentHistoryText() const;
+    bool RobotTelemetry(const FString& Id,double& Command,double& Observed,double& Fraction,FString& Stage,bool& Linear) const;
+    void RecordExperimentSettings(FJsonObject& Report) const;
+    double ContactFriction=.65,ContactRestitution=.05;
     bool PartPose(const FString& Id,FTransform& Pose) const;
     UPROPERTY(EditAnywhere,Category="Chaos|Transport",meta=(Units="kg")) double ChassisMassKg=600;
     UPROPERTY(EditAnywhere,Category="Chaos|Transport",meta=(Units="kg")) double CarriageMassKg=300;
@@ -104,6 +131,7 @@ public:
     void TickDoorCheck(double Dt);
     bool TickCycleCheck();
 private:
+    int32 ActiveExperimentRun=INDEX_NONE;
     bool PrepareDoorTestInput();
     AFactoryRuntime* Runtime() const;
     TArray<TWeakObjectPtr<AFactoryPhysicsBody>> Bodies;
@@ -143,7 +171,7 @@ private:
     int32 ModuleIndex = 0;
     void TransferTo(const FTransform& Destination, ELineStage DockStage);
     bool InspectProduct(FString& Detail) const;
-    void WriteProductResult(bool Passed) const;
+    void WriteProductResult(bool Passed);
     static void RecordPhysicsSettings(FJsonObject& Report);
     int32 OperationCount() const { return Jobs.Num()+ModuleSequence.Num(); }
     FTransform MeasuredVehicle,MeasuredCarriage;

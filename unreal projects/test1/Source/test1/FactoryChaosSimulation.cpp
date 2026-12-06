@@ -1,5 +1,7 @@
 #include "FactoryChaosSimulation.h"
 #include "FactoryPhysicsBody.h"
+#include "FactoryExperimentSettings.h"
+#include "PhysicalMaterials/PhysicalMaterial.h"
 #include "FactoryPhysicsConstraint.h"
 #include "FactoryRuntime.h"
 #include "FactoryAssemblyEquipment.h"
@@ -61,6 +63,9 @@ AFactoryPhysicsBody* UFactoryChaosSimulation::AddBody(USceneComponent* Root,cons
     P.SpawnCollisionHandlingOverride=ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
     auto* B=GetWorld()->SpawnActor<AFactoryPhysicsBody>(P);if(!B)return nullptr;
     if(!B->Configure(Root,Id,Mass,Bounds)){B->Destroy();return nullptr;}
+    B->Material->Friction=ContactFriction;
+    B->Material->Restitution=ContactRestitution;
+    B->Body->SetPhysMaterialOverride(B->Material);
     B->EnableDynamics(true); // Create a dynamic solver body before binding constraints.
     Bodies.Add(B);TotalMassKg+=Mass;return B;
 }
@@ -147,6 +152,8 @@ void UFactoryChaosSimulation::ClearInstalledPairs()
 }
 void UFactoryChaosSimulation::Clear()
 {
+    if(bRunning)FinishExperimentRun(TEXT("편집 복귀"));
+    ActiveExperimentRun=INDEX_NONE;
     for(auto Bed:TransferBeds)if(Bed.IsValid())Bed->DestroyComponent();
     TransferBeds.Reset();
     bRunning=false;
@@ -434,6 +441,9 @@ void UFactoryChaosSimulation::AdvanceFeeds(double Dt)
 bool UFactoryChaosSimulation::Start()
 {
     auto* R=Runtime();if(!R||!R->CanEdit())return false;
+    for(const auto& P:FactoryExperimentParameters())
+        if(!FMath::IsFinite(this->*P.Member)||this->*P.Member<P.Min||this->*P.Member>P.Max)
+        {R->Status=TEXT("물리 조건 범위 오류 · ")+FString(P.Label);return false;}
     if(!FMath::IsFinite(ChassisMassKg)||ChassisMassKg<=0||!FMath::IsFinite(CarriageMassKg)||CarriageMassKg<=0
         ||!FMath::IsFinite(MotorForceLimitN)||MotorForceLimitN<=0||!FMath::IsFinite(CruiseSpeedMps)||CruiseSpeedMps<=0
         ||!FMath::IsFinite(VacuumPressurePa)||VacuumPressurePa<0||!FMath::IsFinite(MechanicalGripCapacityN)||MechanicalGripCapacityN<0
@@ -461,13 +471,21 @@ bool UFactoryChaosSimulation::Start()
         if(const auto* I=R->Layout.Find(J.Task.RobotId))P->Settings=I->Robot;
     }
     PreparationWallSeconds=FPlatformTime::Seconds()-PreparationStart;TransferSeconds=AssemblySeconds=0.;
-    for(auto Robot:Robots)if(Robot.IsValid()){Robot->TaughtRouteHits=0;Robot->PlannedRouteCount=0;}
+    for(auto Robot:Robots)if(Robot.IsValid()){
+        Robot->TaughtRouteHits=0;Robot->PlannedRouteCount=0;
+        Robot->CommandedJointSpeedDegPerSec=0.;Robot->PeakCommandedJointSpeedDegPerSec=0.;
+        Robot->MeasuredJointSpeedDegPerSec=0.;
+        Robot->PeakMeasuredJointSpeedDegPerSec=0.;
+    }
     ProductId=FGuid::NewGuid();
+    R->RobotSpeedHistory.Reset();
+    BeginExperimentRun();
     bRunning=true;R->RunState=EFactoryRunState::Transfer;R->SimulationSeconds=0;
     R->Status=TEXT("Chaos · 힘 구동 차체 반입 / 실제 위치·속도 확인");return true;
 }
 void UFactoryChaosSimulation::Stop()
 {
+    if(bRunning)FinishExperimentRun(TEXT("사용자 정지"));
     bRunning=false;for(auto R:Robots)if(R.IsValid())R->Halt();
     SeatHandler.Hold();GlassHandler.Hold();
     if(Carriage.IsValid())CarriageTarget=Carriage->Body->GetComponentLocation();

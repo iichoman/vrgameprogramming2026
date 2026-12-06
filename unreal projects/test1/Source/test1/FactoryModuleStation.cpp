@@ -696,6 +696,7 @@ EFactoryModuleStep FFactoryModuleStation::Fail(const FString& Reason)
 
 void FFactoryModuleStation::Drive(const FTransform& Goal, double Speed, double Dt)
 {
+    CommandSpeedLimitCmS=Speed;
     if (!Axes.IsValid() || !Tool.IsValid()) return;
     const FTransform Actual = Tool->Body->GetComponentTransform();
     // Limit command lead so a blocked tool cannot charge the spring over the
@@ -747,6 +748,7 @@ void FFactoryModuleStation::FinishJob()
 
 void FFactoryModuleStation::Clear()
 {
+    CommandSpeedLimitCmS=0.;ActiveSpeedFraction=1.;
     auto* Axis = Axes.Get();
     AFactoryPhysicsBody::Release(Axis);
     if (Tool.IsValid()) Tool->Destroy();
@@ -806,6 +808,7 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
         || Phase==EPhase::Upright||Phase==EPhase::Seat);
     const double PhaseRate=Phase>=EPhase::Retreat?Part.Settings.Return:
         (Phase==EPhase::Approach||Phase==EPhase::Seat)?Part.Settings.Approach:Part.Settings.Travel;
+    ActiveSpeedFraction=PhaseRate;
     if (Elapsed > (PrecisionBack?240.:45.)/PhaseRate)
         return Fail(FString::Printf(TEXT("이동 시간 초과 · 오차 %.1f mm · 부품 접촉 %s · 툴 접촉 %s"),
             Part.ErrorMm,*ContactDetails(),*ToolContactDetails()));
