@@ -14,6 +14,7 @@
 #include "FactoryProcessRunner.h"
 #include "FactoryMotionController.h"
 #include "Components/SceneComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/InputComponent.h"
 #include "Camera/CameraActor.h"
@@ -307,6 +308,11 @@ void AFactoryRuntime::EndPlay(const EEndPlayReason::Type Reason)
     if(GEngine && GEngine->GameViewport && Panel.IsValid())GEngine->GameViewport->RemoveViewportWidgetContent(Panel.ToSharedRef());
     if(PlaybackRate!=1)ApplyPlaybackRate(1);
     Panel.Reset();PanelScroll.Reset();
+    WheelCloseupBrush.Reset();
+    WheelCloseupDragHandle.Reset();
+    if(IsValid(WheelCloseupCapture))
+    {WheelCloseupCapture->TextureTarget=nullptr;WheelCloseupCapture->DestroyComponent();WheelCloseupCapture=nullptr;}
+    WheelCloseupTarget=nullptr;
     if(bInputConfigured)if(auto* PC=UGameplayStatics::GetPlayerController(this,0))
     {PC->SetIgnoreMoveInput(false);PC->SetIgnoreLookInput(false);PC->bShowMouseCursor=false;PC->SetInputMode(FInputModeGameOnly());}
     if(InspectionState)
@@ -343,6 +349,12 @@ void AFactoryRuntime::Tick(float Dt)
     {bUIProbeDone=true;const bool Ok=RunInspectionChecks();FPlatformMisc::RequestExitWithStatus(false,Ok?0:1);return;}
     if(FixedProduction())TickSupply(Dt);
     EditorTick();
+    if(bDoorOnlyPreview&&!bDoorPreviewStarted)
+    {
+        bDoorPreviewStarted=true;
+        FocusObject(TEXT("vehicle_1"));
+        OpenDetails(EFactoryDetailTab::Process);
+    }
     if(bUseAssemblyIntegration && IsValid(TestAssemblyLine)){if(!ChaosSimulation||!ChaosSimulation->IsPrepared())TestAssemblyLine->DrawSensorVisualization();}
     else if(WheelProcess)WheelProcess->DrawFeatureVisualization();
     if(GetWorld()->GetTimeSeconds()>=Inspection().NextRefresh){RefreshInspection();Inspection().NextRefresh=GetWorld()->GetTimeSeconds()+.1;}
@@ -366,6 +378,7 @@ void AFactoryRuntime::Tick(float Dt)
         while(SimRemainder>=FixedStep && Budget-->0 && (Active(RunState)||bUseAssemblyIntegration))
         {SimRemainder-=FixedStep;StepSimulation(FixedStep);}
     }
+    UpdateWheelCloseup(Dt);
     if(bNeedsPanel && bInputConfigured && !bDragging && !bDraggingPart){CreatePanel();bNeedsPanel=false;}
     SampleRobotSpeeds();
     if(bCapturing)CaptureRuntime(Dt);

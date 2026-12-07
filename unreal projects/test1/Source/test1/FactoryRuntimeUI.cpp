@@ -28,12 +28,62 @@
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SScrollBox.h"
+#include "Widgets/Layout/SConstraintCanvas.h"
+#include "Widgets/Images/SImage.h"
+#include "Rendering/DrawElementTypes.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SOverlay.h"
 #include "Widgets/Text/STextBlock.h"
 
 namespace
 {
+// SceneCapture's final-color target can carry zero alpha even when RGB is valid.
+// Draw the camera feed as an opaque image so Slate does not hide the scene.
+class SFactoryOpaqueCapture final : public SLeafWidget
+{
+public:
+    SLATE_BEGIN_ARGS(SFactoryOpaqueCapture) {}
+        SLATE_ARGUMENT(const FSlateBrush*, Image)
+        SLATE_ARGUMENT(AFactoryRuntime*, Runtime)
+    SLATE_END_ARGS()
+
+    void Construct(const FArguments& Args) { Brush=Args._Image; Runtime=Args._Runtime; ForceVolatile(true); }
+    virtual FVector2D ComputeDesiredSize(float) const override
+    { return Brush?Brush->ImageSize:FVector2D::ZeroVector; }
+    virtual int32 OnPaint(const FPaintArgs&,const FGeometry& Geometry,const FSlateRect&,
+        FSlateWindowElementList& Elements,int32 Layer,const FWidgetStyle& Style,bool) const override
+    {
+        if(Brush)FSlateDrawElement::MakeBox(Elements,Layer,Geometry.ToPaintGeometry(),Brush,
+            ESlateDrawEffect::IgnoreTextureAlpha,Style.GetColorAndOpacityTint());
+        FVector2D Center,Across,Up;int32 Samples=0;
+        if(Runtime&&Runtime->WheelCloseupScanFrame(Center,Across,Up,Samples))
+        {
+            const FVector2f Size(Geometry.GetLocalSize());
+            auto Pixel=[&](const FVector2D& P){return FVector2f(P.X*Size.X,P.Y*Size.Y);};
+            TArray<FVector2f> Outline;
+            for(int32 I=0;I<=64;++I)
+            {
+                const double Angle=2*PI*I/64;
+                Outline.Add(Pixel(Center+Across*FMath::Cos(Angle)+Up*FMath::Sin(Angle)));
+            }
+            FSlateDrawElement::MakeLines(Elements,Layer+1,Geometry.ToPaintGeometry(),MoveTemp(Outline),
+                ESlateDrawEffect::None,FLinearColor(1.f,.12f,.12f,.48f),true,1.f);
+            // The scene capture already contains the 3D sheet and its sampled contour.
+            for(int32 I=0;I<5;++I)
+            {
+                const float X=Size.X*(.29f+.105f*I);
+                TArray<FVector2f> Mark={FVector2f(X,Size.Y*.92f),FVector2f(X+Size.X*.075f,Size.Y*.92f)};
+                FSlateDrawElement::MakeLines(Elements,Layer+2,Geometry.ToPaintGeometry(),MoveTemp(Mark),
+                    ESlateDrawEffect::None,I<Samples?FLinearColor(1.f,.25f,.2f,1.f):FLinearColor(1.f,.25f,.2f,.25f),true,2.f);
+            }
+        }
+        return Layer+3;
+    }
+private:
+    const FSlateBrush* Brush=nullptr;
+    AFactoryRuntime* Runtime=nullptr;
+};
+
 // Scoped to this live factory UI, before the editor's Ctrl+Z command routing.
 // No UObject layout changes: safe to install through Live Coding and restart Play.
 class FFactoryShortcutInput final : public IInputProcessor, public TSharedFromThis<FFactoryShortcutInput>
@@ -182,6 +232,9 @@ void AFactoryRuntime::CreatePanel()
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("다시 실행"),[this](){RedoEdit();},TAttribute<bool>::CreateLambda([this](){return CanRedo();}))];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(FixedProduction()?TEXT("공급·설정"):TEXT("공장·저장"),[this](){OpenDetails(EFactoryDetailTab::Layout);})];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("상황 시연"),[this](){OpenDetails(EFactoryDetailTab::Demo);})];
+    if(bUseAssemblyIntegration)Top->AddSlot().AutoWidth().Padding(3,0)
+        [Button(bDoorOnlyPreview?(bWheelCloseupVisible?TEXT("문 근접창 닫기"):TEXT("문 근접 보기")):
+            (bWheelCloseupVisible?TEXT("휠 근접창 닫기"):TEXT("휠 근접 보기")),[this](){ToggleWheelCloseup();})];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("상세 정보"),[this](){Inspection().PanelOpen=!Inspection().PanelOpen;bNeedsPanel=true;})];
 
     if(Model.Tab==EFactoryDetailTab::Selection)
@@ -370,7 +423,17 @@ void AFactoryRuntime::CreatePanel()
         Label(TEXT("센서 모니터"),true);
         if(bUseAssemblyIntegration&&ChaosSimulation)
         {
-            Label(TEXT("실제 Chaos 자세·속도를 주기적으로 관측합니다. 카메라 영상 인식/레이저 품질 검사는 아직 연결하지 않았습니다."));
+            Label(TEXT("Chaos 자세·속도 관측과 가상 프록시 레이저 검사입니다. 카메라 영상 인식은 미연결입니다."));
+            Label(TEXT("센서 이상 시연 · 실행 후 입력 변경"),true);
+            auto SensorActions=SNew(SWrapBox).UseAllottedSize(true);
+            const TCHAR* SensorModes[]={TEXT("입력 정상 복원"),TEXT("관측 끊김"),TEXT("전달 지연 300ms"),TEXT("레이저 거리 오차 +10mm")};
+            for(int32 Mode=0;Mode<4;++Mode)
+                SensorActions->AddSlot().Padding(0,2,4,2)
+                    [Button(SensorModes[Mode],[this,Mode](){ChaosSimulation->SetSensorDemo(Mode);},
+                        TAttribute<bool>::CreateLambda([this](){return ChaosSimulation&&ChaosSimulation->IsPrepared();}))];
+            Rows->AddSlot().AutoHeight()[SensorActions];
+            Dynamic([this](){return ChaosSimulation->SensorDemoSummary();});
+            Label(TEXT("끊김·지연은 마지막 유효 관측의 만료로 중단됩니다. 거리 오차는 다음 미완료 스캔의 잔차로 판정합니다. 편집 복귀 시 시연 입력은 초기화됩니다."));
             Rows->AddSlot().AutoHeight().Padding(0,4)[SNew(SCheckBox)
                 .IsChecked_Lambda([this](){return ChaosSimulation->bPublishMeasurements?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
                 .OnCheckStateChanged_Lambda([this](ECheckBoxState V){ChaosSimulation->bPublishMeasurements=V==ECheckBoxState::Checked;})
@@ -473,10 +536,13 @@ void AFactoryRuntime::CreatePanel()
         SNew(STextBlock).Font(Font).ColorAndOpacity(Orange).Text_Lambda([this](){return FText::FromString(FString::Printf(TEXT("문제 %d건 · 상세 보기"),Inspection().Issues.Num()));})]];
     if(bUseAssemblyIntegration)
     {
+        if(!ChaosSimulation)
+        {
         Chip->AddSlot().AutoHeight().Padding(0,12,0,5)[SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Blue).Text(FText::FromString(TEXT("현재 작업 · 휠 공정")))];
         Chip->AddSlot().AutoHeight()[SNew(STextBlock).Font(Font).AutoWrapText(true).ColorAndOpacity(Orange).Text_Lambda([this](){return FText::FromString(DemoRecoveryText(IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr));})];
         Chip->AddSlot().AutoHeight().Padding(0,7)[SNew(STextBlock).Font(Font).AutoWrapText(true).Text_Lambda([this](){return FText::FromString(IsValid(TestAssemblyLine)&&IsValid(TestAssemblyLine->WheelCell)?(TestAssemblyLine->WheelCell->GetLeftStage()==EWheelStage::Idle?FString(TEXT("시연 항목을 선택하고 상단 실행을 누르세요.")):TestAssemblyLine->WheelCell->Status):TEXT("연결 대기"));})];
         Chip->AddSlot().AutoHeight()[Button(TEXT("판단 수치·시연 보기"),[this](){OpenDetails(EFactoryDetailTab::Demo);})];
+        }
     }
     if(!ViewportSurface)ViewportSurface=SNew(SFactoryViewport).Runtime(this);const bool NewPanel=!Panel;
     if(NewPanel)Panel=SNew(SOverlay).Visibility(EVisibility::SelfHitTestInvisible)+SOverlay::Slot()[ViewportSurface.ToSharedRef()];
@@ -491,7 +557,8 @@ void AFactoryRuntime::CreatePanel()
         for(int I=0;I<6;++I){const auto Tab=EFactoryDetailTab(I);Tabs->AddSlot().Padding(0,0,4,5)[Button((Model.Tab==Tab?TEXT("● "):TEXT(""))+FString(Names[I]),[this,Tab](){OpenDetails(Tab);})];}
         Tabs->AddSlot().Padding(0,0,0,5)[Button(TEXT("닫기"),[this](){Inspection().PanelOpen=false;bNeedsPanel=true;})];
         PanelBody->AddSlot().AutoHeight()[Tabs];PanelBody->AddSlot().FillHeight(1)[SAssignNew(PanelScroll,SScrollBox).ScrollBarAlwaysVisible(true)+SScrollBox::Slot()[Rows]];
-        Overlay->AddSlot().HAlign(HAlign_Right).VAlign(VAlign_Fill).Padding(0,76,10,Model.PaletteOpen?140:85)[SNew(SBox).WidthOverride(420)[Card(PanelBody)]];
+        Overlay->AddSlot().HAlign(HAlign_Right).VAlign(VAlign_Fill).Padding(0,76,10,
+            (Model.PaletteOpen?140:115)+(bProgressDetailsOpen?110:0))[SNew(SBox).WidthOverride(420)[Card(PanelBody)]];
     }
     if(bExperimentPanelOpen&&ChaosSimulation)
         Overlay->AddSlot().HAlign(HAlign_Fill).VAlign(VAlign_Fill).Padding(10,76,10,16)[CreateExperimentPanel()];

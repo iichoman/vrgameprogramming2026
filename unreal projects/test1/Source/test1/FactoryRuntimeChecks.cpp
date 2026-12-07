@@ -240,7 +240,11 @@ void AFactoryRuntime::CaptureRuntime(float Dt)
         if(CaptureStage==2&&CaptureClock>5){OpenRobotPopup(Layout.Tasks[0].RobotId,{});PendingTaskId=TEXT("wheel_fl");ChoosePart(TEXT("part_door_fr"));OpenDetails(EFactoryDetailTab::Problems);CaptureStage=3;}
         if(CaptureStage==3&&CaptureClock>7){FScreenshotRequest::RequestScreenshot(Folder/TEXT("02_Problem.png"),true,false);CaptureStage=4;}
         if(CaptureStage==4&&CaptureClock>8){CloseRobotPopup();ResetCycle();OpenDetails(EFactoryDetailTab::Sensors);CaptureStage=5;}
-        if(CaptureStage==5&&CaptureClock>9){bUIProbePassed=StartCycle()&&bUIProbePassed;CaptureStage=6;}
+        if(CaptureStage==5&&CaptureClock>9)
+        {
+            if(FParse::Param(FCommandLine::Get(),TEXT("FactoryWheelCloseupCapture"))&&!bWheelCloseupVisible)ToggleWheelCloseup();
+            bUIProbePassed=StartCycle()&&bUIProbePassed;CaptureStage=6;
+        }
         if(CaptureStage==6&&CaptureClock>12){FScreenshotRequest::RequestScreenshot(Folder/TEXT("03_Sensors.png"),true,false);CaptureStage=7;}
         if(CaptureStage==7&&CaptureClock>13){ResetCycle();OpenDetails(EFactoryDetailTab::Demo);CaptureStage=8;}
         if(CaptureStage==8&&CaptureClock>15){FScreenshotRequest::RequestScreenshot(Folder/TEXT("04_Demo.png"),true,false);CaptureStage=9;}

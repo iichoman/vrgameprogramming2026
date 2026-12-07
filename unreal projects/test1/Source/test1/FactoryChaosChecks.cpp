@@ -17,6 +17,15 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 
+namespace
+{
+class FUnavailableChaosObservationProvider final : public IFactoryChaosObservationProvider
+{
+public:
+    FFactoryChaosObservation Observe(const FString&,double) const override{return {};}
+};
+}
+
 bool UFactoryChaosSimulation::TickCycleCheck()
 {
     auto* R=Runtime();if(!R)return true;
@@ -329,6 +338,31 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         Check(TEXT("collision_support_stops_falling_body"),FMath::Abs(TestBodies[4]->GetActorLocation().Z-10)<1&&TestBodies[4]->Body->GetPhysicsLinearVelocity().Size()<2);
         bool VisualsMatch=true;for(auto B:Bodies)if(B->Visual.IsValid())VisualsMatch&=B->Visual->GetComponentTransform().Equals(B->VisualPose(),.01);
         Check(TEXT("visible_meshes_follow_actual_bodies"),VisualsMatch);
+        // Exercise the final-wheel proxy math in isolation. The full cycle cannot
+        // currently reach post-mount because the team's wheel_fr path fails first.
+        bool FinalLaserGeometry=false;
+        for(const auto& Existing:Jobs)if(Existing.Task.Id==TEXT("wheel_fl"))
+        {
+            FFactoryChaosJob Probe=Existing;
+            const auto* Wheel=Parts.Find(Probe.Task.PartId);
+            if(Wheel&&Wheel->Rigid.IsValid())
+            {
+                Probe.Laser[1].bValid=true;
+                Probe.Laser[1].MeasuredCenter=Wheel->Rigid->VisualPose().GetLocation();
+                for(int I=0;I<5;++I)AdvanceWheelLaser(Probe,2,.25);
+                FinalLaserGeometry=Probe.Laser[2].bValid&&Probe.Laser[2].HitCount==5
+                    &&Probe.Laser[2].ResidualMm<=1;
+            }
+            break;
+        }
+        Check(TEXT("post_mount_laser_proxy_geometry_in_isolation"),FinalLaserGeometry);
+        int32 CameraWheel=INDEX_NONE;FVector CameraPart,CameraHub;FQuat CameraBody;FString CameraStage;
+        const bool CameraTarget=WheelCloseupTarget(0,CameraWheel,CameraPart,CameraHub,CameraBody,CameraStage);
+        const auto* WheelPart=Parts.Find(TEXT("part_wheel_fl"));
+        Check(TEXT("wheel_closeup_reads_chaos_body_and_mount"),CameraTarget&&CameraWheel==0&&WheelPart
+            &&WheelPart->Rigid.IsValid()
+            &&FVector::Distance(CameraPart,WheelPart->Rigid->VisualPose().GetLocation())<.01
+            &&FVector::Distance(CameraHub,(WheelPart->MountInVehicle*Vehicle->VisualPose()).GetLocation())<.01);
         Check(TEXT("carriage_moves_from_motor_force"),Carriage->Body->GetComponentLocation().X-TestValues[TEXT("carriage_start_x")]>5);
         TestValues.Add(TEXT("carriage_end_x"),Carriage->GetActorLocation().X);TestValues.Add(TEXT("carriage_yaw"),Carriage->GetActorRotation().Yaw);
         UE_LOG(LogTemp,Display,TEXT("CHAOS_CARRIAGE %s impulse=%s"),*Carriage->LastContact,*Carriage->LastImpulseNs.ToString());
@@ -340,6 +374,16 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         // Sensor dropout retains its acquisition timestamp, never silently substitutes truth.
         const double SampleBefore=LastSample;bPublishMeasurements=false;Sample();
         Check(TEXT("sensor_dropout_does_not_refresh_timestamp"),LastSample==SampleBefore);
+        bPublishMeasurements=true;
+        const double VehicleBefore=VehicleSampleTime;
+        const double PartBefore=Parts[TEXT("part_wheel_fl")].SampleTime;
+        const FTransform PoseBefore=Parts[TEXT("part_wheel_fl")].Measured;
+        SetObservationProvider(MakeShared<FUnavailableChaosObservationProvider>());
+        Clock+=SamplePeriod+.001;Sample();
+        Check(TEXT("external_sensor_dropout_does_not_substitute_chaos_truth"),
+            VehicleSampleTime==VehicleBefore&&Parts[TEXT("part_wheel_fl")].SampleTime==PartBefore
+            &&Parts[TEXT("part_wheel_fl")].Measured.Equals(PoseBefore));
+        SetObservationProvider(nullptr);
         TestPhase=3;TestTime=0;Stop();
         TestValues.Add(TEXT("motor_scale_before_power_loss"),Robots[0]->TorqueLimitScale);
         Robots[0]->TorqueLimitScale=0;
