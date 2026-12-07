@@ -150,7 +150,9 @@ void UFactoryChaosSimulation::TickDoorCheck(double)
             const double ExpectedOpening=FMath::RadiansToDegrees(FactoryDoorHinge::OpenRadians(false,Rear));
             const bool ReleasedAtPresentation=FMath::Abs(OpenDegrees-ExpectedOpening)<=1.;
             const bool ToolCleared=FMath::Abs(Job.VerifiedWithdrawalCm-FMath::Sqrt(25.*25.+17.5*17.5))<=.5;
-            Passed+=Job.bComplete&&SawGrip&&Peak>25&&ReleasedAtPresentation&&ToolCleared&&Swung&&TestedLatch&&Retained;
+            Passed+=Job.bComplete&&SawGrip&&Peak>25&&ReleasedAtPresentation&&ToolCleared&&Swung&&TestedLatch&&Retained
+                &&Part->Vision.Pickup.Valid()&&Part->Vision.Chassis.Valid();
+            if(Job.bComplete||!bRunning)RecordPartMeasurements(*Row,*Part);
             Row->SetBoolField(TEXT("observed_grip"),SawGrip);
             Row->SetBoolField(TEXT("retained"),Retained);
             Row->SetNumberField(TEXT("released_open_angle_deg"),OpenDegrees);

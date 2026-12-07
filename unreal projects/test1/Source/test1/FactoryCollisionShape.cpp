@@ -611,6 +611,16 @@ bool UFactoryCollisionShape::CookGeometry(const FString& Key,bool SaveSource)
     RecreatePhysicsState();return true;
 }
 
+void UFactoryCollisionShape::UseCookedProductShape(UBodySetup* Setup)
+{
+    check(Setup && !Setup->AggGeom.ConvexElems.IsEmpty());
+    bMeshGeometry=true;
+    bUseArchetypeBodySetup=false;
+    ShapeBodySetup=Setup;
+    bHullDirty=false;
+    RecreatePhysicsState();
+}
+
 void UFactoryCollisionShape::UpdateBodySetup()
 {
     if(!bMeshGeometry){Super::UpdateBodySetup();return;}
@@ -622,6 +632,19 @@ void UFactoryCollisionShape::UpdateBodySetup()
     for(auto& Vertices:ConvexHulls)
     {FKConvexElem Hull;Hull.VertexData=MoveTemp(Vertices);Hull.UpdateElemBox();ShapeBodySetup->AggGeom.ConvexElems.Add(MoveTemp(Hull));}
     ShapeBodySetup->CreatePhysicsMeshes();bHullDirty=false;
+}
+
+bool UFactoryCollisionShape::UseCarrierEnvelope(FVector Extent)
+{
+    if(Extent.GetMin()<=0.)return false;
+    const FString Key=FMD5::HashAnsiString(*FString::Printf(TEXT("seat-carrier-envelope-v1/%d/%d/%d"),
+        FMath::RoundToInt(Extent.X*10000.),FMath::RoundToInt(Extent.Y*10000.),FMath::RoundToInt(Extent.Z*10000.)));
+    if(RestoreGeometry(Key))return true;
+    ConvexHulls.Reset();
+    auto& Box=ConvexHulls.AddDefaulted_GetRef();
+    for(double X:{-Extent.X,Extent.X})for(double Y:{-Extent.Y,Extent.Y})for(double Z:{-Extent.Z,Extent.Z})
+        Box.Add(FVector(X,Y,Z));
+    return CookGeometry(Key,true);
 }
 
 bool UFactoryCollisionShape::UseComponentHulls(USceneComponent* Visual,const FBox& LocalBounds)

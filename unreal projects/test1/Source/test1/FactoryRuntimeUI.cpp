@@ -162,6 +162,11 @@ void AFactoryRuntime::CreatePanel()
     Top->AddSlot().FillWidth(1).VAlign(VAlign_Center)[SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Text).Text_Lambda([this](){return FText::FromString(TEXT("공장 시뮬레이터  ·  ")+StateText()+(bDirty?TEXT("  • 미저장"):TEXT("")));})];
     if(FixedProduction())
     {
+        if(bAssembleRearSeatAsRow)Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("연속 생산"),[this](){
+            if(SupplyEnabled && SupplyMode==ESupplyMode::WhenWheelFree)return;
+            SupplyMode=ESupplyMode::WhenWheelFree;if(!PendingVehicles)RequestVehicle();bNeedsPanel=true;},
+            TAttribute<bool>::CreateLambda([this](){return RunState!=EFactoryRunState::Stopped && RunState!=EFactoryRunState::Fault &&
+                !(SupplyEnabled && SupplyMode==ESupplyMode::WhenWheelFree);}))];
         Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("2대 연속 생산"),[this](){StartTwoVehicleBatch();},
             TAttribute<bool>::CreateLambda([this](){return PendingVehicles==0 && (CanEdit()||RunState==EFactoryRunState::Complete);}))];
         Top->AddSlot().AutoWidth()[Button(TEXT("차체 공급 +1"),[this](){RequestVehicle();})];
@@ -246,7 +251,7 @@ void AFactoryRuntime::CreatePanel()
                         [this,Id](){if(auto* I=Layout.Find(Id)){BeginEdit();I->Robot.SensorsConnected=!I->Robot.SensorsConnected;FinishDiscreteEdit();bNeedsPanel=true;}},Editing)];
                     if(Item->TypeId==TEXT("seat_robot")||Item->TypeId==TEXT("glazing_robot"))
                     {
-                        const auto Required=FFactoryModuleStation::DefaultPorts(Item->TypeId==TEXT("glazing_robot"));
+                        const auto Required=FFactoryModuleStation::DefaultPorts(Item->TypeId==TEXT("glazing_robot"),bAssembleRearSeatAsRow);
                         const auto Current=Item->Robot.CabinPorts.IsSet()?Item->Robot.CabinPorts.GetValue():Required;
                         Label(TEXT("부품 → 전용 장착점 · 실행 순서"),true);
                         for(const FString& P:Required)
@@ -370,7 +375,7 @@ void AFactoryRuntime::CreatePanel()
         Label(TEXT("센서 모니터"),true);
         if(bUseAssemblyIntegration&&ChaosSimulation)
         {
-            Label(TEXT("실제 Chaos 자세·속도를 주기적으로 관측합니다. 카메라 영상 인식/레이저 품질 검사는 아직 연결하지 않았습니다."));
+            Label(TEXT("손목 카메라는 픽업 부품과 차체 기준을 촬영합니다. 카메라 X는 깊이, Y는 오른쪽, Z는 위쪽입니다. 장착 오차와 파지 반력은 Chaos에서 별도로 측정합니다."));
             Rows->AddSlot().AutoHeight().Padding(0,4)[SNew(SCheckBox)
                 .IsChecked_Lambda([this](){return ChaosSimulation->bPublishMeasurements?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
                 .OnCheckStateChanged_Lambda([this](ECheckBoxState V){ChaosSimulation->bPublishMeasurements=V==ECheckBoxState::Checked;})
@@ -398,6 +403,8 @@ void AFactoryRuntime::CreatePanel()
         }
         Pair(Button(TEXT("모든 센서"),[this](){Inspection().ShowAllSensors=true;bNeedsPanel=true;}),Button(TEXT("선택 대상만"),[this](){Inspection().ShowAllSensors=false;bNeedsPanel=true;}));
         auto ValueText=[this](const FString& Id){const auto* C=Inspection().Sensors.Find(Id);if(!C)return FString(TEXT("연결 정보 없음"));const auto& V=C->Latest;
+            if(V.ExposureRecord && V.Connected && V.Valid)
+                return FString::Printf(TEXT("%s · %.3f %s · 촬영 %.2f초"),*V.Label,V.Value,*V.Unit,V.SampleTime);
             const TCHAR* State=V.State()==EFactorySampleState::Disconnected?TEXT("미연결"):V.State()==EFactorySampleState::Invalid?TEXT("측정 무효"):V.State()==EFactorySampleState::Stale?TEXT("오래된 측정"):TEXT("측정 유효");
             return V.Label+TEXT(" · ")+State+(V.State()==EFactorySampleState::Valid?FString::Printf(TEXT("  %.3f %s"),V.Value,*V.Unit):TEXT("  —"));};
         Dynamic([this,ValueText](){const auto* C=Inspection().Sensors.Find(Inspection().SelectedChannel);return ValueText(Inspection().SelectedChannel)+(C?TEXT("\n출처: ")+C->Latest.Source+TEXT("\n대상: ")+ObjectName(C->Latest.ObjectId):FString());});
@@ -435,8 +442,9 @@ void AFactoryRuntime::CreatePanel()
         ModeButton(TEXT("수동 공급"),ESupplyMode::Manual);
         ModeButton(TEXT("주기 자동 공급"),ESupplyMode::Periodic);
         ModeButton(TEXT("완성차 반출 후 공급"),ESupplyMode::OnCompletion);
+        if(bAssembleRearSeatAsRow)ModeButton(TEXT("휠 공정이 비면 자동 공급"),ESupplyMode::WhenWheelFree);
         Number(TEXT("자동 공급 주기 (초)"),[this](){return SupplyPeriod;},[this](double V){SupplyPeriod=FMath::Clamp(V,1.,3600.);NextSupply=SupplyClock+SupplyPeriod;},1,3600);
-        Dynamic([this](){return FString::Printf(TEXT("%s · 대기 %d대 · 반출 %d대"),SupplyMode==ESupplyMode::Manual?TEXT("수동"):SupplyMode==ESupplyMode::Periodic?TEXT("주기 자동"):TEXT("완성 후 공급"),PendingVehicles,ExitedVehicles);});
+        Dynamic([this](){return FString::Printf(TEXT("%s · 대기 %d대 · 반출 %d대"),SupplyMode==ESupplyMode::Manual?TEXT("수동"):SupplyMode==ESupplyMode::Periodic?TEXT("주기 자동"):SupplyMode==ESupplyMode::WhenWheelFree?TEXT("연속 공급"):TEXT("완성 후 공급"),PendingVehicles,ExitedVehicles);});
         Label(TEXT("기본 생산라인"),true);
         Pair(Button(TEXT("로봇 설정 저장"),[this](){SaveLayout(TEXT("A"));},Editing),Button(TEXT("설정 불러오기"),[this](){LoadLayout(TEXT("A"));},Editing));
         Pair(Button(TEXT("전체 보기"),[this](){FitView();}),Button(TEXT("작업장 보기"),[this](){FocusWorkcell();}));
@@ -463,6 +471,7 @@ void AFactoryRuntime::CreatePanel()
             return FText::FromString(FString::Printf(TEXT("반출 %d대 · 공급 대기 %d대"),ExitedVehicles,PendingVehicles));})];
         Chip->AddSlot().AutoHeight()[SNew(STextBlock).Font(Font).AutoWrapText(true).Text_Lambda([this](){
             if(!ChaosSimulation->Failure.IsEmpty())return FText::FromString(ChaosSimulation->Failure);
+            if(bAssembleRearSeatAsRow && ChaosSimulation->HasActiveLine())return FText::FromString(ChaosSimulation->LineWorkText());
             if(ChaosSimulation->bRunning)return FText::FromString(FString::Printf(TEXT("%s · 작업 %d/%d"),
                 *StateText(),ChaosSimulation->CompletedTasks,ChaosSimulation->OperationCount()));
             return FText::FromString(RecentOutfeeds.IsEmpty()?TEXT("차체 공급 대기"):TEXT("최종 검사 및 반출 완료"));})];
@@ -470,6 +479,10 @@ void AFactoryRuntime::CreatePanel()
             FString Lines=FString::Join(RecentOutfeeds,TEXT("\n"));
             if(CompletionInterval>=0.)Lines+=FString::Printf(TEXT("\n반출 간격 %.1f초"),CompletionInterval);
             return FText::FromString(Lines);})];
+        auto WheelPlanning=Button(IsWheelPathPlanningEnabled()?TEXT("휠 자동 경로 계산 · 켜짐"):TEXT("휠 자동 경로 계산 · 꺼짐"),
+            [this](){SetWheelPathPlanningEnabled(!IsWheelPathPlanningEnabled());});
+        WheelPlanning->SetToolTipText(FText::FromString(TEXT("다음 휠부터 적용합니다. 켜면 파지부터 퇴피까지 계획하고, 끄면 저장 경로를 우선 사용합니다.")));
+        Chip->AddSlot().AutoHeight().Padding(0,5,0,0)[WheelPlanning];
         Chip->AddSlot().AutoHeight().Padding(0,5)[Button(TEXT("공정 상세"),[this](){OpenDetails(EFactoryDetailTab::Process);})];
     }
     else if(bUseAssemblyIntegration)

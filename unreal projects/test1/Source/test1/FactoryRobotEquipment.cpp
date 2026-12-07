@@ -1,4 +1,5 @@
 #include "FactoryRobotEquipment.h"
+#include "FactoryWristCamera.h"
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -85,6 +86,12 @@ void UFactoryRobotController::Limits(int32 Axis,double& Min,double& Max,double& 
 {Min=Axis==5?-350:-175;Max=-Min;Speed=45;Acc=90;}
 UFactoryMotionController* AFactoryRobotEquipment::CreateController(){return NewObject<UFactoryRobotController>(this);}
 
+AFactoryRobotEquipment::AFactoryRobotEquipment()
+{
+    WristCamera=CreateDefaultSubobject<UFactoryWristCamera>(TEXT("WristDepthCamera"));
+    WristCamera->SetupAttachment(FunctionalRoot);
+}
+
 void AFactoryRobotEquipment::Configure(const FFactoryLayoutItem& Item,UStaticMesh* Replacement)
 {
     for(int32 I=RobotNodes.Num()-1;I>=0;--I)if(IsValid(RobotNodes[I])){RemoveInstanceComponent(RobotNodes[I]);RobotNodes[I]->DestroyComponent();}
@@ -115,4 +122,5 @@ void AFactoryRobotEquipment::UpdateTool(const FVector&,double)
 {
     if(!MotionController)return;const auto& Q=MotionController->Joints();
     for(int32 I=0;I<JointNodes.Num()&&I<Q.Num();++I)JointNodes[I]->SetRelativeRotation(FRotator(0,Q[I],0));
+    if(!JointNodes.IsEmpty())WristCamera->SetMount(JointNodes.Last()->GetComponentTransform());
 }

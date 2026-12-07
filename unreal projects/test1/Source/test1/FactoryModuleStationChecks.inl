@@ -30,14 +30,17 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
             Row->SetStringField(TEXT("module"),Id);
             Row->SetStringField(TEXT("detail"),Detail);
             Row->SetBoolField(TEXT("passed"),Entry.Value);
+            if(const auto* P=Parts.Find(Id);P && P->FoldingSeat.IsValid())P->FoldingSeat->Record(*Row);
             Row->SetNumberField(TEXT("measured_motion_cm"),TestValues.FindRef(Id+TEXT(".motion")));
             Row->SetNumberField(TEXT("maximum_held_center_displacement_cm"),TestValues.FindRef(Id+TEXT(".held_distance")));
             Row->SetNumberField(TEXT("contact_planning_wall_seconds"),TestValues.FindRef(Id+TEXT(".planning_wall")));
             Row->SetNumberField(TEXT("handling_sim_seconds"),TestValues.FindRef(Id+TEXT(".handling_s")));
             Row->SetNumberField(TEXT("travel_speed_ratio"),TestValues.FindRef(Id+TEXT(".travel_ratio")));
-            if(TestValues.Contains(Id+TEXT(".foot_error")))
+            if(Id!=AFactoryFoldingBench::PartId && TestValues.Contains(Id+TEXT(".foot_error")))
                 Row->SetNumberField(TEXT("worst_final_rail_foot_error_mm"),TestValues[Id+TEXT(".foot_error")]);
             Row->SetBoolField(TEXT("observed_grip"),TestValues.Contains(Id+TEXT(".grip")));
+            if(const double* Tilt=TestValues.Find(Id+TEXT(".pickup_tilt")))
+                Row->SetNumberField(TEXT("measured_rack_tilt_deg"),*Tilt);
             Row->SetNumberField(TEXT("wrist_instance"),TestValues.FindRef(Id+TEXT(".wrist")));
             Row->SetNumberField(TEXT("empty_travel_to_rack_cm"),TestValues.FindRef(Id+TEXT(".empty_travel")));
             Row->SetBoolField(TEXT("mount_intact_at_end"),TestValues.FindRef(Id+TEXT(".mount"))>0.);
@@ -50,7 +53,7 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
                 Row->SetNumberField(TEXT("front_right_anchor_error_mm"),TestValues.FindRef(Id+TEXT(".anchor_R")));
             }
             Row->SetNumberField(TEXT("end_error_mm"),TestValues.FindRef(Id+TEXT(".error")));
-            if(const auto* Installed=Parts.Find(Id))RecordRetainedPose(*Row,*Installed);
+            if(const auto* Installed=Parts.Find(Id))RecordPartMeasurements(*Row,*Installed);
             if (const auto* Set=SeatRow(Id))
             {
                 Row->SetNumberField(TEXT("observed_pickups"),Set->PickupCount);
@@ -71,6 +74,8 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
         }
         auto Report=MakeShared<FJsonObject>();
         RecordPhysicsSettings(*Report);
+        if(FParse::Param(FCommandLine::Get(),TEXT("FactorySeatRepeatStart")))
+            Report->SetBoolField(TEXT("started_at_previous_bench_park"),TestValues.Contains(TEXT("repeat_seat_start")));
         Report->SetStringField(TEXT("scope"),TEXT("Handling station on one parked physical product. Previously passed workpieces remain installed; failed workpieces are reset between cases."));
         if(FParse::Param(FCommandLine::Get(),TEXT("FactoryUpstreamFixture")))
         {
@@ -204,7 +209,11 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
         }
         Clock=.001;
         Sample();
-        TransferTo(ModuleDock(ModuleSequence[ModuleIndex]),ELineStage::DockCabin);
+        // A glass-only selection still follows the normal conveyor hand-off:
+        // settle at the cabin datum first, then index from there to glazing.
+        const bool FirstIsGlass=FFactoryModuleStation::UsesGlassArm(ModuleSequence[ModuleIndex]);
+        if(FirstIsGlass)TestValues.Add(TEXT("initial_cabin_stop"),1.);
+        TransferTo(FirstIsGlass?CabinDock:ModuleDock(ModuleSequence[ModuleIndex]),ELineStage::DockCabin);
         TestPhase=1;
         return;
     }
@@ -216,12 +225,22 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
     if (!bRunning || !Vehicle.IsValid()){Failure=TEXT("시험 차체 또는 운반 제어 소실 · ")+Failure;Finish();return;}
     if (TestPhase==1)
     {
-        StableTime=Docked && MeasuredVehicle.Equals(ModuleDock(ModuleSequence[ModuleIndex]),.2) ? StableTime+Dt : 0;
-        // Check translation and angular tolerance explicitly (quaternion
-        // component tolerance in Equals is too loose to certify docking).
-        if (MeasuredVehicle.GetRotation().AngularDistance(ModuleDock(ModuleSequence[ModuleIndex]).GetRotation())>FMath::DegreesToRadians(.5))StableTime=0;
-        if (StableTime>.4) { TestPhase=2;StableTime=0; }
-        else if ((PhaseTime+=Dt)>150) {Failure=TEXT("실내 도크 도달 실패");Finish();}
+        const bool Intermediate=TestValues.Contains(TEXT("initial_cabin_stop"));
+        const FTransform Dock=Intermediate?CabinDock:ModuleDock(ModuleSequence[ModuleIndex]);
+        StableTime=ConfirmVehicleDock(Dock,Docked)?StableTime+Dt:0.;
+        if(StableTime>.4)
+        {
+            StableTime=0.;
+            if(Intermediate){TestValues.Remove(TEXT("initial_cabin_stop"));TransferTo(ModuleDock(ModuleSequence[ModuleIndex]),ELineStage::DockCabin);}
+            else TestPhase=2;
+        }
+        else if((PhaseTime+=Dt)>150)
+        {
+            Failure=FString::Printf(TEXT("실내 도크 도달 실패 · 차체 편차 mm %s · 운반대 축 오차 %.2f mm"),
+                *((MeasuredVehicle.GetLocation()-Dock.GetLocation())*10.).ToCompactString(),
+                10.*FVector::DotProduct(CarriageTarget-MeasuredCarriage.GetLocation(),RailAxis));
+            Finish();
+        }
         return;
     }
     if (!ModuleSequence.IsValidIndex(ModuleIndex)){Finish();return;}
@@ -249,14 +268,25 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
         }
     }
 #endif
-    const FTransform Rack=FFactoryModuleStation::SupplyPose(Part.Id,ModuleDock(Part.Id),Part.MountInVehicle);
+    if(FParse::Param(FCommandLine::Get(),TEXT("FactorySeatRepeatStart")) && !TestValues.Contains(TEXT("repeat_seat_start")))
+    {
+        const auto* Previous=Parts.Find(AFactoryFoldingBench::PartId);
+        if(!Previous || !FFactoryModuleStation::PrimeRepeatSeatStart(GetOwner(),*Vehicle.Get(),*Previous,Failure))
+        {if(Failure.IsEmpty())Failure=TEXT("후석 작업 후의 손목 시작 자세 누락");Finish();return;}
+        TestValues.Add(TEXT("repeat_seat_start"),1.);
+    }
+    // The feed rail's measured destination is the centre of the collision
+    // body. Its orientation at arrival is fixed by the physical fixture.
+    if(!TestValues.Contains(Part.Id+TEXT(".start_s")))TestRackPose=Part.Rigid->VisualPose();
+    const FTransform Rack=TestRackPose;
     const FString DistanceKey=Part.Id+TEXT(".motion");
     TestValues.FindOrAdd(DistanceKey)=FMath::Max(TestValues.FindRef(DistanceKey),
         FVector::Distance(Part.Rigid->VisualPose().GetTranslation(),Rack.GetTranslation()));
     auto& ModuleStation=Handler(Part.Id);
     if(!TestValues.Contains(Part.Id+TEXT(".start_s")))TestValues.Add(Part.Id+TEXT(".start_s"),Clock);
     const FString PreviousWrist=FFactoryModuleStation::UsesGlassArm(Part.Id)?TEXT("previous_glass_wrist"):TEXT("previous_seat_wrist");
-    const auto State=ModuleStation.Step(GetOwner(),*Vehicle.Get(),Part,Dt,Clock,MaxSampleAge,ActualVacuumPressurePa);
+    if(!Part.Vision.Chassis.Valid())ReuseLockedChassisView(Part);
+    const auto State=ModuleStation.Step(GetOwner(),*Vehicle.Get(),Part,Dt,Clock,MaxSampleAge,ActualVacuumPressurePa,ModuleDock(Part.Id),MeasuredCarriage);
     if(ModuleStation.CushionAnchorErrorMm.X>=0.)
     {
         TestValues.FindOrAdd(Part.Id+TEXT(".anchor_L"))=ModuleStation.CushionAnchorErrorMm.X;
@@ -271,6 +301,13 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
             TestValues.Add(Part.Id+TEXT(".pickup_x"),Center.X);
             TestValues.Add(Part.Id+TEXT(".pickup_y"),Center.Y);
             TestValues.Add(Part.Id+TEXT(".pickup_z"),Center.Z);
+            if(Part.Id==TEXT("module:Seat_Front_L"))
+            {
+                const FVector RackUp=(Part.MountInVehicle*ModuleDock(Part.Id)).GetUnitAxis(EAxis::Z);
+                const FVector SeatUp=Part.Rigid->VisualPose().GetUnitAxis(EAxis::Z);
+                const double Tilt=FMath::Acos(FMath::Clamp(RackUp.Dot(SeatUp),-1.,1.));
+                TestValues.Add(Part.Id+TEXT(".pickup_tilt"),FMath::RadiansToDegrees(Tilt));
+            }
         }
         const FVector Pickup(TestValues.FindRef(Part.Id+TEXT(".pickup_x")),TestValues.FindRef(Part.Id+TEXT(".pickup_y")),
             TestValues.FindRef(Part.Id+TEXT(".pickup_z")));
@@ -299,11 +336,18 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
     FString RowIssue;
     const auto* SeatSet=SeatRow(Part.Id);
     const bool Together=!SeatSet || SeatSet->CheckVisuals(Part.Rigid->VisualPose(),RowIssue);
-    const bool Passed=State==EFactoryModuleStep::Complete && HandoffValid && Together && Part.bMounted && !IsValid(Part.Grip)
+    int32 TestFixtureRank=INDEX_NONE;
+    const bool ExpectUpright=Runtime()->bAssembleRearSeatAsRow && Part.Id==TEXT("module:Seat_Front_L") &&
+        !FParse::Value(FCommandLine::Get(),TEXT("FactorySeatFixtureRank="),TestFixtureRank);
+    const double* PickupTilt=TestValues.Find(Part.Id+TEXT(".pickup_tilt"));
+    const bool SupplyPoseValid=!ExpectUpright || (PickupTilt && *PickupTilt<=Part.Settings.AngleDeg);
+    const bool Passed=State==EFactoryModuleStep::Complete && Part.Vision.Pickup.Valid() && Part.Vision.Chassis.Valid()
+        && HandoffValid && Together && SupplyPoseValid && Part.bMounted && !IsValid(Part.Grip)
         && TestValues.FindRef(Part.Id+TEXT(".held_distance"))>25 && TestValues.FindRef(Part.Id+TEXT(".hold"))>=.25
         && !UFactoryPhysicsConstraint::Broken(Part.Mount) && Part.SpeedMps<=.01 && Part.ErrorMm<=5;
     const FString Detail=!HandoffValid && State==EFactoryModuleStep::Complete ?
-        TEXT("연속 공정 공구 동일성 또는 빈 공구 이송 거리 확인 실패") : Passed?ModuleStation.Status:
+        TEXT("연속 공정 공구 동일성 또는 빈 공구 이송 거리 확인 실패") :
+        !SupplyPoseValid && State==EFactoryModuleStep::Complete?FString(TEXT("왼쪽 앞좌석 픽업 시 공급 자세 기울기 초과")):Passed?ModuleStation.Status:
         State==EFactoryModuleStep::Complete&&!Together?RowIssue:ModuleStation.Error;
     UE_LOG(LogTemp,Display,TEXT("MODULE_STATION_CHECK %s pass=%d detail=%s"),*Part.Id,Passed,*Detail);
     TestResults.Add({Part.Id+TEXT("|")+Detail,Passed});

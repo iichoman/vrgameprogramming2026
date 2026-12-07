@@ -29,6 +29,8 @@ class TEST1_API AFactoryRobotEquipment : public AFactoryEquipment
 {
     GENERATED_BODY()
 public:
+    AFactoryRobotEquipment();
+    UPROPERTY(VisibleAnywhere,Category="Factory|Sensors") TObjectPtr<class UFactoryWristCamera> WristCamera;
     virtual void Configure(const FFactoryLayoutItem&,UStaticMesh* = nullptr) override;
     virtual void UpdateTool(const FVector&,double) override;
 protected:

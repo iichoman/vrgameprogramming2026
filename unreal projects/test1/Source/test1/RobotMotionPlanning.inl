@@ -39,6 +39,7 @@ bool ARobotArm::QueueTCPMotion(const FTransform& World,bool bLinear)
     SegmentDuration=SegmentElapsed=0;bMotionBlocked=false;
     PlannedWaypoints=0;PlannedMotionSeconds=0;LastIKIterations=0;
     MotionScene.Capture(*this,MotionPart.Get(),bMotionHolding);SceneAge=0;
+    if(bWheelTool)MotionScene.AddJawEnvelope(*this,!bMotionHolding);
     UE_LOG(LogTemp,Verbose,TEXT("MOTION_REQUEST %s base=%s from=%s goal=%s angle=%.2f joints=%s"),*GetName(),*GetActorLocation().ToString(),*From.GetLocation().ToString(),*World.GetLocation().ToString(),FMath::RadiansToDegrees(From.GetRotation().AngularDistance(World.GetRotation())),*FString::JoinBy(Angles,TEXT(","),[](double Q){return FString::Printf(TEXT("%.2f"),FMath::RadiansToDegrees(Q));}));
     LastStatus=bLinear?TEXT("자세 유지 직선 경로 계산 중"):TEXT("현재 자세 기준 이동 경로 계산 중");
     return true; // Request accepted; IsAtJointTarget stays false until execution settles.
@@ -71,6 +72,34 @@ bool ARobotArm::CommandLinearTCPWorld(const FTransform& World,double PeakSpeedCm
     if(!FMath::IsFinite(PeakSpeedCmPerSecond)||PeakSpeedCmPerSecond<=0){LastStatus=TEXT("직선 이동 속도가 유효하지 않습니다.");return false;}
     if(!QueueTCPMotion(World,true))return false;
     PendingMotion->LinearPeakSpeedCmPerSecond=PeakSpeedCmPerSecond;return true;
+}
+bool ARobotArm::CommandAssemblyTrajectory(const FRobotMotionTrajectory& Leg,const FTransform& Goal,bool UnloadedRetreat)
+{
+    if(Leg.Samples.Num()<2)return false;
+    if(!(UnloadedRetreat?CommandUnloadedRetreat(Goal,10.):QueueTCPMotion(Goal,Leg.bLinear)))return false;
+    auto& R=*PendingMotion;
+    R.bAssemblyPath=true;R.bTriedTaughtRoute=true;R.AssemblyDuration=Leg.Duration;
+    R.Trial=Leg;R.Trial.bAssemblyPath=true;R.Trial.StartTCP=R.From;R.Trial.GoalTCP=R.Goal;
+    FRobotIKSettings IK;IK.MaxRestarts=0;IK.MaxIterations=100;IK.PositionToleranceCm=.005;IK.OrientationToleranceRadians=.0001;
+    auto RejectCorrection=[&](){LastStatus=TEXT("실측과 생성 경로의 연결 자세 불일치");PendingMotion.Reset();return false;};
+    const int32 Last=Leg.Samples.Num()-1;
+    for(int32 I=0;I<6;++I)
+        if(FMath::Abs(R.Start[I]-Leg.Samples[0][I])>FMath::DegreesToRadians(5.))return RejectCorrection();
+    R.Trial.Samples[0]=R.Start;
+    for(int32 I=1;I<=Last;++I)
+    {
+        if(!Leg.bLinear&&I!=Last)continue;
+        FTransform Target=R.Goal;
+        if(Leg.bLinear)Target.Blend(R.From,R.Goal,double(I)/Last);
+        auto Sol=FRobotKinematics::SolveInverseKinematics(Definitions,ToolInLastJointCm,Target.GetRelativeTransform(R.Base),Leg.Samples[I],IK);
+        if(!Sol.IsSuccess())return RejectCorrection();
+        for(int32 J=0;J<6;++J)
+            if(!FRobotMotionPlanner::ClosestEquivalent(Definitions[J],Leg.Samples[I][J],Sol.JointRadians[J])
+                ||FMath::Abs(Sol.JointRadians[J]-Leg.Samples[I][J])>FMath::DegreesToRadians(5.))return RejectCorrection();
+        R.Trial.Samples[I]=MoveTemp(Sol.JointRadians);
+    }
+    R.Phase=FRobotMotionRequest::EPhase::Check;
+    return true;
 }
 bool ARobotArm::PlanJointMove(const TArray<double>& Goal)
 {
@@ -182,6 +211,7 @@ bool ARobotArm::AdvanceMotionPlanning()
         }
         if(R.Phase==FRobotMotionRequest::EPhase::Build)
         {
+            if(R.bAssemblyPath)return Reject(R.Failure);
             if(R.Trial.Samples.IsEmpty())
             {
                 ++R.Route;R.Trial.StartTCP=R.From;R.Trial.GoalTCP=R.Goal;R.Trial.bLinear=R.bLinear;
@@ -248,7 +278,7 @@ bool ARobotArm::AdvanceMotionPlanning()
                 // peak TCP speed. Slower physical motion, unchanged tolerances.
                 if(R.bLinear&&ChaosPhysics&&ChaosPhysics->Active())
                     R.Trial.Duration=FMath::Max(R.Trial.Duration,1.875*FVector::Distance(R.From.GetLocation(),R.Goal.GetLocation())/R.LinearPeakSpeedCmPerSecond);
-                R.NominalDuration=R.Trial.Duration;R.Scale=0;StartPreview();continue;
+                R.NominalDuration=FMath::Max(R.Trial.Duration,R.AssemblyDuration);R.Scale=0;StartPreview();continue;
             }
             const auto& A=R.Trial.Samples[R.Edge];const auto& B=R.Trial.Samples[R.Edge+1];
             if(!R.EdgeSteps)
@@ -319,7 +349,7 @@ bool ARobotArm::AdvanceMotionPlanning()
             {
                 // Keep the full continuous reference. No waypoint stop/start
                 // cycle and no geometry shortcut that can cut an insertion arc.
-                FactoryTaughtRoute::Bake(FactoryRouteId,R);
+                if(!R.bAssemblyPath)FactoryTaughtRoute::Bake(FactoryRouteId,R);
                 Install();
                 UE_LOG(LogTemp,Display,TEXT("MOTION_READY %s linear=%d route=%d work=%u active_wall_s=%.3f duration=%.3f wrist_delta=%.2f"),
                     *GetName(),R.bLinear,R.Route,R.PlanningOperations,R.ElapsedPlanning+FPlatformTime::Seconds()-Begin,SegmentDuration,FMath::RadiansToDegrees(Targets[5]-R.Start[5]));

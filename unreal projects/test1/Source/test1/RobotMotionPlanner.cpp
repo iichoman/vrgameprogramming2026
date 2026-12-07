@@ -1,5 +1,6 @@
 #include "RobotMotionPlanner.h"
 #include "RobotArm.h"
+#include "FactoryWristCamera.h"
 #include "FactoryCollisionShape.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -284,12 +285,18 @@ bool Visible(const UStaticMeshComponent* C)
 bool InPart(const USceneComponent* C,const USceneComponent* Root){return Root&&(C==Root||C->IsAttachedTo(Root));}
 }
 
-void FRobotMotionScene::Capture(ARobotArm& Arm,USceneComponent* Part,bool Held)
+void FRobotMotionScene::Capture(ARobotArm& Arm,USceneComponent* Part,bool Held,const FTransform* TCPInPart,const FTransform* InstalledPart)
 {
     Contact=Part;bHeld=Held;Shapes.Reset();Obstacles.Reset();bHasCollisionPrimitives=false;
     if(IsValid(Part))ContactInTCP=Part->GetComponentTransform().GetRelativeTransform(Arm.GetTCPWorld());
     for(const auto& B:Arm.MeshBindings)if(B.Mesh&&B.JointIndex>=0)
         Shapes.Add({B.Mesh->GetBoundingBox(),B.RelativePoseCm,B.JointIndex,false,B.Mesh.Get()});
+    if(Arm.WristCamera && Arm.WristCamera->GetStaticMesh())
+    {
+        UStaticMesh* Mesh=Arm.WristCamera->GetStaticMesh();
+        const FTransform Dome(FQuat::Identity,Arm.WristCamera->LensInWristCm,Arm.WristCamera->GetRelativeScale3D());
+        Shapes.Add({Mesh->GetBoundingBox(),Dome,5,false,Mesh});
+    }
     for(TActorIterator<AActor> It(Arm.GetWorld());It;++It)
     {
         if(It->ActorHasTag(TEXT("FactoryPhysicsProxy")))continue;
@@ -302,10 +309,14 @@ void FRobotMotionScene::Capture(ARobotArm& Arm,USceneComponent* Part,bool Held)
         for(auto* C:Components)if(Visible(C))
         {
             if(Held&&InPart(C,Part))
-                Shapes.Add({C->GetStaticMesh()->GetBoundingBox(),C->GetComponentTransform().GetRelativeTransform(Arm.GetTCPWorld()),5,true,C->GetStaticMesh()});
+            {
+                const FTransform Local=TCPInPart?C->GetComponentTransform().GetRelativeTransform(Part->GetComponentTransform())*TCPInPart->Inverse():
+                    C->GetComponentTransform().GetRelativeTransform(Arm.GetTCPWorld());
+                Shapes.Add({C->GetStaticMesh()->GetBoundingBox(),Local,5,true,C->GetStaticMesh()});
+            }
             else
             {
-                const auto World=C->GetComponentTransform();
+                const auto World=InstalledPart&&InPart(C,Part)?C->GetComponentTransform().GetRelativeTransform(Part->GetComponentTransform())*(*InstalledPart):C->GetComponentTransform();
                 const auto Bounds=C->GetStaticMesh()->GetBoundingBox().TransformBy(World);
                 // Broad phase only. An object can move into this volume later;
                 // membership is refreshed at 10 Hz while servo transforms at 120 Hz.
@@ -313,6 +324,19 @@ void FRobotMotionScene::Capture(ARobotArm& Arm,USceneComponent* Part,bool Held)
                     Obstacles.Add({C,World,Bounds});
             }
         }
+    }
+}
+void FRobotMotionScene::AddJawEnvelope(const ARobotArm& Arm,bool Open)
+{
+    const auto& Jaw=Arm.WheelJaw;
+    const double Radius=100.*Jaw.PadRadiusM;
+    // Include the pad stroke from closed to open in the unloaded envelope.
+    const double Stroke=Open?Radius:0.;
+    const FVector Extent(Radius,Radius+Stroke*.5,Radius);
+    for(double Side:{-1.,1.})for(double Height:{-1.,1.})
+    {
+        const FVector Centre(Height*Jaw.HalfPadSpacingCm,Side*(Jaw.HalfOpeningCm+Stroke*.5),0.);
+        Shapes.Add({FBox(-Extent,Extent),FTransform(Centre),5,false,nullptr,true});
     }
 }
 bool FRobotMotionScene::IsGeometryReady() const
@@ -359,9 +383,34 @@ bool FRobotMotionScene::Clear(const ARobotArm& Arm,const TArray<double>& Q,FStri
     ON_SCOPE_EXIT{static int SlowLogged=0;const double Ms=1000*(FPlatformTime::Seconds()-Started);if(Ms>8&&SlowLogged++<25)UE_LOG(LogTemp,Display,TEXT("MOTION_QUERY_SLOW %s %.2fms %s"),*Arm.GetName(),Ms,*Reason);};
     FTransform TCP;TArray<FTransform> Frames;
     if(!FRobotKinematics::ForwardKinematics(Arm.GetDefinitions(),Q,Arm.ToolInLastJointCm,TCP,&Frames))return false;
+    // A held part is no longer an obstacle in the world snapshot. Test it
+    // against the upstream links in their moving frames, including the forearm.
+    if(bHeld&&Shapes.ContainsByPredicate([](const FRobotMotionShape& S){return S.bTool;}))
+    {
+        for(const auto& Link:Shapes)
+        {
+            if(Link.bPayload||Link.bTool||Link.Joint>=4||!Link.Mesh.IsValid())continue;
+            const FTransform LinkPose=Link.Local*Frames[Link.Joint];
+            const FBox LinkBox=Link.Bounds.TransformBy(LinkPose);
+            for(const auto& Payload:Shapes)
+            {
+                if(!Payload.bPayload)continue;
+                const FTransform PartPose=Payload.Local*TCP;
+                if(!LinkBox.Intersect(Payload.Bounds.TransformBy(PartPose)))continue;
+                const auto A=Geometry(Link.Mesh.Get()),B=Geometry(Payload.Mesh.Get());
+                if(!Ready(A)||!Ready(B)||A->Nodes.IsEmpty()||B->Nodes.IsEmpty())
+                {Reason=TEXT("운반 부품/링크 형상 준비 중");return false;}
+                const FMatrix IntoLink=PartPose.ToMatrixWithScale()*LinkPose.ToInverseMatrixWithScale();
+                if(MeshesIntersect(*A,0,*B,0,IntoLink,nullptr)
+                    ||Inside(*A,FVector(IntoLink.TransformPosition(B->Triangles[0].A)))
+                    ||Inside(*B,PartPose.InverseTransformPosition(LinkPose.TransformPosition(A->Triangles[0].A))))
+                {Reason=FString::Printf(TEXT("운반 부품 %s / 링크 %d (%s)"),*Payload.Mesh->GetName(),Link.Joint+1,*Link.Mesh->GetName());return false;}
+            }
+        }
+    }
     for(const auto& S:Shapes)
     {
-        const FTransform Pose=S.Local*(S.bPayload?TCP:Frames[S.Joint])*Arm.GetActorTransform();
+        const FTransform Pose=S.Local*((S.bPayload||S.bTool)?TCP:Frames[S.Joint])*Arm.GetActorTransform();
         const FVector Extent=S.Bounds.GetExtent()*Pose.GetScale3D().GetAbs();
         const FTransform BoxPose(Pose.GetRotation(),Pose.TransformPosition(S.Bounds.GetCenter()));
         const FBox BoxBounds=FBox(-Extent,Extent).TransformBy(BoxPose);

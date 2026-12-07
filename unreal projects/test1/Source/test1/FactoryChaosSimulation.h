@@ -7,6 +7,9 @@
 #include "FactoryRearSeatParts.h"
 #include "FactoryFrontSeatAttachments.h"
 #include "FactorySeatRow.h"
+#include "FactoryFoldingBench.h"
+#include "FactoryAssemblyPathPlanner.h"
+#include "FactoryWristCamera.h"
 #include "FactoryChaosSimulation.generated.h"
 class AFactoryPhysicsBody;
 class AFactoryRuntime;
@@ -14,11 +17,13 @@ class ARobotArm;
 class UPhysicsConstraintComponent;
 class FJsonObject;
 struct FRobotControlFeedback;
+struct FFactoryPipeline;
 
 struct FFactoryChaosPart
 {
     FString Id,Type;
     TWeakObjectPtr<AFactoryPhysicsBody> Rigid;
+    TWeakObjectPtr<AFactoryFoldingBench> FoldingSeat;
     FTransform MountInVehicle,TCPInPart;
     FTransform DoorHingeInPart=FTransform::Identity;
     UPhysicsConstraintComponent* Supply=nullptr;
@@ -31,14 +36,20 @@ struct FFactoryChaosPart
     uint32 StationToolId = 0;
     FString SensorRobotId;
     FFactoryRobotSettings Settings;
+    FFactoryWristSurvey Vision;
+    FTransform SupplyDatum=FTransform::Identity;
     double EmptyToolTravelCm = 0.;
     double ContactPlanWallSeconds = 0.;
+    double SeatStationSeconds=0.,TimedCarrySeconds=0.,TimedEmptySeconds=0.,PeakTimedCarryCmS=0.;
+    double SeatIngressSeconds=0.,SeatSearchSeconds=0.,SeatRouteEstimate=0.;
+    int32 SeatPlannedPoses=0,SeatGripCandidates=0,SeatEdgeChecks=0;
     bool bUsedSeatRoute=false;
     TArray<FFactorySeatMountPoint> RowDatums;
     FVector FeedGoal=FVector::ZeroVector,FeedAxis=FVector::ForwardVector;
-    double FeedIntegral=0.;
+    double FeedIntegral=0., FeedStartedAt=0.;
     bool bFeedArrived=false;
     bool bMounted=false;
+    double WheelRadiusM=.33,WheelWidthM=.20;
     UPhysicsConstraintComponent* CreateAssemblyMount(AActor* Owner,AFactoryPhysicsBody& Car,const FTransform& Pose) const;
     bool IsRetainedOn(const AFactoryPhysicsBody* Car) const;
 };
@@ -54,6 +65,7 @@ struct FFactoryChaosJob
     bool bCommanded=false,bComplete=false;
     int ResumeStage=-1,RecoveryAttempts=0;
     int LoadedDoorAlignments=0;
+    int32 RouteHits=0,OnlinePlans=0;
     double PreviousAlignmentResidual=0.;
     FTransform RecoveryTarget;
     FVector ReleasedTCPInVehicle=FVector::ZeroVector;
@@ -62,6 +74,15 @@ struct FFactoryChaosJob
     TOptional<FVector> PadClearanceEndInVehicle;
     double VerifiedWithdrawalCm=0.;
     bool bHaltedAtWithdrawalEnd=false;
+    TOptional<bool> AutoWheelPath; // Latched after the feed sensor accepts this wheel.
+    TSharedPtr<FAssemblyPath> AssemblyPath;
+    FAssemblyPathInput PathInput;
+    double WheelWithdrawalCm() const { return AssemblyPath ? PathInput.Withdrawal : 30.; }
+    FString PathCache,ForbiddenPair;
+    double PlanStartWall=-1.,SearchWall=0.,FirstPassedWall=-1.,RetreatAt=-1.,RetentionSeconds=0.;
+    int32 ForbiddenContacts=0;
+    uint8 CommandedAssemblyLegs=0;
+    FDateTime PlanRequestedUtc,PlanPassedUtc;
 };
 
 /** Factory production path: world physics clock, observed state, no internal pose integrator. */
@@ -73,9 +94,12 @@ public:
     UFactoryChaosSimulation();
     virtual ~UFactoryChaosSimulation() override;
     bool Start();
+    bool TryAdmitQueuedVehicle();
+    FString LineWorkText() const;
+    bool HasActiveLine() const;
     void Stop();
     void Clear();
-    bool IsPrepared() const {return Vehicle.IsValid();}
+    bool IsPrepared() const {return Vehicle.IsValid()||Pipeline.IsValid();}
     FString Summary() const;
     FString ActiveProcessName() const;
     int32 OperationCount() const { return Jobs.Num()+ModuleSequence.Num(); }
@@ -109,27 +133,53 @@ public:
     void TickDoorCheck(double Dt);
     bool TickCycleCheck();
 private:
+    friend struct FFactoryPipeline;
+    TSharedPtr<FFactoryPipeline> Pipeline;
+    TWeakObjectPtr<UFactoryChaosSimulation> LineOwner;
+    UPROPERTY(Transient) TArray<TObjectPtr<UFactoryChaosSimulation>> Following;
+    TArray<TWeakObjectPtr<AActor>> ProductVisuals;
+    TArray<TWeakObjectPtr<UStaticMeshComponent>> ShippedMeshes;
+    TMap<TWeakObjectPtr<UPrimitiveComponent>,ECollisionEnabled::Type> ShippedCollision;
+    int32 LineNumber=0;
+    double AdmittedAt=0.,DockWaitSeconds=0.;
+    bool bShipped=false;
+    TOptional<FTransform> WaitingDock;
+    void StepProduct(float Dt);
+    void ReleaseProductBodies();
+    void RetireProduct();
+    void HoldProduct();
+    void BeginLineIfEnabled();
+    FString SensorPrefix() const {return LineNumber>0?TEXT("product/")+ProductId.ToString(EGuidFormats::Digits)+TEXT("/"):FString();}
+    bool CheckPipelineBatch();
+    UFactoryChaosSimulation* LineRoot() { return LineOwner.IsValid()?LineOwner.Get():this; }
+    const UFactoryChaosSimulation* LineRoot() const { return LineOwner.IsValid()?LineOwner.Get():this; }
     bool InstallStationTestFixture(const TArray<FString>& Modules);
     AFactoryRuntime* Runtime() const;
     TArray<TWeakObjectPtr<AFactoryPhysicsBody>> Bodies;
     TArray<TWeakObjectPtr<AFactoryPhysicsBody>> InstalledBodies;
     bool bUsesMountedChannel = false;
+    ECollisionChannel MountedChannel=ECC_GameTraceChannel2;
     void RegisterInstalledBody(AFactoryPhysicsBody* NewBody);
     void UnregisterInstalledBody(AFactoryPhysicsBody* Detached);
     void ClearInstalledPairs();
     void UpdateVacuumGrips(double Dt);
     TArray<TPair<TWeakObjectPtr<USceneComponent>,FTransform>> ResetVisuals;
     TArray<UPhysicsConstraintComponent*> Connections;
+    TWeakObjectPtr<UPhysicsConstraintComponent> ChassisClamp;
     TArray<FFactoryChaosJob> Jobs;
+    TMap<TWeakObjectPtr<ARobotArm>,double> DoorReturnStarts;
+    TSet<TWeakObjectPtr<ARobotArm>> ParkedDoorArms;
+    bool ReturnDoorArms(double Dt,const TSet<ARobotArm*>& Busy);
     enum class ELineStage : uint8 { DockWheels, Wheels, DockCabin, Cabin, DockDoors, Doors, Inspection, Outfeed };
     ELineStage LineStage = ELineStage::DockWheels;
+    ELineStage WaitingStage = ELineStage::DockWheels;
     FTransform WheelStation,CabinDock,DoorStation;
     // This component owns one product's parts, jobs and station progress.
     // IDs in Parts are local to this vehicle.
     FGuid ProductId;
     FFactoryModuleStation SeatHandler,GlassHandler;
-    FFactoryModuleStation& Handler(const FString& Id){return FFactoryModuleStation::UsesGlassArm(Id)?GlassHandler:SeatHandler;}
-    const FFactoryModuleStation& Handler(const FString& Id) const {return FFactoryModuleStation::UsesGlassArm(Id)?GlassHandler:SeatHandler;}
+    FFactoryModuleStation& Handler(const FString& Id){auto* Root=LineRoot();return FFactoryModuleStation::UsesGlassArm(Id)?Root->GlassHandler:Root->SeatHandler;}
+    const FFactoryModuleStation& Handler(const FString& Id) const {auto* Root=LineRoot();return FFactoryModuleStation::UsesGlassArm(Id)?Root->GlassHandler:Root->SeatHandler;}
     FTransform ModuleDock(const FString& Id) const
     {
         FTransform Dock=CabinDock;
@@ -139,6 +189,7 @@ private:
     TMap<FString,double> GroupStart,GroupEnd;
     FFactoryRearSeatParts RearSeatParts;
     FFactorySeatRow FrontRow,RearRow;
+    TWeakObjectPtr<AFactoryFoldingBench> FoldingBench;
     const FFactorySeatRow* SeatRow(const FString& Id) const
     {
         return Id == TEXT("module:Seat_Front_Row") ? &FrontRow : Id == TEXT("module:Seat_Rear_Row") ? &RearRow : nullptr;
@@ -150,14 +201,17 @@ private:
     bool InspectProduct(FString& Detail) const;
     void WriteProductResult(bool Passed) const;
     static void RecordPhysicsSettings(FJsonObject& Report);
-    void RecordRetainedPose(FJsonObject& Row,const FFactoryChaosPart& Part) const;
+    FTransform TestRackPose=FTransform::Identity;
+    void RecordPartMeasurements(FJsonObject& Row,const FFactoryChaosPart& Part) const;
     FTransform MeasuredVehicle,MeasuredCarriage;
+    bool ConfirmVehicleDock(const FTransform& Dock,bool CarriageSettled);
     FVector MeasuredCarriageVelocity=FVector::ZeroVector;
     FVector CarriageTarget;
     FVector RailAxis=FVector::ForwardVector;
 
     double PhaseTime=0,StableTime=0,LastSample=-1,TotalMassKg=0;
     bool ConfigureFeed(FFactoryChaosPart& Part,const FTransform& Pickup);
+    bool ConnectFeedRail(FFactoryChaosPart& Part);
     void AdvanceFeeds(double Dt);
     void AddTransferBed(FVector From,FVector To,double WidthCm);
     TArray<TWeakObjectPtr<UStaticMeshComponent>> TransferBeds;
@@ -166,8 +220,17 @@ private:
     bool Prepare();
     AFactoryPhysicsBody* AddBody(USceneComponent* Root,const FString& Id,double Mass,FBox Bounds);
     void StepJob(FFactoryChaosJob& Job,double Dt);
+    void ReuseLockedChassisView(FFactoryChaosPart& Part) const;
     void Fault(const FString& Reason,const FFactoryChaosJob* Job=nullptr);
     bool Move(FFactoryChaosJob& Job,const FTransform& Goal);
+    FString SingleWheelCase;
+    bool bStockWheelFixture=false;
+    FVector DefaultSupplyCentre=FVector::ZeroVector,ShiftedSupplyCentre=FVector::ZeroVector;
+    bool PlanWheel(FFactoryChaosJob& Job,FFactoryChaosPart& Part,const FTransform& Mount,const FVector& Out);
+    void ObserveWheelContacts(ARobotArm& Arm,AFactoryPhysicsBody& Wheel);
+    void WheelContact(AFactoryPhysicsBody& Body,AActor* Other,UPrimitiveComponent* Component);
+    void AddWheelCaseJig(const FVector& Supply,const FVector& Mount);
+    bool RecordWheelCase(FJsonObject& Report) const;
     bool BeginRecovery(FFactoryChaosJob& Job,const FRobotControlFeedback& Feedback);
     void Sample();
     bool DriveCarriage(double Dt);

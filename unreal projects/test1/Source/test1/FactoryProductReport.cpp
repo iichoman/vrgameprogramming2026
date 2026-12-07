@@ -40,8 +40,49 @@ void UFactoryChaosSimulation::RecordPhysicsSettings(FJsonObject& Report)
     Report.SetObjectField(TEXT("physics_settings"),Settings);
 }
 
-void UFactoryChaosSimulation::RecordRetainedPose(FJsonObject& Row,const FFactoryChaosPart& Part) const
+void UFactoryChaosSimulation::RecordPartMeasurements(FJsonObject& Row,const FFactoryChaosPart& Part) const
 {
+    auto RecordView=[&](const TCHAR* Name,const FFactoryWristReading& View)
+    {
+        if(View.Attempts==0)return;
+        auto Data=MakeShared<FJsonObject>();
+        Data->SetStringField(TEXT("robot"),View.CameraId);Data->SetBoolField(TEXT("registered"),View.Valid());
+        if(!View.ReusedFrom.IsEmpty())Data->SetStringField(TEXT("same_clamped_vehicle_exposure_from"),View.ReusedFrom);
+        Data->SetNumberField(TEXT("visible_marks"),View.Visible);Data->SetNumberField(TEXT("frames"),View.Attempts);
+        Data->SetNumberField(TEXT("frame_sim_s"),View.AttemptAt);
+        Data->SetStringField(TEXT("camera_world_cm"),View.CameraWorld.ToString());
+        if(View.Valid())
+        {
+            Data->SetStringField(TEXT("centre_in_camera_cm"),View.CentreInCameraCm.ToString());
+            Data->SetStringField(TEXT("observed_world_cm"),View.ObjectWorld.ToString());
+            Data->SetNumberField(TEXT("fit_rms_mm"),View.ResidualMm);
+        }
+        else Data->SetStringField(TEXT("loss"),View.Reason);
+        Row.SetObjectField(Name,Data);
+    };
+    RecordView(TEXT("wrist_pickup"),Part.Vision.Pickup);
+    RecordView(TEXT("wrist_chassis"),Part.Vision.Chassis);
+    if(Part.Vision.Chassis.Valid())
+    {
+        const auto& Car=Part.Vision.Chassis;
+        Row.SetStringField(TEXT("mount_in_camera_cm"),(Part.MountInVehicle*Car.ObjectWorld).GetRelativeTransform(Car.CameraWorld).ToString());
+    }
+    if(Part.SeatStationSeconds>0.)Row.SetNumberField(TEXT("seat_station_active_sim_s"),Part.SeatStationSeconds);
+    if(Part.SeatIngressSeconds>0.)Row.SetNumberField(TEXT("rear_aperture_sim_s"),Part.SeatIngressSeconds);
+    if(Part.SeatPlannedPoses>0 || Part.SeatSearchSeconds>0.)
+    {
+        Row.SetNumberField(TEXT("ingress_pose_count"),Part.SeatPlannedPoses);
+        Row.SetNumberField(TEXT("ingress_edge_checks"),Part.SeatEdgeChecks);
+        Row.SetNumberField(TEXT("grasp_candidates_checked"),Part.SeatGripCandidates);
+        Row.SetNumberField(TEXT("ingress_search_wall_s"),Part.SeatSearchSeconds);
+        Row.SetNumberField(TEXT("ingress_estimated_transfer_s"),Part.SeatRouteEstimate);
+    }
+    if(Part.TimedCarrySeconds>0. || Part.TimedEmptySeconds>0.)
+    {
+        Row.SetNumberField(TEXT("timed_carry_sim_seconds"),Part.TimedCarrySeconds);
+        Row.SetNumberField(TEXT("timed_empty_sim_seconds"),Part.TimedEmptySeconds);
+        Row.SetNumberField(TEXT("peak_timed_carry_cm_s"),Part.PeakTimedCarryCmS);
+    }
     if(!Vehicle.IsValid() || !Part.IsRetainedOn(Vehicle.Get()))return;
     const FTransform InCar=Part.Rigid->VisualPose().GetRelativeTransform(Vehicle->VisualPose());
     const FVector OffsetMm=10.*(InCar.GetLocation()-Part.MountInVehicle.GetLocation());
@@ -58,7 +99,7 @@ void UFactoryChaosSimulation::RecordRetainedPose(FJsonObject& Row,const FFactory
 
 void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
 {
-    if(!ProductId.IsValid())return;
+    if(!ProductId.IsValid()||!SingleWheelCase.IsEmpty())return;
     // Isolated station and fault-injection runs write their own test reports.
     for(const TCHAR* Flag:{TEXT("FactoryChaosTest"),TEXT("FactoryModuleStationTest"),TEXT("FactoryDoorStationTest"),
         TEXT("FactoryChaosWheelsOnly"),TEXT("FactoryChaosBreakGripTest"),TEXT("FactoryChaosRecoveryTest"),TEXT("FactoryNoGripTest")})
@@ -67,7 +108,15 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
     RecordPhysicsSettings(*Report);
     const FString Id=ProductId.ToString(EGuidFormats::Digits);
     Report->SetStringField(TEXT("product_id"),Id);
-    Report->SetStringField(TEXT("recipe"),TEXT("Camry_fixed_line_front_first_v4"));
+    if(LineNumber>0)
+    {
+        Report->SetNumberField(TEXT("line_number"),LineNumber);
+        Report->SetNumberField(TEXT("infeed_line_s"),AdmittedAt);
+        Report->SetNumberField(TEXT("wait_for_downstream_s"),DockWaitSeconds);
+        Report->SetNumberField(TEXT("door_arms_parked"),ParkedDoorArms.Num());
+        if(Passed)Report->SetNumberField(TEXT("outfeed_line_s"),Runtime()->SupplyClock);
+    }
+    Report->SetStringField(TEXT("recipe"),Runtime()->bAssembleRearSeatAsRow ? TEXT("Camry_front_pair_folding_bench") : TEXT("Camry_fixed_line_front_first_v4"));
     Report->SetBoolField(TEXT("passed"),Passed);
     Report->SetStringField(TEXT("failure"),Failure);
     Report->SetNumberField(TEXT("duration_s"),Clock);
@@ -85,8 +134,12 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
     }
     if(Passed&&Runtime()->CompletionInterval>=0.)Report->SetNumberField(TEXT("exit_interval_s"),Runtime()->CompletionInterval);
     int32 Reused=0,Planned=0;double Wait=0;
-    for(const auto& J:Jobs)Wait+=J.PlannerWaitSeconds;
-    for(auto Arm:Robots)if(Arm.IsValid()){Reused+=Arm->TaughtRouteHits;Planned+=Arm->PlannedRouteCount;}
+    for(const auto& J:Jobs)
+    {
+        Wait+=J.PlannerWaitSeconds;
+        if(LineNumber>0){Reused+=J.RouteHits;Planned+=J.OnlinePlans;}
+    }
+    if(LineNumber==0)for(auto Arm:Robots)if(Arm.IsValid()){Reused+=Arm->TaughtRouteHits;Planned+=Arm->PlannedRouteCount;}
     Report->SetNumberField(TEXT("robot_planner_wait_sum_s"),Wait);
     double ContactWall=0.;
     for(const auto& Pair:Parts)ContactWall+=Pair.Value.ContactPlanWallSeconds;
@@ -123,6 +176,7 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
         Row->SetStringField(TEXT("task"),Task);
         Row->SetStringField(TEXT("part"),Source);
         Row->SetStringField(TEXT("equipment"),Equipment);
+        if(Part->FoldingSeat.IsValid())Part->FoldingSeat->Record(*Row);
         const auto& Config=Part->Settings;
         auto Settings=MakeShared<FJsonObject>();
         Settings->SetNumberField(TEXT("travel_speed_ratio"),Config.Travel);
@@ -161,7 +215,7 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
         Row->SetNumberField(TEXT("max_displacement_while_held_cm"),Part->CarriedDistanceCm);
         Row->SetNumberField(TEXT("mounted_observed_at_s"),Part->MountedObservedAt);
         Row->SetBoolField(TEXT("mount_retained"),Part->IsRetainedOn(Vehicle.Get()));
-        RecordRetainedPose(*Row,*Part);
+        RecordPartMeasurements(*Row,*Part);
         if(Part->bMounted||Part->MountedObservedAt>=0||LineStage==ELineStage::Inspection)
         {
             const auto Datums=FFactorySeatDatumInspection::Measure(*Part,Vehicle.Get(),Clock,MaxSampleAge);
@@ -179,13 +233,13 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
                     {
                         const auto& Reading=Datums.Points[I];
                         auto Point=MakeShared<FJsonObject>();
-                        Point->SetNumberField(TEXT("fe_rigid_set"),Reading.RigidSet);
+                        Point->SetNumberField(Part->FoldingSeat.IsValid()?TEXT("jig_locator_id"):TEXT("fe_rigid_set"),Reading.RigidSet);
                         Point->SetNumberField(TEXT("sensed_error_mm"),Reading.SensedMm);
                         Point->SetNumberField(TEXT("physical_error_mm"),Reading.PhysicalMm);
                         Points.Add(MakeShared<FJsonValueObject>(Point));
                     }
                     Fit->SetArrayField(TEXT("points"),Points);
-                    Fit->SetNumberField(TEXT("worst_fe_rigid_set"),Datums.Points[Datums.Worst].RigidSet);
+                    Fit->SetNumberField(Part->FoldingSeat.IsValid()?TEXT("worst_jig_locator_id"):TEXT("worst_fe_rigid_set"),Datums.Points[Datums.Worst].RigidSet);
                     Fit->SetNumberField(TEXT("worst_error_mm"),Datums.Points[Datums.Worst].ErrorMm());
                 }
                 Row->SetObjectField(TEXT("mount_datum_inspection"),Fit);
@@ -214,8 +268,10 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
     for(const auto& Job:Jobs)if(Job.Task.PartType!=TEXT("wheel"))Record(Job.Task.Id,Job.Task.PartId,Job.Task.RobotId,&Job);
     Report->SetArrayField(TEXT("operations"),Rows);
     TArray<TSharedPtr<FJsonValue>> Channels;
+    const FString ProductSensors=SensorPrefix();
     for(const auto& Pair:Runtime()->Inspection().Sensors)
     {
+        if(!ProductSensors.IsEmpty()&&!Pair.Key.StartsWith(ProductSensors))continue;
         const auto& Sensor=Pair.Value.Latest;
         if(Sensor.ObjectId.IsEmpty() || (!Parts.Contains(Sensor.ObjectId) && !Runtime()->Layout.Find(Sensor.ObjectId) && Sensor.ObjectId!=TEXT("vehicle_1")))continue;
         auto Channel=MakeShared<FJsonObject>();

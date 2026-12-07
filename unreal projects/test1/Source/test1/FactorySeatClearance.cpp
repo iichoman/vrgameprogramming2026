@@ -1,4 +1,6 @@
 #include "FactorySeatClearance.h"
+#include "FactoryModuleStation.h"
+#include "FactoryFoldingBench.h"
 #include "FactoryPhysicsBody.h"
 #include "FactoryCollisionShape.h"
 #include "PhysicsEngine/BodySetup.h"
@@ -32,12 +34,13 @@ FFactorySeatClearance::FFactorySeatClearance(const AFactoryPhysicsBody& Part,con
             B.WorldBounds=C->Bounds.GetBox();
             const auto* Rigid=Cast<AFactoryPhysicsBody>(*It);
             B.Name=Rigid?Rigid->PartId:It->GetName()+TEXT("/")+C->GetName();
-            if(Part.PartId.StartsWith(TEXT("module:Seat_Front_")) && C!=Part.Body)
+            if(FFactoryModuleStation::TracksRigidSeat(Part.PartId) && C!=Part.Body)
             {
                 // Reserve room for loaded servo error and the Chaos contact
                 // skin during transport. Only the seat-to-body mounting
                 // interface is allowed to close its gap on final descent.
-                B.bMatingSurface=B.Name.StartsWith(TEXT("vehicle_"));
+                B.bMatingSurface=B.Name.StartsWith(TEXT("vehicle_")) ||
+                    (Part.PartId==AFactoryFoldingBench::PartId && B.Name==TEXT("module:RearSeat_InstallJig"));
                 B.PayloadClearanceCm=.8;
             }
             if(C==Part.Body)Payload=Index;

@@ -14,9 +14,12 @@ class TEST1_API AFactoryCabinArm : public AFactoryEquipment
 {
     GENERATED_BODY()
 public:
+    AFactoryCabinArm();
+    UPROPERTY(VisibleAnywhere,Category="Factory|Sensors") TObjectPtr<class UFactoryWristCamera> WristCamera;
     virtual void Configure(const FFactoryLayoutItem& Item,UStaticMesh* Replacement=nullptr) override;
     static bool IsHandler(const FString& Type){return Type==TEXT("seat_robot")||Type==TEXT("glazing_robot");}
     FTransform Home() const;
+    void SetInitialParkForTest(const FTransform& Pose){InitialParkInBase=Pose.GetRelativeTransform(GetActorTransform());}
     bool Tracks(const FTransform& Shoe) const;
     bool LoadPathClear(const FTransform& Shoe,const AActor* Wrist,FString& Blocker,
         const AFactoryPhysicsBody* ProjectedPart=nullptr,const FTransform* ProjectedPose=nullptr) const;
@@ -26,7 +29,7 @@ public:
     struct FElbowSample
     {
         FTransform Shoe;
-        FVector Direction;
+        FVector Direction=FVector::ZeroVector;
         FTransform Payload;
         int32 Leg=0;
         FVector Distal=FVector::ZeroVector;
@@ -39,6 +42,7 @@ public:
     const TArray<FElbowSample>& GetElbowRoute() const {return ElbowRoute;}
     bool ValidateRoute(const TArray<FElbowSample>& Samples,const FFactorySeatClearance& Scene,FString& Obstacle) const;
 private:
+    TOptional<FTransform> InitialParkInBase;
     bool bGlass=false;
     bool bRaisedShoulder=false;
     FVector ApertureLocal=FVector::ZeroVector;

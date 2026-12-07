@@ -93,6 +93,10 @@ bool AFactoryRuntime::RunUIChecks()
             CreatePanel();
             return true;
         };
+        const bool DefaultOff=!IsWheelPathPlanningEnabled();
+        const bool TurnedOn=Click(TEXT("휠 자동 경로 계산 · 꺼짐"))&&IsWheelPathPlanningEnabled();
+        const bool TurnedOff=Click(TEXT("휠 자동 경로 계산 · 켜짐"))&&!IsWheelPathPlanningEnabled();
+        Check(TEXT("wheel_planning_toggle_defaults_off_and_switches_both_ways"),DefaultOff&&TurnedOn&&TurnedOff);
         const auto* Seat=Layout.Items.FindByPredicate([](const auto& I){return I.TypeId==TEXT("seat_robot");});
         const FString Id=Seat?Seat->Id:FString();
         const bool Listed=Click(TEXT("로봇 편집")) && Inspection().Tab==EFactoryDetailTab::Robots;
@@ -109,10 +113,20 @@ bool AFactoryRuntime::RunUIChecks()
         Click(TEXT("2대 연속 생산"));
         Check(TEXT("two_vehicle_button_queues_exactly_two"),TwoQueued && PendingVehicles==2);
         ResetCycle();
+        if(bAssembleRearSeatAsRow)
+        {
+            const bool Enabled=Click(TEXT("연속 생산")) && SupplyEnabled && PendingVehicles==1 && SupplyMode==ESupplyMode::WhenWheelFree;
+            Click(TEXT("연속 생산"));
+            Check(TEXT("continuous_button_starts_one_order_and_enables_free_dock_supply"),
+                Enabled && PendingVehicles==1 && SupplyMode==ESupplyMode::WhenWheelFree);
+            const bool Manual=Click(TEXT("공급·설정")) && Click(TEXT("수동 공급"));
+            Check(TEXT("manual_mode_stops_automatic_orders_and_keeps_existing_demand"),Manual && SupplyMode==ESupplyMode::Manual && PendingVehicles==1);
+            ResetCycle();
+        }
     }
 #endif
     auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),Pass);Report->SetArrayField(TEXT("checks"),Checks);
     Report->SetStringField(TEXT("scope"),TEXT("Synthetic Slate events and real rendered widget hit paths. No external mouse/OS input injection."));
     FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
-    FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("FactoryEditorUIReport.json")));return Pass;
+    FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/(bAssembleRearSeatAsRow?TEXT("FactoryEditorUIReport_P2.json"):TEXT("FactoryEditorUIReport.json"))));return Pass;
 }

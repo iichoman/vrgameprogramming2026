@@ -44,12 +44,15 @@ struct FFactoryModuleStation
 {
     static bool UsesGlassArm(const FString& Id) {return Id.EndsWith(TEXT("Windshield"))||Id.EndsWith(TEXT("RearGlass"));}
     static const TCHAR* Group(const FString& Id) {return UsesGlassArm(Id)?TEXT("고정 유리 장착"):Id.Contains(TEXT("Seat_Front"))?TEXT("전석 조립"):TEXT("후석 조립");}
-    static TArray<FString> DefaultPorts(bool Glass);
+    static TArray<FString> DefaultPorts(bool Glass, bool AssembleRearSeatAsRow);
     static bool Handles(const FString& ModuleId);
+    static bool TracksRigidSeat(const FString& ModuleId);
     static FTransform SupplyPose(const FString& ModuleId, const FTransform& DockedVehicleWorld,
-                                 const FTransform& MountInVehicle);
+                                 const FTransform& MountInVehicle,const AFactoryPhysicsBody* Load=nullptr);
+    static bool PrimeRepeatSeatStart(AActor* Owner,const AFactoryPhysicsBody& Vehicle,const FFactoryChaosPart& Previous,FString& Reason);
     EFactoryModuleStep Step(AActor* Owner, AFactoryPhysicsBody& Vehicle, FFactoryChaosPart& Part,
-                            double Dt, double Clock, double MaxAge, double VacuumPa);
+                            double Dt, double Clock, double MaxAge, double VacuumPa,
+                            const FTransform& Dock,const FTransform& CarrierEncoder);
     void Hold();
     // Drop only the completed job. The mounted part belongs to the product,
     // while the same physical wrist and world drive continue to the next rack.
@@ -79,6 +82,8 @@ private:
     FTransform EmptyStrokeStart;
     double EmptyStrokeFraction=0.;
     bool bEmptyStrokeStarted=false;
+    bool bTimedSeatRoute=false;
+    double RouteFeedCmS=0.;
     TArray<FVector> RejectedSeatPads;
     TArray<FTransform> ExitInVehicle;
     TArray<FTransform> IngressInVehicle;
@@ -86,10 +91,10 @@ private:
     double CushionPitchDegrees=0.;
     TArray<double> TransitGapsCm;
     double BackDockGapCm=0.;
-    TArray<TArray<double>> BackrestSectionGapsCm;
+    TArray<TArray<double>> SeatSectionGapsCm;
     FTransform PlanningVehicle=FTransform::Identity,PlanningStart=FTransform::Identity;
     bool WriteRoute(const FFactoryChaosPart& Part,const FString& File) const;
-    bool ReadRoute(const FFactoryChaosPart& Part,const AFactoryPhysicsBody& Vehicle,FTransform& Surface,const FString& File,TArray<FTransform>& PriorIngress,bool* Unchanged=nullptr);
+    bool ReadRoute(const FFactoryChaosPart& Part,const AFactoryPhysicsBody& Vehicle,FTransform& Surface,const FString& File,TArray<FTransform>& PriorIngress,bool* Unchanged=nullptr,bool VariableIngress=false);
     bool bBackingAwayFromPad=false;
     FVector PreviousToolPosition = FVector::ZeroVector;
     bool bReusingTool = false;
@@ -123,5 +128,6 @@ private:
     bool Initialize(AActor* Owner, AFactoryPhysicsBody& Vehicle, FFactoryChaosPart& Part);
     EFactoryModuleStep Fail(const FString& Reason);
     void Next(EPhase NewPhase);
-    void Drive(const FTransform& Goal, double CmPerSecond, double Dt,double Rate=1.);
+    void Drive(const FTransform& Goal, double CmPerSecond, double Dt,double Rate=1.,
+        const FTransform* PreviousGuide=nullptr,const FTransform* NextGuide=nullptr);
 };

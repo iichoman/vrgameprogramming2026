@@ -1,4 +1,5 @@
 #include "FactoryCabinArm.h"
+#include "FactoryWristCamera.h"
 #include "Components/BoxComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -20,6 +21,13 @@ void Link(UStaticMeshComponent* Mesh,const FVector& Start,const FVector& End,dou
 }
 }
 
+AFactoryCabinArm::AFactoryCabinArm()
+{
+    WristCamera=CreateDefaultSubobject<UFactoryWristCamera>(TEXT("WristDepthCamera"));
+    WristCamera->SetupAttachment(FunctionalRoot);
+    WristCamera->LensInWristCm=FVector(5.,0.,25.);
+}
+
 UStaticMeshComponent* AFactoryCabinArm::Block(FVector Position,FVector Size,FLinearColor Color)
 {
     auto* C=NewObject<UStaticMeshComponent>(this);
@@ -29,7 +37,9 @@ UStaticMeshComponent* AFactoryCabinArm::Block(FVector Position,FVector Size,FLin
     C->SetStaticMesh(LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cube")));
     C->SetRelativeLocation(Position);
     C->SetRelativeScale3D(Size/100.);
-    C->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    C->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+    C->SetCollisionResponseToAllChannels(ECR_Ignore);
+    C->SetCollisionResponseToChannel(FactoryOptics::TraceChannel,ECR_Block);
     C->SetGenerateOverlapEvents(false);
     // Source-mesh planners see this equipment as an obstacle. The bridge
     // and arm links have an IK solution; the wrist has its own Chaos body.
@@ -48,6 +58,13 @@ void AFactoryCabinArm::Configure(const FFactoryLayoutItem& Item,UStaticMesh* Rep
 {
     Super::Configure(Item);
     bGlass=Item.TypeId==TEXT("glazing_robot");
+    // The glazing gantry parks on the opposite side of the car. Mount its
+    // optical dome below the inboard lip of the flange, clear of the spindle.
+    // The seat must clear the rear door aperture. Its Ø11 mm optical head sits
+    // inside the Ø60 mm spindle with a flush window on the outer surface.
+    WristCamera->LensInWristCm=bGlass?FVector(0.,-6.,19.):FVector(1.72,1.72,18.);
+    WristCamera->SetRelativeScale3D(FVector(bGlass?.045:.011));
+    WristCamera->WindowOffsetInWristCm=bGlass?FVector::ZeroVector:FVector(.44,.44,0.);
     for(UStaticMeshComponent* Part:Parts)if(Part->ComponentHasTag(TEXT("EquipmentFootprint")))Part->SetVisibility(false);
     const double RailHalfWidth=bGlass?705.:810.,BridgeHeight=bGlass?395.:350.;
     const FLinearColor Steel(.18f,.23f,.27f),Accent=bGlass?FLinearColor(.035f,.52f,.67f):FLinearColor(.95f,.40f,.06f);
@@ -65,10 +82,14 @@ void AFactoryCabinArm::Configure(const FFactoryLayoutItem& Item,UStaticMesh* Rep
     if(!bGlass)DistalLink=Block({},FVector(HandLength,8,8),Steel);
     Elbow=Block({},FVector(24,26,24),Steel);
     Flange=Block({},FVector(12,12,8),Steel);
+    Flange->ComponentTags.Add(TEXT("손목 플랜지"));
+    Forearm->ComponentTags.Add(TEXT("전완"));
+    Upper->ComponentTags.Add(TEXT("상완"));
     DisplayPose(Home());
 }
 FTransform AFactoryCabinArm::Home() const
 {
+    if(InitialParkInBase.IsSet())return InitialParkInBase.GetValue()*GetActorTransform();
     return FTransform(FVector(0,bGlass?420.:-420.,230.))*GetActorTransform();
 }
 void AFactoryCabinArm::GuideForearmThrough(const FVector& WorldCentre,double Side,bool RaisedShoulder)
@@ -220,6 +241,7 @@ bool AFactoryCabinArm::PlanElbow(const FTransform& Shoe,const AActor* Wrist,cons
     const FVector OldTip=Samples.IsEmpty()?Guide:Samples.Last().Distal;
     auto Try=[&](const FVector& Direction,const FVector& Tip)
     {
+        if(!Direction.IsUnit() || !Tip.IsUnit())return false;
         FVector A,B;
         const FVector H=C+HandLength*Tip;
         if(Direction.Dot(Tip)<-.50 || !PlaceLinks(H,Direction,A,B) ||
@@ -338,6 +360,7 @@ bool AFactoryCabinArm::CheckTransition(const FElbowSample& From,const FElbowSamp
         const FVector C=Shoe.TransformPosition(FVector(0,0,27));
         const FVector Direction=FMath::Lerp(From.Direction,To.Direction,T).GetSafeNormal();
         const FVector Tip=FMath::Lerp(From.Distal,To.Distal,T).GetSafeNormal();
+        if(!Direction.IsUnit() || !Tip.IsUnit()){Blocker=TEXT("링크 방향 불연속");return false;}
         const FVector H=C+HandLength*Tip;
         FVector A,B;
         if(Tip.Dot(Direction)<-.5 || Direction.IsNearlyZero() || Tip.IsNearlyZero() ||
@@ -352,6 +375,7 @@ bool AFactoryCabinArm::ValidateRoute(const TArray<FElbowSample>& Samples,const F
     const FElbowSample* Previous=nullptr;
     for(const FElbowSample& S:Samples)
     {
+        if(!S.Direction.IsUnit() || !S.Distal.IsUnit()){Obstacle=TEXT("저장된 링크 방향 누락");return false;}
         if(Previous && !CheckTransition(*Previous,S,Scene,Obstacle))return false;
         Previous=&S;
         const FVector C=S.Shoe.TransformPosition(FVector(0,0,27));
@@ -378,4 +402,5 @@ void AFactoryCabinArm::DisplayPose(const FTransform& Pose)
     if(DistalLink)Link(DistalLink,H,C,8.);
     Elbow->SetRelativeLocation(B);
     Flange->SetWorldLocationAndRotation(GetActorTransform().TransformPosition(C),Pose.GetRotation());
+    WristCamera->SetMount(Pose);
 }

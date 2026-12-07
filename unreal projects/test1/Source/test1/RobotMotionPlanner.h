@@ -26,6 +26,7 @@ struct FRobotMotionShape
     int32 Joint = -1;
     bool bPayload = false;
     TWeakObjectPtr<UStaticMesh> Mesh;
+    bool bTool = false;
 };
 
 /** Fresh scene snapshot per request; refreshed while moving for moved/added obstacles.
@@ -34,7 +35,9 @@ struct FRobotMotionShape
  */
 struct TEST1_API FRobotMotionScene
 {
-    void Capture(ARobotArm& Arm,USceneComponent* ContactPart,bool Held);
+    void Capture(ARobotArm& Arm,USceneComponent* ContactPart,bool Held,
+        const FTransform* TCPInPart=nullptr,const FTransform* InstalledPart=nullptr);
+    void AddJawEnvelope(const ARobotArm& Arm,bool Open);
     bool Clear(const ARobotArm& Arm,const TArray<double>& Q,FString& Reason) const;
     void RefreshTransforms();
     bool IsGeometryReady() const;

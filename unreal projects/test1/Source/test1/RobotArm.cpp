@@ -1,4 +1,5 @@
 #include "RobotArm.h"
+#include "FactoryWristCamera.h"
 #include "RobotChaosPhysics.h"
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -45,6 +46,10 @@ ARobotArm::ARobotArm()
 		Node->SetMobility(EComponentMobility::Movable);
 		JointNodes.Add(Node);
 	}
+    WristCamera=CreateDefaultSubobject<UFactoryWristCamera>(TEXT("WristDepthCamera"));
+    WristCamera->SetupAttachment(JointNodes.Last());
+    WristCamera->LensInWristCm=FVector(0,8,6);
+    WristCamera->SetRelativeLocation(WristCamera->LensInWristCm);
 	for (int32 i=0;i<24;++i)
 	{
 		auto* Mesh = CreateDefaultSubobject<UStaticMeshComponent>(FName(*FString::Printf(TEXT("RobotVisual%02d"),i)));
@@ -73,7 +78,7 @@ bool ARobotArm::InitializeArm()
     bInitialized = false;
     PendingMotion.Reset();ActiveTrajectory=FRobotMotionTrajectory();
     MotionPath.Reset();MotionDurations.Reset();MotionIndex=0;MotionScene=FRobotMotionScene();SceneAge=0;
-    MotionPart.Reset(); bMotionHolding=false; bMotionBlocked=false; PreferredIKSeedDegrees.Reset();
+    MotionPart.Reset(); bMotionHolding=false; bWheelTool=false; bMotionBlocked=false; PreferredIKSeedDegrees.Reset();
 	Definitions.Reset(); Angles.Reset(); Targets.Reset(); Controllers.Reset();
 	if (Joints.Num()!=6 || InitialAnglesDegrees.Num()!=6 || MeshBindings.Num()>Visuals.Num()
 		|| !GetActorTransform().IsValid() || !GetActorScale3D().Equals(FVector::OneVector,1.e-6))
@@ -187,9 +192,9 @@ FTransform ARobotArm::GetTCPWorld() const
 		? Local*GetActorTransform() : GetActorTransform();
 }
 
-void ARobotArm::SetMotionPart(USceneComponent* Part,bool Held)
+void ARobotArm::SetMotionPart(USceneComponent* Part,bool Held,bool WheelTool)
 {
-    MotionPart=Part;bMotionHolding=Held;
+    MotionPart=Part;bMotionHolding=Held;bWheelTool=WheelTool;
 }
 #include "RobotMotionPlanning.inl"
 
@@ -229,7 +234,7 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
     {TArray<double> V;ChaosPhysics->ReadState(Angles,V);for(int I=0;I<6;++I){Controllers[I].AngleRadians=Angles[I];Controllers[I].VelocityRadians=V[I];}AppliedJointTorqueNm=ChaosPhysics->TorqueNm;}
     if(bMotionBlocked)return false;
     SceneAge+=Dt;
-    if(SceneAge>=.1){MotionScene.Capture(*this,MotionPart.Get(),bMotionHolding);SceneAge=0;}
+    if(SceneAge>=.1){MotionScene.Capture(*this,MotionPart.Get(),bMotionHolding);if(bWheelTool)MotionScene.AddJawEnvelope(*this,!bMotionHolding);SceneAge=0;}
     MotionScene.RefreshTransforms();
     // Cold CAD acceleration structures are built off-thread before planning.
     // Hold the current pose until ready, rather than counting asset preparation
@@ -285,10 +290,10 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
                 if(Nearby)Reference=MoveTemp(Sol.JointRadians);
             }
         }
-        if((bFollowingTaughtRoute || ActiveTrajectory.bMeasuredRetreat) && ActiveTrajectory.Samples.Num()>1 && !PendingMotion)
+        if((bFollowingTaughtRoute || ActiveTrajectory.bMeasuredRetreat || ActiveTrajectory.bAssemblyPath) && ActiveTrajectory.Samples.Num()>1 && !PendingMotion)
         {
             FString Contact;
-            if(!MotionScene.Clear(*this,Reference,Contact))
+            if(!MotionScene.Clear(*this,Reference,Contact)||(ActiveTrajectory.bAssemblyPath&&!MotionScene.Clear(*this,Angles,Contact)))
             {
                 Halt();bMotionBlocked=true;LastStatus=TEXT("동작 중 경로 간섭 · ")+Contact;return false;
             }

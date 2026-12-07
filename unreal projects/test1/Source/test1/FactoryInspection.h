@@ -20,7 +20,7 @@ struct FFactorySensorValue
 {
     FString Id, Label, ObjectId, TaskId, Unit, Source;
     double Value=0, SampleTime=-1, ClockTime=0, MaxAge=.25;
-    bool Connected=false, Valid=false;
+    bool Connected=false, Valid=false, ExposureRecord=false;
     EFactorySampleState State() const
     {
         if(!Connected)return EFactorySampleState::Disconnected;

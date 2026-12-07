@@ -20,6 +20,7 @@ FString ModuleLabel(FName Id)
 {
     const TMap<FName,FString> Names={
         {TEXT("Seat_Front_L"),TEXT("왼쪽 앞좌석")},{TEXT("Seat_Front_R"),TEXT("오른쪽 앞좌석")},{TEXT("Seat_Rear"),TEXT("뒷좌석")},
+        {TEXT("Seat_Folding_Bench"),TEXT("접이식 후석 전체")},
         {TEXT("Seat_Rear_Bolster_L"),TEXT("후석 왼쪽 옆받침")},{TEXT("Seat_Rear_Bolster_R"),TEXT("후석 오른쪽 옆받침")},
         {TEXT("Seat_Rear_Back_L"),TEXT("후석 왼쪽 등받이")},{TEXT("Seat_Rear_Back_R"),TEXT("후석 오른쪽 등받이")},{TEXT("Seat_Rear_Cushion"),TEXT("후석 방석")},
         {TEXT("Door_RL"),TEXT("왼쪽 뒷문")},{TEXT("Door_RR"),TEXT("오른쪽 뒷문")},{TEXT("Engine"),TEXT("엔진")},
