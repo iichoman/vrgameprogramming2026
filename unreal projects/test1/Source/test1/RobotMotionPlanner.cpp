@@ -1,6 +1,6 @@
+#include "RobotMotionPlanner.h"
 #include "Components/BoxComponent.h"
 #include "FactoryPhysicsBody.h"
-#include "RobotMotionPlanner.h"
 #include "RobotArm.h"
 #include "RobotChaosPhysics.h"
 #include "FactoryWristCamera.h"
