@@ -260,6 +260,7 @@ void AFactoryRuntime::ToggleWheelCloseup()
         WheelCloseupBrush->SetResourceObject(WheelCloseupTarget);
     }
     bWheelCloseupVisible=true;
+    bExperimentPanelOpen=false;
     bWheelCloseupFocusReady=false;
     WheelCloseupCaptureDelay=0;
     UpdateWheelCloseup(0);

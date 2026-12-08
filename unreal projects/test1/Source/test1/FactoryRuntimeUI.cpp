@@ -550,6 +550,125 @@ void AFactoryRuntime::CreatePanel()
     Overlay->AddSlot().HAlign(HAlign_Fill).VAlign(VAlign_Top).Padding(10)[Card(Top)];
     Overlay->AddSlot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(10,76,0,0)[SNew(SBox).WidthOverride(330)[Card(Chip)]];
     if(!FixedProduction())Overlay->AddSlot().HAlign(HAlign_Fill).VAlign(VAlign_Bottom).Padding(10)[Card(Palette)];
+    if(bWheelCloseupVisible&&WheelCloseupBrush.IsValid())
+    {
+        auto Closeup=SNew(SVerticalBox);
+        Closeup->AddSlot().AutoHeight().Padding(0,0,0,5)
+            [SAssignNew(WheelCloseupDragHandle,SBorder).Padding(4).Cursor(EMouseCursor::GrabHand)
+                .OnMouseButtonDown_Lambda([this](const FGeometry&,const FPointerEvent& E)
+                {if(E.GetEffectingButton()!=EKeys::LeftMouseButton)return FReply::Unhandled();
+                 bWheelCloseupDragging=true;return FReply::Handled().CaptureMouse(WheelCloseupDragHandle.ToSharedRef());})
+                .OnMouseMove_Lambda([this](const FGeometry& G,const FPointerEvent& E)
+                {if(!bWheelCloseupDragging)return FReply::Unhandled();
+                 WheelCloseupWindowOffset+=E.GetCursorDelta()/G.Scale;
+                 return FReply::Handled();})
+                .OnMouseButtonUp_Lambda([this](const FGeometry&,const FPointerEvent& E)
+                {if(E.GetEffectingButton()!=EKeys::LeftMouseButton)return FReply::Unhandled();
+                 bWheelCloseupDragging=false;return FReply::Handled().ReleaseMouseCapture();})
+                [SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Blue)
+                    .Text_Lambda([this](){return FText::FromString(bDoorOnlyPreview?TEXT("문 근접 영상 · 끌어 이동"):IsValid(ChaosSimulation)&&ChaosSimulation->IsPrepared()
+                        ?TEXT("휠 근접 영상 · 끌어 이동")
+                        :TEXT("휠 근접 · 끌어 이동"));})]];
+        Closeup->AddSlot().AutoHeight().Padding(0,0,0,6)
+            [SNew(STextBlock).Font(Small).ColorAndOpacity(Text).AutoWrapText(true)
+                .Text_Lambda([this](){return FText::FromString(WheelCloseupStatus());})];
+        Closeup->AddSlot().AutoHeight()
+            [SNew(SBox).WidthOverride(bWheelCloseupCompact?336.f:480.f).HeightOverride(bWheelCloseupCompact?189.f:270.f)
+                [SNew(SFactoryOpaqueCapture).Image(WheelCloseupBrush.Get()).Runtime(this)]];
+        if(!bDoorOnlyPreview)
+        {
+        Closeup->AddSlot().AutoHeight().Padding(0,5,0,2)
+            [SNew(STextBlock).Font(Small).ColorAndOpacity(Blue).Text(FText::FromString(TEXT("왼쪽 앞 휠 검사 · 가상 프록시 기준")))];
+        if(bWheelCloseupEvidence)Closeup->AddSlot().AutoHeight()[SNew(STextBlock).Font(Small).AutoWrapText(true)
+            .Text(FText::FromString(TEXT("넓은 면: 스캔 연출 / 가는 광선·십자: 판정 표본\n흰 십자는 실제 표본 명중점 · CAD 표면 검사는 미지원")))];
+        auto ScanSteps=SNew(SVerticalBox);
+        const TCHAR* ScanLabels[]={TEXT("① 차체 도착 · 허브"),TEXT("② 삽입 직전 · 허브"),TEXT("③ 장착 후 · 휠")};
+        for(int32 Step=0;Step<3;++Step)
+        {
+            auto Row=SNew(SVerticalBox);
+            Row->AddSlot().AutoHeight()[SNew(STextBlock).Font(Small)
+                .ColorAndOpacity_Lambda([this,Step](){return FSlateColor(WheelCloseupInspection(Step).Color);})
+                .Text_Lambda([this,Step,Label=FString(ScanLabels[Step])](){return FText::FromString(Label+TEXT(" · ")+WheelCloseupInspection(Step).State);})];
+            if(bWheelCloseupEvidence)Row->AddSlot().AutoHeight()[SNew(STextBlock).Font(Small).AutoWrapText(true)
+                .Text_Lambda([this,Step](){return FText::FromString(WheelCloseupInspection(Step).Evidence);})];
+            ScanSteps->AddSlot().AutoHeight().Padding(0,2)
+                [SNew(SBorder).Padding(3).ToolTipText_Lambda([this,Step](){return FText::FromString(WheelCloseupInspection(Step).Detail);})[Row]];
+        }
+        Closeup->AddSlot().AutoHeight()[SNew(SBox).MaxDesiredHeight(150)
+            [SNew(SScrollBox)+SScrollBox::Slot()[ScanSteps]]];
+        }
+        else
+        {
+            Closeup->AddSlot().AutoHeight().Padding(0,5)
+                [SNew(SBox).MaxDesiredHeight(110)[SNew(SScrollBox)+SScrollBox::Slot()
+                    [SNew(STextBlock).Font(Font).AutoWrapText(true)
+                        .ColorAndOpacity_Lambda([this](){return FSlateColor(ChaosSimulation&&!ChaosSimulation->Failure.IsEmpty()
+                            ?FLinearColor(1.f,.45f,.2f):FLinearColor(.8f,.9f,1.f));})
+                        .Text_Lambda([this](){return FText::FromString(ChaosSimulation
+                            ?ChaosSimulation->DoorProgressSummary(WheelCloseupIndex):TEXT("문 공정 연결 대기"));})]]];
+            Closeup->AddSlot().AutoHeight()[SNew(SCheckBox)
+                .IsChecked_Lambda([this](){return bDoorInspectionMarkers?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+                .OnCheckStateChanged_Lambda([this](ECheckBoxState State){bDoorInspectionMarkers=State==ECheckBoxState::Checked;})
+                [SNew(STextBlock).Font(Small).Text(FText::FromString(TEXT("힌지 표시 · 청록: 목표 / 노랑: 관측")))]];
+            if(bWheelCloseupEvidence)Closeup->AddSlot().AutoHeight()[SNew(SBox).MaxDesiredHeight(110)
+                [SNew(SScrollBox)+SScrollBox::Slot()[SNew(STextBlock).Font(Font).AutoWrapText(true)
+                    .Text_Lambda([this](){return FText::FromString(ChaosSimulation?ChaosSimulation->DoorInspectionSummary(WheelCloseupIndex):TEXT("문 관측 대기"));})]]];
+        }
+        auto Toggles=SNew(SHorizontalBox);
+        Toggles->AddSlot().FillWidth(1)[Button(bWheelCloseupControls?TEXT("카메라 조절 접기"):TEXT("카메라 조절"),[this](){bWheelCloseupControls=!bWheelCloseupControls;bNeedsPanel=true;})];
+        Toggles->AddSlot().FillWidth(1)[Button(bWheelCloseupEvidence?TEXT("검사 수치 접기"):TEXT("검사 수치 보기"),[this](){bWheelCloseupEvidence=!bWheelCloseupEvidence;bNeedsPanel=true;})];
+        Closeup->AddSlot().AutoHeight().Padding(0,4)[Toggles];
+        if(bWheelCloseupControls)
+        {
+        Closeup->AddSlot().AutoHeight()[Button(bDoorOnlyPreview?TEXT("작업 문 자동 추적"):TEXT("작업 휠 자동 추적"),[this](){WheelCloseupIndex=INDEX_NONE;WheelCloseupCaptureDelay=0;})];
+        auto Targets=SNew(SWrapBox).UseAllottedSize(true);
+        const TCHAR* WheelLabels[]={TEXT("왼쪽 앞바퀴"),TEXT("왼쪽 뒷바퀴"),TEXT("오른쪽 앞바퀴"),TEXT("오른쪽 뒷바퀴")};
+        const TCHAR* DoorLabels[]={TEXT("왼쪽 앞문"),TEXT("왼쪽 뒷문"),TEXT("오른쪽 앞문"),TEXT("오른쪽 뒷문")};
+        for(int32 Index=0;Index<4;++Index)
+            Targets->AddSlot().Padding(2)
+                [Button(bDoorOnlyPreview?DoorLabels[Index]:WheelLabels[Index],[this,Index](){WheelCloseupIndex=Index;WheelCloseupCaptureDelay=0;})];
+        Closeup->AddSlot().AutoHeight()[Targets];
+        auto CameraControls=SNew(SWrapBox).UseAllottedSize(true);
+        CameraControls->AddSlot().Padding(2)[Button(TEXT("왼쪽 회전"),[this](){WheelCloseupYawDeg-=12;WheelCloseupCaptureDelay=0;})];
+        CameraControls->AddSlot().Padding(2)[Button(TEXT("오른쪽 회전"),[this](){WheelCloseupYawDeg+=12;WheelCloseupCaptureDelay=0;})];
+        CameraControls->AddSlot().Padding(2)[Button(TEXT("위로 보기"),[this](){WheelCloseupPitchDeg=FMath::Clamp(WheelCloseupPitchDeg+10,-50.f,50.f);WheelCloseupCaptureDelay=0;})];
+        CameraControls->AddSlot().Padding(2)[Button(TEXT("아래로 보기"),[this](){WheelCloseupPitchDeg=FMath::Clamp(WheelCloseupPitchDeg-10,-50.f,50.f);WheelCloseupCaptureDelay=0;})];
+        Closeup->AddSlot().AutoHeight().Padding(0,5,0,0)[CameraControls];
+        auto ViewControls=SNew(SWrapBox).UseAllottedSize(true);
+        ViewControls->AddSlot().Padding(2)[Button(TEXT("확대"),[this](){WheelCloseupDistanceCm=FMath::Max(70.f,WheelCloseupDistanceCm-20);WheelCloseupCaptureDelay=0;})];
+        ViewControls->AddSlot().Padding(2)[Button(TEXT("축소"),[this](){WheelCloseupDistanceCm=FMath::Min(350.f,WheelCloseupDistanceCm+20);WheelCloseupCaptureDelay=0;})];
+        ViewControls->AddSlot().Padding(2)[Button(TEXT("시점 초기화"),[this](){WheelCloseupYawDeg=WheelCloseupPitchDeg=0;WheelCloseupDistanceCm=165;WheelCloseupCaptureDelay=0;})];
+        ViewControls->AddSlot().Padding(2)[Button(TEXT("창 중앙으로"),[this](){WheelCloseupWindowOffset=FVector2D::ZeroVector;})];
+        Closeup->AddSlot().AutoHeight().Padding(0,3,0,0)[ViewControls];
+        auto QualityControls=SNew(SHorizontalBox);
+        QualityControls->AddSlot().FillWidth(1)[Button(TEXT("절약 촬영"),[this](){SetCloseupQuality(0);})];
+        QualityControls->AddSlot().FillWidth(1)[Button(TEXT("표준 촬영"),[this](){SetCloseupQuality(1);})];
+        QualityControls->AddSlot().FillWidth(1)[Button(TEXT("영상 일시정지"),[this](){SetCloseupQuality(2);})];
+        Closeup->AddSlot().AutoHeight()[QualityControls];
+        Closeup->AddSlot().AutoHeight()[SNew(STextBlock).Font(Small).AutoWrapText(true)
+            .Text_Lambda([this](){return FText::FromString(CloseupPerformanceSummary());})];
+        }
+        auto WindowControls=SNew(SHorizontalBox);
+        WindowControls->AddSlot().FillWidth(1)[Button(bWheelCloseupCompact?TEXT("창 크게"):TEXT("창 작게"),[this](){bWheelCloseupCompact=!bWheelCloseupCompact;bNeedsPanel=true;})];
+        WindowControls->AddSlot().FillWidth(1)[Button(TEXT("근접창 닫기"),[this](){ToggleWheelCloseup();})];
+        Closeup->AddSlot().AutoHeight()[WindowControls];
+        Overlay->AddSlot().HAlign(HAlign_Fill).VAlign(VAlign_Fill)
+            [SNew(SConstraintCanvas)
+                +SConstraintCanvas::Slot().Anchors(FAnchors(.5f,.5f)).Alignment(FVector2D(.5f,.5f)).AutoSize(true)
+                .Offset_Lambda([this](){
+                    if(Panel.IsValid())
+                    {
+                        const FVector2D ViewSize=Panel->GetCachedGeometry().GetLocalSize();
+                        const double Width=bWheelCloseupCompact?360.:504.;
+                        const double Height=(bWheelCloseupCompact?365.:455.)+(bWheelCloseupControls?160.:0.)+(bWheelCloseupEvidence?95.:0.);
+                        if(ViewSize.X>Width)WheelCloseupWindowOffset.X=FMath::Clamp(WheelCloseupWindowOffset.X,
+                            -(ViewSize.X-Width)*.5+8.,(ViewSize.X-Width)*.5-8.);
+                        if(ViewSize.Y>Height)WheelCloseupWindowOffset.Y=FMath::Clamp(WheelCloseupWindowOffset.Y,
+                            -(ViewSize.Y-Height)*.5+8.,(ViewSize.Y-Height)*.5-8.);
+                    }
+                    return FMargin(WheelCloseupWindowOffset.X,WheelCloseupWindowOffset.Y,0,0);})
+                [SNew(SBox).WidthOverride(bWheelCloseupCompact?360.f:504.f)[Card(Closeup)]]];
+    }
     if(Model.PanelOpen)
     {
         auto PanelBody=SNew(SVerticalBox);auto Tabs=SNew(SWrapBox).UseAllottedSize(true);
