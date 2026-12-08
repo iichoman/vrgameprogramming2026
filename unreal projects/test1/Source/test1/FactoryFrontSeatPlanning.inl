@@ -192,7 +192,15 @@ bool PlanFrontIngress(FFactoryChaosPart& Part,const AFactoryPhysicsBody& Vehicle
         const double Upper=FMath::Min(Nodes[I].Gap,Nodes[J].Gap);
         double Seconds=-1.;
         for(double G:{8.,4.,2.,1.2,.8})
-            if(G<=Upper && Scene.HasTransitGap(A,B,Centre,G,Why)){Seconds=Time(I,J,G);break;}
+            if(G<=Upper && Scene.HasTransitGap(A,B,Centre,G,Why))
+            {
+                // A long shortcut that rolls the load as it enters a narrow section
+                // spends the available clearance at the outside edge before it can brake.
+                const double EdgeTurn=Radius*A.GetRotation().AngularDistance(B.GetRotation());
+                const double Travel=FVector::Dist(A.TransformPosition(Centre),B.TransformPosition(Centre));
+                if(Layers[J]>Layers[I]+1 && G<=2. && EdgeTurn>G && Travel>6.*G)break;
+                Seconds=Time(I,J,G);break;
+            }
         Verified.Add(Key,Seconds);++Part.SeatEdgeChecks;
         return Seconds;
     };

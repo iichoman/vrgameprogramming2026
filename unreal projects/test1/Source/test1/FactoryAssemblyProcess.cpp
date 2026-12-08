@@ -67,6 +67,7 @@ void UFactoryAssemblyProcessRunner::Stop()
 void UFactoryAssemblyProcessRunner::Reset()
 {
     auto* R=Runtime(this);if(!R)return;
+    R->bStockPlacementPending=false;
     if(R->ChaosSimulation)R->ChaosSimulation->Clear();
     R->SimulationSeconds=R->TravelCm=R->AlignmentMm=R->SimRemainder=0;
     auto* L=R->TestAssemblyLine.Get();
@@ -76,6 +77,8 @@ void UFactoryAssemblyProcessRunner::Reset()
     if(!R->ValidateAssemblyBindings(BindingError)){R->Status=BindingError;return;}
     R->ConfigurePartPlacement();
     if(!L->ResetLine()){R->Status=TEXT("배치 확인 필요: ")+L->Status;return;}
+    // Let all actors finish their own BeginPlay/ResetLine before placing stock.
+    R->bStockPlacementPending=R->bAssembleRearSeatAsRow && R->ChaosSimulation && R->GetWorld()->IsGameWorld();
     R->RunState=EFactoryRunState::Editing;R->Status=TEXT("조립 준비 · 로봇 선택/이동/삭제 가능 · 센서 갱신 후 작업 실행");
 }
 void UFactoryAssemblyProcessRunner::Step(double Dt)

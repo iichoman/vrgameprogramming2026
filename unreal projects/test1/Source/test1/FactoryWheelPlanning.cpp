@@ -1,3 +1,4 @@
+#include "FactoryWristCamera.h"
 #include "FactoryChaosSimulation.h"
 #include "FactoryPhysicsBody.h"
 #include "RobotArm.h"
@@ -60,6 +61,8 @@ bool UFactoryChaosSimulation::PlanWheel(FFactoryChaosJob& J,FFactoryChaosPart& P
     const bool OK=FactoryAssemblyPathPlanner::Plan(Arm,*P.Rigid->Visual.Get(),In,J.PathCache,*Path,Why);
     J.SearchWall=FPlatformTime::Seconds()-J.PlanStartWall;
     if(!OK){Fault(TEXT("휠 조립 경로 탐색 실패 · ")+Why,&J);return false;}
+    if(!Path->ApproachBlocker.IsEmpty()){++P.TravelDetours;++Arm.WristCamera->Detours;Arm.WristCamera->AvoidanceState=Path->ApproachBlocker;}
+    UE_LOG(LogTemp,Display,TEXT("DEPTH_APPROACH task=%s method=%s obstacle=%s"),*J.Task.Id,Path->bCacheHit?TEXT("revalidated_cache"):*Path->ApproachMethod,*Path->ApproachBlocker);
     if(!Path->bCacheHit)++Arm.PlannedRouteCount;
     J.AssemblyPath=Path;P.TCPInPart=Path->GripInPart;
     UE_LOG(LogTemp,Display,TEXT("ASSEMBLY_SELECTED task=%s grasp=%d candidates=%d qualified=%d cache_hit=%d method=%s estimate_s=%.3f search_wall_s=%.3f"),

@@ -61,7 +61,8 @@ AFactoryRuntime* UFactoryChaosSimulation::Runtime() const {return Cast<AFactoryR
 AFactoryPhysicsBody* UFactoryChaosSimulation::AddBody(USceneComponent* Root,const FString& Id,double Mass,FBox Bounds)
 {
     if(!Root||!Bounds.IsValid)return nullptr;
-    ResetVisuals.Add({Root,Root->GetComponentTransform()});
+    const auto* Stock=Cast<AFactoryFoldingBench>(Root->GetOwner());
+    ResetVisuals.Add({Root,Stock?Stock->SupplyResetPose():Root->GetComponentTransform()});
     FActorSpawnParameters P;P.Owner=GetOwner();P.ObjectFlags|=RF_Transient;
     P.SpawnCollisionHandlingOverride=ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
     auto* B=GetWorld()->SpawnActor<AFactoryPhysicsBody>(P);if(!B)return nullptr;
@@ -157,8 +158,8 @@ void UFactoryChaosSimulation::Clear()
     Following.Reset();Pipeline.Reset();WaitingDock.Reset();bShipped=false;LineNumber=0;AdmittedAt=DockWaitSeconds=0.;
     for(auto Bed:TransferBeds)if(Bed.IsValid())Bed->DestroyComponent();
     TransferBeds.Reset();
-    bRunning=false;
-    SeatHandler.Clear();GlassHandler.Clear();GroupStart.Reset();GroupEnd.Reset(); ModuleSequence.Reset(); ModuleIndex=0;ProductId.Invalidate();
+    bRunning=false;bStockStaged=false;bUsesMountedChannel=false;
+    SeatHandler.Clear();RightSeatHandler.Clear();GlassHandler.Clear();GroupStart.Reset();GroupEnd.Reset(); ModuleSequence.Reset(); ModuleIndex=0;ProductId.Invalidate();
     if(!LineOwner.IsValid())for(auto R:Robots)if(R.IsValid()){R->Halt();R->ReleaseChaos();}
     Robots.Reset();ParkedDoorArms.Reset();
     ReleaseProductBodies();Parts.Reset();
@@ -181,7 +182,7 @@ void UFactoryChaosSimulation::ReleaseProductBodies()
     }
     for(auto*& Joint:Connections)AFactoryPhysicsBody::Release(Joint);
     Connections.Reset();ChassisClamp.Reset();
-    if(FoldingBench.IsValid())FoldingBench->Destroy();
+    if(FoldingBench.IsValid())FoldingBench->ReturnSupply(bShipped);
     FoldingBench.Reset();
     for(int32 I=Bodies.Num()-1;I>=0;--I)if(Bodies[I].IsValid())Bodies[I]->Destroy();
     Bodies.Reset();Vehicle.Reset();Carriage.Reset();
@@ -191,6 +192,7 @@ void UFactoryChaosSimulation::ReleaseProductBodies()
 bool UFactoryChaosSimulation::Prepare()
 {
     auto* R=Runtime();auto* L=R?R->TestAssemblyLine.Get():nullptr;auto* W=L?L->WheelCell.Get():nullptr;
+    bSplitSeatHandlers=R && R->bAssembleRearSeatAsRow;
     if(!W||!W->Assembly||!W->TransportCarriage||!L->DoorCell){Failure=TEXT("차체 / 운반대 / 도어 셀 참조 누락");return false;}
     auto* Car=W->Assembly.Get();
     // The configured channel accelerates the first product in each world.
@@ -240,19 +242,7 @@ bool UFactoryChaosSimulation::Prepare()
     }
     else
     {
-        for(bool Glass:{false,true})
-        {
-            const auto* Equipment=Glass?R->GlassArm.Get():R->SeatArm.Get();
-            const auto* Item=Equipment?R->Layout.Find(Equipment->ItemId):nullptr;
-            if(!Item){Failure=Glass?TEXT("유리 로봇 누락"):TEXT("시트 로봇 누락");return false;}
-            const auto Required=FFactoryModuleStation::DefaultPorts(Glass,R->bAssembleRearSeatAsRow);
-            const auto& Ports=Item->Robot.CabinPorts.IsSet()?Item->Robot.CabinPorts.GetValue():Required;
-            if(Ports.Num()!=Required.Num()||Required.ContainsByPredicate([&](const auto& P){return !Ports.Contains(P);}))
-            {Failure=Item->DisplayName()+TEXT(" · 작업 부품 또는 장착점 미할당");return false;}
-            if(!Glass&&(!Ports[0].Contains(TEXT("Seat_Front"))||!Ports[1].Contains(TEXT("Seat_Front"))))
-            {Failure=TEXT("좌·우 앞좌석을 후석보다 먼저 할당하세요.");return false;}
-            ModuleSequence.Append(Ports);
-        }
+        for(bool Glass:{false,true})ModuleSequence.Append(FFactoryModuleStation::DefaultPorts(Glass,R->bAssembleRearSeatAsRow));
     }
     const FVector C=ChassisBounds.GetCenter(),E=ChassisBounds.GetExtent();
     const double BareBodyMass=ChassisMassKg-FFactoryFrontSeatAttachments::LeftPatchKg-FFactoryFrontSeatAttachments::RightPatchKg;
@@ -268,7 +258,7 @@ bool UFactoryChaosSimulation::Prepare()
     RegisterInstalledBody(Carriage.Get());
     RailAxis=(DoorStation.GetLocation()-WheelStation.GetLocation()).GetSafeNormal();if(RailAxis.IsNearlyZero())RailAxis=FVector::ForwardVector;
     FVector RailEnd=DoorStation.GetLocation();RailEnd.Z=Carriage->Body->Bounds.GetBox().Min.Z-4.;
-    AddTransferBed(RailEnd,RailEnd+RailAxis*350.,75.);
+    if(!R->bAssembleRearSeatAsRow)AddTransferBed(RailEnd,RailEnd+RailAxis*350.,75.);
     auto* Rail=AFactoryPhysicsBody::Connect(GetOwner(),Carriage->Body,nullptr,FTransform(FRotationMatrix::MakeFromX(RailAxis).ToQuat(),Carriage->GetActorLocation()));
     Rail->SetLinearXLimit(LCM_Free,0);Connections.Add(Rail);
     ChassisClamp=AFactoryPhysicsBody::Connect(GetOwner(),Vehicle->Body,Carriage->Body,Vehicle->GetActorTransform(),100000,100000);
@@ -376,7 +366,7 @@ bool UFactoryChaosSimulation::Prepare()
             It->GetActorTransform().GetRelativeTransform(Car->GetActorTransform());
         if(Handled)
         {
-            const auto* Equipment=FFactoryModuleStation::UsesGlassArm(PartId)?R->GlassArm.Get():R->SeatArm.Get();
+            const auto* Equipment=R->CabinArmFor(PartId);
             if(!Equipment){Failure=TEXT("작업 로봇 누락 · ")+PartId;return false;}
             P.SensorRobotId=Equipment->ItemId;
             if(const auto* Item=R->Layout.Find(P.SensorRobotId))P.Settings=Item->Robot;
@@ -403,9 +393,6 @@ bool UFactoryChaosSimulation::Prepare()
         if(!Dock || !Dock->Rigid.IsValid() || !Dock->Mount){Failure=TEXT("접이식 후석 안착 지그 누락");return false;}
         FoldingBench->BindJig(Dock->Rigid.Get(),Dock->Mount);
     }
-    // Stored CAD is query-only; proxies supply physical collision without duplicate contacts.
-    for(auto B:Bodies)B->EnableDynamics(true);
-    for(auto Robot:Robots)Robot->ChaosPhysics->ActivatePhysics(true);
     ActualVacuumPressurePa=VacuumPressurePa;
     BodyCount=Bodies.Num()+Robots.Num()*6;CarriageTarget=Carriage->Body->GetComponentLocation()+WheelStation.GetLocation()-Vehicle->VisualPose().GetLocation();
     return true;
@@ -462,6 +449,11 @@ bool UFactoryChaosSimulation::ConnectFeedRail(FFactoryChaosPart& P)
     P.Supply->SetLinearXLimit(LCM_Free,0.);
     return true;
 }
+bool UFactoryChaosSimulation::RearDoorPending(const FString& TaskId) const
+{
+    const TCHAR* Rear=TaskId==TEXT("door_fl")?TEXT("door_rl"):TaskId==TEXT("door_fr")?TEXT("door_rr"):nullptr;
+    return Rear && Jobs.ContainsByPredicate([&](const FFactoryChaosJob& Job){return !Job.bComplete && Job.Task.Id==Rear;});
+}
 void UFactoryChaosSimulation::AdvanceFeeds(double Dt)
 {
     for(auto& Pair:Parts)
@@ -470,7 +462,14 @@ void UFactoryChaosSimulation::AdvanceFeeds(double Dt)
         if(!SingleWheelCase.IsEmpty()&&P.Id!=TEXT("part_")+SingleWheelCase)continue;
         if(!P.Supply||P.bFeedArrived||!P.Rigid.IsValid())continue;
         auto* B=P.Rigid->Body.Get();
-        const double Dist=FVector::DotProduct(P.FeedGoal-B->GetComponentLocation(),P.FeedAxis);
+        // Front and rear doors share a side aisle. Keep the waiting panel at the
+        // measured infeed stop until the rear arm has cleared and parked.
+        const auto* DoorJob=P.Type==TEXT("door") && Runtime()->bAssembleRearSeatAsRow?
+            Jobs.FindByPredicate([&](const FFactoryChaosJob& J){return J.Task.PartId==P.Id;}):nullptr;
+        const bool Waiting=DoorJob && RearDoorPending(DoorJob->Task.Id);
+        if(Waiting)P.FeedStartedAt=Clock;
+        const FVector Stop=Waiting?P.FeedGoal-P.FeedAxis*35.:P.FeedGoal;
+        const double Dist=FVector::DotProduct(Stop-B->GetComponentLocation(),P.FeedAxis);
         const double Speed=FVector::DotProduct(B->GetPhysicsLinearVelocity(),P.FeedAxis);
         const double Demand=bRunning?FMath::Clamp(5.*Dist,-25.,25.):0.;
         if(bRunning&&FMath::Abs(Dist)<3.)
@@ -479,7 +478,7 @@ void UFactoryChaosSimulation::AdvanceFeeds(double Dt)
         // The guided nest supports the load while travelling across the pickup floor.
         B->AddForce(FVector::UpVector*(-GetWorld()->GetGravityZ()*P.Rigid->MassKg));
         B->AddForce(P.FeedAxis*Force);
-        if(bRunning&&FMath::Abs(Dist)<.08&&FMath::Abs(Speed)<.30)
+        if(bRunning&&!Waiting&&FMath::Abs(Dist)<.08&&FMath::Abs(Speed)<.30)
         {
             AFactoryPhysicsBody::Release(P.Supply);
             P.Supply=AFactoryPhysicsBody::Connect(GetOwner(),B,nullptr,B->GetComponentTransform());
@@ -493,6 +492,69 @@ void UFactoryChaosSimulation::AdvanceFeeds(double Dt)
         }
     }
 }
+bool UFactoryChaosSimulation::StageFirstProduct(bool bWaitForOrder)
+{
+    if(bStockStaged)return true;
+    if(bRunning || Pipeline || !Runtime() || !Runtime()->CanEdit())return false;
+    Clear();
+    const double Began=FPlatformTime::Seconds();
+    if(!Prepare())
+    {
+        const FString Reason=Failure;
+        Clear();
+        Failure=Reason;
+        return false;
+    }
+    // Constraints are constructed on dynamic bodies. Park them before the first
+    // world step so gravity, contacts and the carriage cannot consume an order.
+    if(bWaitForOrder)
+    {
+        for(auto Body:Bodies)Body->EnableDynamics(false);
+        for(auto Robot:Robots)Robot->ChaosPhysics->ActivatePhysics(false);
+    }
+    PreparationWallSeconds=FPlatformTime::Seconds()-Began;
+    bStockStaged=true;
+    return true;
+}
+
+bool UFactoryChaosSimulation::ApplyCabinRecipe(FString& Error)
+{
+    if(ModuleSequence.Contains(TEXT("module:Seat_Front_Row")))return true; // legacy paired-seat experiment
+    auto* R=Runtime();
+    TArray<FString> Ordered;
+    for(const auto* Arm:{R->SeatArm.Get(),R->RightSeatArm.Get(),R->GlassArm.Get()})
+    {
+        if(!Arm)continue;
+        const bool Glass=Arm==R->GlassArm.Get();
+        const auto* Item=Arm?R->Layout.Find(Arm->ItemId):nullptr;
+        if(!Item){Error=Glass?TEXT("유리 로봇 누락"):TEXT("시트 로봇 누락");return false;}
+        const auto Required=R->CabinPortsFor(Arm->GetDefinition().TypeId);
+        const auto& Ports=Item->Robot.CabinPorts.IsSet()?Item->Robot.CabinPorts.GetValue():Required;
+        if(Ports.Num()!=Required.Num()||Required.ContainsByPredicate([&](const auto& P){return !Ports.Contains(P);}))
+        {Error=Item->DisplayName()+TEXT(" · 작업 부품 또는 장착점 미할당");return false;}
+        if(!Glass&&!R->bAssembleRearSeatAsRow&&(!Ports[0].Contains(TEXT("Seat_Front"))||!Ports[1].Contains(TEXT("Seat_Front"))))
+        {Error=TEXT("좌·우 앞좌석을 후석보다 먼저 할당하세요.");return false;}
+        if(Arm==R->RightSeatArm.Get() && Ordered.Contains(TEXT("module:Seat_Folding_Bench")))
+            Ordered.Insert(Ports[0],Ordered.IndexOfByKey(TEXT("module:Seat_Folding_Bench")));
+        else Ordered.Append(Ports);
+    }
+    if(R->bAssembleRearSeatAsRow)
+    {
+        const int32 Rear=Ordered.IndexOfByKey(TEXT("module:Seat_Folding_Bench"));
+        const int32 Left=Ordered.IndexOfByKey(TEXT("module:Seat_Front_L"));
+        const int32 Right=Ordered.IndexOfByKey(TEXT("module:Seat_Front_R"));
+        if(Left==INDEX_NONE || Right==INDEX_NONE || Rear<=FMath::Max(Left,Right))
+        {Error=TEXT("좌우 앞좌석을 모두 배정한 뒤 접이식 후석을 배정하세요.");return false;}
+    }
+    ModuleSequence=MoveTemp(Ordered);
+    for(const auto& Id:ModuleSequence)
+    {
+        auto& Part=Parts.FindChecked(Id);
+        if(const auto* Item=R->Layout.Find(Part.SensorRobotId))Part.Settings=Item->Robot;
+    }
+    return true;
+}
+
 bool UFactoryChaosSimulation::Start()
 {
     auto* R=Runtime();if(!R||!R->CanEdit())return false;
@@ -505,8 +567,9 @@ bool UFactoryChaosSimulation::Start()
     R->CancelEdit();FString Error;if(!R->ValidateRun(Error)){R->Status=Error;return false;}
     if(R->TestAssemblyLine->SelectedIncidentPreset!=0)
     {R->Status=TEXT("이전 사고 시연은 Chaos에 이관되지 않았습니다. 정상 조건을 선택하세요.");return false;}
-    const double PreparationStart=FPlatformTime::Seconds();
-    Clear();if(!Prepare()){const FString ErrorSaved=Failure;Clear();R->Status=TEXT("Chaos 초기화 실패 · ")+ErrorSaved;return false;}
+    R->bStockPlacementPending=false;
+    if(!StageFirstProduct(false)){R->Status=TEXT("Chaos 초기화 실패 · ")+Failure;return false;}
+    if(!ApplyCabinRecipe(Error)){R->Status=Error;return false;}
     for(const auto& T:R->Layout.Tasks)
     {
         auto* E=Cast<AFactoryAssemblyEquipment>(R->Equipment.FindRef(T.RobotId).Get());
@@ -522,7 +585,10 @@ bool UFactoryChaosSimulation::Start()
         P->NominalGrip=P->TCPInPart;P->MountInVehicle=J.TargetInVehicle;P->SensorRobotId=J.Task.RobotId;
         if(const auto* I=R->Layout.Find(J.Task.RobotId))P->Settings=I->Robot;
     }
-    PreparationWallSeconds=FPlatformTime::Seconds()-PreparationStart;TransferSeconds=AssemblySeconds=0.;
+    for(auto B:Bodies)B->EnableDynamics(true);
+    for(auto Robot:Robots)Robot->ChaosPhysics->ActivatePhysics(true);
+    bStockStaged=false;
+    TransferSeconds=AssemblySeconds=0.;
     for(auto Robot:Robots)if(Robot.IsValid()){Robot->TaughtRouteHits=0;Robot->PlannedRouteCount=0;}
     ProductId=FGuid::NewGuid();
     bRunning=true;R->RunState=EFactoryRunState::Transfer;R->SimulationSeconds=0;
@@ -534,7 +600,7 @@ void UFactoryChaosSimulation::Stop()
     auto* Root=LineRoot();
     Root->HoldProduct();for(UFactoryChaosSimulation* Other:Root->Following)Other->HoldProduct();
     for(auto R:Root->Robots)if(R.IsValid())R->Halt();
-    Root->SeatHandler.Hold();Root->GlassHandler.Hold();
+    Root->SeatHandler.Hold();Root->RightSeatHandler.Hold();Root->GlassHandler.Hold();
     if(auto* R=Runtime()){R->RunState=EFactoryRunState::Stopped;R->bNeedsPanel=true;R->Status=TEXT("정지 · 모터 제동/자세 유지 · 중력과 접촉은 계속 계산");}
 }
 void UFactoryChaosSimulation::HoldProduct()
@@ -603,8 +669,41 @@ void UFactoryChaosSimulation::Fault(const FString& Reason,const FFactoryChaosJob
 bool UFactoryChaosSimulation::Move(FFactoryChaosJob& J,const FTransform& Goal)
 {
     if(!J.Robot.IsValid())return false;
+    auto& Work=Parts.FindChecked(J.Task.PartId);
+    auto& Camera=*J.Robot->WristCamera;
+    FTransform Ahead;
+    if(J.bCommanded && (J.SensorHoldAt>=0. || J.Robot->PreviewTCP(.45,Ahead)))
+    {
+        const auto From=J.Robot->GetTCPWorld().GetLocation();
+        const auto To=J.SensorHoldAt>=0.?From+(Goal.GetLocation()-From).GetClampedToMaxSize(35.):Ahead.GetLocation();
+        if(const auto* Hit=Camera.InTravelCorridor(From,To,4.,Work.Rigid.Get(),Vehicle.Get()))
+        {
+            const bool Transit=J.Stage==0 || J.Stage==2 || J.Stage==3;
+            if(J.SensorHoldAt<0.)
+            {
+                const auto End=J.Robot->CurrentMotion().Samples.Last();
+                J.Robot->Halt();J.SensorHoldAt=Clock;J.Robot->DepthObstacle=Hit->Surface;
+                Camera.AvoidanceState=TEXT("장애물 제거 대기");
+                if(Transit && J.AvoidanceAttempts<3)
+                {
+                    ++J.AvoidanceAttempts;
+                    FRobotMotionTrajectory Leg;FString Why;
+                    if(FactoryAssemblyPathPlanner::PlanDepthBypass(*J.Robot.Get(),*Work.Rigid->Visual.Get(),IsValid(Work.Grip),
+                        Work.Type==TEXT("wheel"),Goal,End,Leg,Why) && J.Robot->CommandAssemblyTrajectory(Leg,Goal,false))
+                    {
+                        J.SensorHoldAt=-1.;++Camera.Detours;++Work.TravelDetours;Camera.AvoidanceState=TEXT("우회 이동");
+                        return false;
+                    }
+                }
+            }
+            if(Clock-J.SensorHoldAt>6.)Fault(J.Task.Id+TEXT(" · 깊이 센서 장애물 지속 · ")+GetNameSafe(Hit->Surface.Get()),&J);
+            return false;
+        }
+        if(J.SensorHoldAt>=0.){J.SensorHoldAt=-1.;J.bCommanded=false;Camera.AvoidanceState.Empty();}
+    }
     if(!J.bCommanded)
     {
+        J.Robot->DepthObstacle.Reset();J.AvoidanceAttempts=0;
         const bool OnlineDoor=J.Task.PartType==TEXT("door") && Parts.FindChecked(J.Task.PartId).AutomaticPath.Get(false);
         J.Robot->FactoryRouteId=!OnlineDoor && !J.AssemblyPath && J.RecoveryAttempts==0
             ?FString::Printf(TEXT("%s_%s_%s_%d_%d"),*J.Task.RobotId,*J.Task.Id,*J.Task.PartId,J.Stage,J.LoadedDoorAlignments):FString();
@@ -614,6 +713,9 @@ bool UFactoryChaosSimulation::Move(FFactoryChaosJob& J,const FTransform& Goal)
         const double PrecisionSpeed=(DoorInsertion?2.5:EmptyWheelRetreat?10.:5.)/FMath::Pow(2.,J.RecoveryAttempts);
         const auto& Settings=Parts.FindChecked(J.Task.PartId).Settings;
         J.Robot->FactorySpeedFraction=J.Stage==8?Settings.Return:(J.Stage==1||J.Stage==4||J.Stage==5)?Settings.Approach:Settings.Travel;
+        // Limit tracking lag during the long, empty-arm sweep between the two racks.
+        if(J.Stage==0 && (J.Task.Id.EndsWith(TEXT("rl"))||J.Task.Id.EndsWith(TEXT("rr"))))
+            J.Robot->FactorySpeedFraction=FMath::Min(.55,J.Robot->FactorySpeedFraction);
         const bool DoorRelease=J.Stage==8&&J.Task.PartType==TEXT("door");
         const bool Generated=J.AssemblyPath.IsValid()&&(J.Stage<=5||J.Stage==8);
         auto& Part=Parts.FindChecked(J.Task.PartId);
@@ -775,10 +877,18 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
             return;
         }
     }
+    J.Robot->bGuardApproach=J.Stage==0 && Eyes.Pickup.Valid();
+    J.Robot->SurveyedPickup=P->Rigid;
+    if(Eyes.Pickup.Valid())J.Robot->SurveyedBodyFrame=P->Rigid->ShapeInVisual*Eyes.Pickup.ObjectWorld;
+    const FVector Aim=J.Stage<=1?P->FeedGoal:P->MeasuredTarget.TransformPosition(P->Rigid->ShapeInVisual.GetLocation());
+    FTransform Look;
+    if(Camera.ScanTravel(J.Robot->PreviewTCP(.6,Look)?Look.GetLocation():Aim,Clock,nullptr,
+        IsValid(P->Grip)?P->Rigid.Get():nullptr,Runtime()->bShowTravelDepth))
+    {++P->TravelScans;P->TravelReturns+=Camera.DepthReturns.Num();}
     if(!Eyes.Chassis.Valid() && (Eyes.Pickup.Valid()||J.Stage>=2))
     {
-        const FVector Aim=(Door?DoorStation:WheelStation).TransformPosition(Vehicle->ShapeInVisual.GetLocation());
-        const bool Seen=Camera.ObserveWithStation(*Vehicle.Get(),Aim,MeasuredCarriage,J.Task.RobotId,Clock,Eyes.Chassis,Door?DoorStation:WheelStation);
+        const FVector ChassisAim=(Door?DoorStation:WheelStation).TransformPosition(Vehicle->ShapeInVisual.GetLocation());
+        const bool Seen=Camera.ObserveWithStation(*Vehicle.Get(),ChassisAim,MeasuredCarriage,J.Task.RobotId,Clock,Eyes.Chassis,Door?DoorStation:WheelStation);
         if(!Seen && (J.Stage>=4 || J.Stage==0))
         {
             if(J.Elapsed>5.)Fault(J.Task.Id+TEXT(" · 손목 카메라 차체 관측 실패 · ")+Eyes.Chassis.Reason,&J);
@@ -1152,7 +1262,7 @@ void UFactoryChaosSimulation::TickComponent(float Dt,ELevelTick Type,FActorCompo
 }
 void UFactoryChaosSimulation::StepProduct(float Dt)
 {
-    if(!Vehicle.IsValid())return;
+    if(bStockStaged || !Vehicle.IsValid())return;
     Dt=FMath::Min(Dt,UPhysicsSettings::Get()->MaxPhysicsDeltaTime);
     Clock+=Dt;
     AdvanceFeeds(Dt);
@@ -1173,7 +1283,7 @@ void UFactoryChaosSimulation::StepProduct(float Dt)
         UnregisterInstalledBody(Part.Rigid.Get());
         Fault(TEXT("장착 모듈 연결 소실 · ")+Part.Id,nullptr,Part.Id);
     }
-    if(!bRunning){if(!LineRoot()->Pipeline){SeatHandler.Hold();GlassHandler.Hold();}return;}
+    if(!bRunning){if(!LineRoot()->Pipeline){SeatHandler.Hold();RightSeatHandler.Hold();GlassHandler.Hold();}return;}
     auto* R=Runtime();
     if(!LineOwner.IsValid())R->SimulationSeconds=Clock;
     if(WaitingDock.IsSet())
@@ -1206,9 +1316,9 @@ void UFactoryChaosSimulation::StepProduct(float Dt)
         if(!Part.Vision.Chassis.Valid())ReuseLockedChassisView(Part);
         if(Part.Candidate.Part.IsEmpty())
         {
-            const auto* Arm=FFactoryModuleStation::UsesGlassArm(Part.Id)?R->GlassArm.Get():R->SeatArm.Get();
+            const auto* Arm=R->CabinArmFor(Part.Id);
             if(!Arm){Fault(Part.Id+TEXT(" · 로봇 누락"));return;}
-            BeginProgram(Part,Part.Id,Arm->GetActorTransform(),Part.MountInVehicle*MeasuredVehicle,Arm->Home().GetRelativeTransform(Arm->GetActorTransform()));
+            BeginProgram(Part,Part.Id,Arm->WorkFrame(),Part.MountInVehicle*MeasuredVehicle,Arm->Home().GetRelativeTransform(Arm->WorkFrame()));
         }
         const auto Result=ModuleStation.Step(GetOwner(),*Vehicle.Get(),Part,Dt,Clock,MaxSampleAge,ActualVacuumPressurePa,ModuleDock(Part.Id),MeasuredCarriage);
         Part.StationToolId=ModuleStation.ToolInstanceId();
@@ -1294,12 +1404,7 @@ void UFactoryChaosSimulation::StepProduct(float Dt)
             // The leading edge of the Camry rear door would pass through the
             // installed front skin on final approach. Rehang the rear first
             // on that side, retaining independent left/right robot operation.
-            if(LineStage==ELineStage::Doors&&(J.Task.Id==TEXT("door_fl")||J.Task.Id==TEXT("door_fr")))
-            {
-                const FString RearId=J.Task.Id==TEXT("door_fl")?TEXT("door_rl"):TEXT("door_rr");
-                if(Jobs.ContainsByPredicate([&](const FFactoryChaosJob& Other)
-                    {return Other.Task.Id==RearId&&!Other.bComplete;}))continue;
-            }
+            if(LineStage==ELineStage::Doors && RearDoorPending(J.Task.Id))continue;
             if(Busy.Contains(J.Robot.Get()))continue;
             Busy.Add(J.Robot.Get());
             auto* Arm=J.Robot.Get();
@@ -1454,6 +1559,7 @@ FString UFactoryChaosSimulation::ActiveProcessName() const
 }
 FString UFactoryChaosSimulation::Summary() const
 {
+    if(bStockStaged)return TEXT("생산 대기 · 첫 차체와 부품이 공급 위치에 준비되었습니다.");
     if(Pipeline && !Following.IsEmpty() && HasActiveLine())return LineWorkText();
     FString Out=FString::Printf(TEXT("Chaos 강체 %d개 · 작업 %d/%d · %.2f초\n차체 구동력 %.0f N · 진공 차압 %.0f Pa\n"),BodyCount,CompletedTasks,OperationCount(),Clock,AppliedTransportForceN,ActualVacuumPressurePa);
     if(!Failure.IsEmpty())Out+=Failure+TEXT("\n");

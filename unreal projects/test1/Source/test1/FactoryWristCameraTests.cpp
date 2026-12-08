@@ -36,6 +36,12 @@ bool FFactoryWristCameraTest::RunTest(const FString&)
     Screen->ConfigureBox(FTransform(FVector(-65,0,65)),FVector(4,90,90),10.,false);
     const auto Hidden=Expose(Left,TEXT("left"),3.),Other=Expose(Right,TEXT("right"),3.);
     TestTrue(TEXT("only the blocked camera loses the target"),!Hidden.Valid()&&Hidden.Reason.Contains(TEXT("opaque_screen"))&&Other.Valid());
+    for(int I=0;I<5;++I)Left->ScanTravel(Nominal,5.+I*.11,nullptr,nullptr,false);
+    const auto* Hit=Left->InTravelCorridor(Left->DepthOrigin,Nominal,12.,Part);
+    TestTrue(TEXT("travel depth locates the intervening physical screen"),Hit && Hit->Surface.IsValid() && Hit->Surface->GetOwner()==Screen);
+    Screen->SetActorEnableCollision(false);
+    Left->ScanTravel(Nominal,5.7,nullptr,nullptr,false);
+    TestNull(TEXT("removing the screen clears the next exposure"),Left->InTravelCorridor(Left->DepthOrigin,Nominal,12.,Part));
     Right->MaxRangeCm=30.;
     TestFalse(TEXT("out-of-range depth never authorizes a pose"),Expose(Right,TEXT("right"),6.).Valid());
     World->DestroyWorld(false);

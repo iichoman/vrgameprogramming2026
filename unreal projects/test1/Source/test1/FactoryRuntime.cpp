@@ -1,3 +1,8 @@
+#include "RobotArm.h"
+#include "FactoryWristCamera.h"
+#include "CamryAssembly.h"
+#include "VehicleProcessTest.h"
+#include "FactoryPhysicsBody.h"
 #include "FactoryRuntime.h"
 #include "FactoryCabinArm.h"
 #include "GameFramework/WorldSettings.h"
@@ -74,7 +79,7 @@ void AFactoryRuntime::ClearGenerated()
 {
     if(ChaosSimulation)ChaosSimulation->Clear();
     if(InspectionState)InspectionState->RestoreOverlays();
-    SeatArm=GlassArm=nullptr;
+    RightSeatArm=SeatArm=GlassArm=nullptr;
     TArray<AFactoryEquipment*> Old;
     for(TActorIterator<AFactoryEquipment> It(GetWorld());It;++It)if(It->GetOwner()==this||(AssemblyRuntimeId.IsValid()&&It->ActorHasTag(AssemblyRuntimeTag())))Old.Add(*It);
     for(auto* A:Old)A->Destroy();
@@ -126,6 +131,95 @@ void AFactoryRuntime::ApplyPlaybackRate(int32 Rate)
 void AFactoryRuntime::CyclePlaybackRate()
 {
     ApplyPlaybackRate(PlaybackRate==1?2:PlaybackRate==2?4:1);
+}
+void AFactoryRuntime::BuildTransportTrack()
+{
+    auto* L=TestAssemblyLine.Get();auto* Cell=L?L->WheelCell.Get():nullptr;
+    if(!bAssembleRearSeatAsRow||!Cell||!Cell->Assembly||!Cell->TransportCarriage)return;
+    auto* Car=Cell->Assembly.Get();auto* Carrier=Cell->TransportCarriage.Get();
+    const FVector Axis=L->DoorStationOffsetCm.GetSafeNormal();
+    if(Axis.IsNearlyZero())return;
+    const FQuat Q=FRotationMatrix::MakeFromXZ(Axis,FVector::UpVector).ToQuat();
+    FBox Hull(ForceInit);
+    for(TActorIterator<AVehicleProcessModule> It(GetWorld());It;++It)
+        if(It->VehicleFrame==Car && It->ModuleId.ToString().StartsWith(TEXT("Body_")))
+            Hull+=AFactoryPhysicsBody::VisibleBounds(It->GetRootComponent()).TransformBy(It->GetActorTransform().ToMatrixWithScale()*Car->GetActorTransform().ToInverseMatrixWithScale());
+    if(!Hull.IsValid)return;
+    const FVector Extent=Hull.GetExtent(),Centre=Hull.GetCenter();
+    const FVector DeckSize(1.30*Extent.X,.90*Extent.Y,10.);
+    const FTransform Deck(Q,Car->GetActorTransform().TransformPosition(FVector(Centre.X,Centre.Y,Hull.Min.Z-10.)));
+    auto* Cube=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cube"));
+    for(AActor* Host:{static_cast<AActor*>(this),static_cast<AActor*>(Carrier)})
+    {
+        TInlineComponentArray<UStaticMeshComponent*> Meshes(Host);
+        for(auto* Mesh:Meshes)if(Mesh->ComponentHasTag(TEXT("FactorySkidTrack"))){GeneratedComponents.Remove(Mesh);Mesh->DestroyComponent();}
+    }
+    auto* Original=Cast<UStaticMeshComponent>(Carrier->GetRootComponent());
+    if(Original){Original->SetVisibility(false,false);Original->SetHiddenInGame(true,false);}
+    auto Add=[&](AActor* Host,FVector P,FVector Size,FLinearColor Tint)
+    {
+        auto* C=NewObject<UStaticMeshComponent>(Host,NAME_None,RF_Transactional);
+        Host->AddInstanceComponent(C);C->SetMobility(EComponentMobility::Movable);C->SetupAttachment(Host->GetRootComponent());
+        C->SetStaticMesh(Cube);C->SetCollisionEnabled(ECollisionEnabled::NoCollision);C->SetCastShadow(false);
+        C->SetWorldTransform(FTransform(Q,P,Size/100.));C->ComponentTags.Add(TEXT("FactorySkidTrack"));
+        if(Host==this)
+        {
+            C->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+            C->SetCollisionResponseToAllChannels(ECR_Ignore);
+            C->SetCollisionResponseToChannel(FactoryOptics::TraceChannel,ECR_Block);
+        }
+        else C->ComponentTags.Add(TEXT("MotionIgnore"));
+        C->RegisterComponent();Color(C,Tint);GeneratedComponents.Add(C);
+        return C;
+    };
+    Add(Carrier,Deck.GetLocation(),DeckSize,FLinearColor(.34,.38,.40))->ComponentTags.Add(TEXT("VehiclePallet"));
+    const FVector Relative=Deck.GetLocation()-Car->GetActorLocation();
+    FVector From=Deck.GetLocation()-Axis*(Extent.X*.75);
+    FVector To=L->WheelStationPose().GetLocation()+L->DoorStationOffsetCm+Axis*(300.+Extent.X*.75)+Relative;
+    To.Z=From.Z;From.Z-=9.;To.Z-=9.;
+    const double Length=FVector::Distance(From,To),Gauge=DeckSize.Y*.70;
+    for(double Sign:{-1.,1.})
+        Add(this,(From+To)*.5+Q.GetAxisY()*Sign*Gauge*.5,FVector(Length,6.,8.),FLinearColor(.17,.22,.25));
+    const int32 Ties=FMath::Max(1,FMath::CeilToInt(Length/65.));
+    for(int32 I=0;I<=Ties;++I)
+        Add(this,FMath::Lerp(From,To,double(I)/Ties)-FVector::UpVector*5.,FVector(10.,Gauge+20.,3.),FLinearColor(.30,.34,.37));
+}
+bool AFactoryRuntime::RefreshAssemblyHardware()
+{
+    FString Error;
+    if(!FFactoryLayout::FromJson(InitialLayoutJson,Layout,Error))return false;
+    EnsureRegistry();
+    if(!InitializeAssemblyCatalog())return false;
+    for(const auto& Item:Layout.Items)
+    {
+        if(!AFactoryCabinArm::IsHandler(Item.TypeId))continue;
+        AFactoryCabinArm* Arm=nullptr;
+        for(TActorIterator<AFactoryCabinArm> It(GetWorld());It;++It)
+            if(It->GetOwner()==this && It->ItemId==Item.Id){Arm=*It;break;}
+        if(!Arm)
+        {
+            FActorSpawnParameters Spawn;Spawn.Owner=this;Spawn.ObjectFlags=RF_Transactional;
+            Arm=GetWorld()->SpawnActor<AFactoryCabinArm>(AFactoryCabinArm::StaticClass(),Item.Transform(),Spawn);
+        }
+        if(!Arm)return false;
+        Arm->Modify();Arm->Tags.AddUnique(AssemblyRuntimeTag());Arm->Configure(Item);
+#if WITH_EDITOR
+        Arm->SetActorLabel(Item.NameKo);
+#endif
+    }
+    BuildTransportTrack();InitialLayoutJson=Layout.ToJson();return true;
+}
+FString AFactoryRuntime::DepthMonitor() const
+{
+    TArray<FString> Lines;
+    for(const auto& Item:Layout.Items)
+    {
+        const auto* Equip=Equipment.FindRef(Item.Id).Get();const UFactoryWristCamera* Camera=nullptr;
+        if(const auto* Cabin=Cast<AFactoryCabinArm>(Equip))Camera=Cabin->WristCamera;
+        if(const auto* Cell=Cast<AFactoryAssemblyEquipment>(Equip);Cell && Cell->GetArm())Camera=Cell->GetArm()->WristCamera;
+        if(Camera)Lines.Add(Item.DisplayName()+TEXT(" · ")+Camera->ScanSummary());
+    }
+    return FString::Join(Lines,TEXT("\n"));
 }
 void AFactoryRuntime::BuildProductionFloor()
 {
@@ -189,7 +283,7 @@ void AFactoryRuntime::Rebuild(bool bRefreshPanel)
     if(bUseAssemblyIntegration&&TestAssemblyLine)
     {if(TestAssemblyLine->WheelCell){TestAssemblyLine->WheelCell->LeftRobot=nullptr;TestAssemblyLine->WheelCell->RightRobot=nullptr;}if(TestAssemblyLine->DoorCell)TestAssemblyLine->DoorCell->Robot=nullptr;}
     ClearGenerated();BuildShell();
-    if(bUseAssemblyIntegration && TestAssemblyLine)BuildProductionFloor();
+    if(bUseAssemblyIntegration && TestAssemblyLine){BuildProductionFloor();BuildTransportTrack();}
     for(const auto& Item:Layout.Items)
     {
         FActorSpawnParameters P;P.Owner=this;P.ObjectFlags|=RF_Transient;
@@ -205,8 +299,9 @@ void AFactoryRuntime::Rebuild(bool bRefreshPanel)
         A->Configure(Item,Override);
         if(auto* Arm=Cast<AFactoryCabinArm>(A))
         {
-            if(Item.TypeId==TEXT("seat_robot"))SeatArm=Arm;
-            else GlassArm=Arm;
+            if(Item.TypeId==TEXT("glazing_robot"))GlassArm=Arm;
+            else if(Item.TypeId==TEXT("seat_robot_right"))RightSeatArm=Arm;
+            else SeatArm=Arm;
         }
         A->SetLabelVisible(Item.Kind==EFactoryItemKind::Zone?bZoneLabels:bEquipmentLabels);Equipment.Add(Item.Id,A);
     }
@@ -337,6 +432,11 @@ void AFactoryRuntime::Tick(float Dt)
 {
     Super::Tick(Dt);
     RecoverAssemblyAfterReload();
+    if(bStockPlacementPending)
+    {
+        bStockPlacementPending=false;
+        if(!ChaosSimulation->StageFirstProduct())Status=TEXT("공급대 준비 실패 · ")+ChaosSimulation->Failure;
+    }
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryDirectAutoTest"))&&!bUIProbeDone&&GetWorld()->GetTimeSeconds()>.5)
     {bUIProbeDone=true;const bool Ok=RunDirectEditChecks();FPlatformMisc::RequestExitWithStatus(false,Ok?0:1);return;}
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryInspectionAutoTest"))&&!bUIProbeDone&&GetWorld()->GetTimeSeconds()>.8)

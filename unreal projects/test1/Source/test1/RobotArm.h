@@ -80,6 +80,11 @@ public:
     bool CommandLinearTCPWorld(const FTransform& TargetWorld);
     bool CommandLinearTCPWorld(const FTransform& TargetWorld,double PeakSpeedCmPerSecond);
     bool CommandUnloadedRetreat(const FTransform& TargetWorld,double PeakSpeedCmPerSecond);
+    TWeakObjectPtr<class AFactoryPhysicsBody> SurveyedPickup;
+    FTransform SurveyedBodyFrame=FTransform::Identity;
+    bool bGuardApproach=false;
+    TWeakObjectPtr<UPrimitiveComponent> DepthObstacle;
+    bool PreviewTCP(double Horizon,FTransform& Out) const;
     bool CommandAssemblyTrajectory(const FRobotMotionTrajectory& Leg,const FTransform& Goal,bool UnloadedRetreat);
     bool IsMotionPlanning() const { return PendingMotion.IsValid()||(SegmentDuration>0&&!bMotionBlocked&&!MotionScene.IsGeometryReady()); }
     virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;

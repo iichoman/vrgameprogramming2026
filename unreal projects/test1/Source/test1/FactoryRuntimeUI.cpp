@@ -1,3 +1,4 @@
+#include "FactoryCabinArm.h"
 #include "FactorySensorChart.h"
 #include "FactoryRuntime.h"
 #include "FactoryChaosSimulation.h"
@@ -228,9 +229,9 @@ void AFactoryRuntime::CreatePanel()
                 {
                     Label(TEXT("부품별 고속 모드"),true);
                     TArray<FString> Sources;
-                    if(Item->TypeId==TEXT("glazing_robot") || Item->TypeId==TEXT("seat_robot"))
+                    if(AFactoryCabinArm::IsHandler(Item->TypeId))
                         Sources=Item->Robot.CabinPorts.IsSet()?Item->Robot.CabinPorts.GetValue():
-                            FFactoryModuleStation::DefaultPorts(Item->TypeId==TEXT("glazing_robot"),bAssembleRearSeatAsRow);
+                            CabinPortsFor(Item->TypeId);
                     else for(const auto& T:Layout.Tasks)if(T.RobotId==Id)Sources.AddUnique(T.PartId.IsEmpty()?TEXT("part_")+T.Id:T.PartId);
                     for(const FString& Source:Sources)
                     {
@@ -276,9 +277,9 @@ void AFactoryRuntime::CreatePanel()
                         [this,Id](){if(auto* I=Layout.Find(Id)){if(CanEdit())BeginEdit();I->Robot.SensorsConnected=!I->Robot.SensorsConnected;
                             if(CanEdit())FinishDiscreteEdit();else RefreshDirty();bNeedsPanel=true;}},
                         TAttribute<bool>::CreateLambda([this](){return CanEdit()||ChaosSimulation->CanRecover();}))];
-                    if(Item->TypeId==TEXT("seat_robot")||Item->TypeId==TEXT("glazing_robot"))
+                    if(AFactoryCabinArm::IsHandler(Item->TypeId))
                     {
-                        const auto Required=FFactoryModuleStation::DefaultPorts(Item->TypeId==TEXT("glazing_robot"),bAssembleRearSeatAsRow);
+                        const auto Required=CabinPortsFor(Item->TypeId);
                         const auto Current=Item->Robot.CabinPorts.IsSet()?Item->Robot.CabinPorts.GetValue():Required;
                         Label(TEXT("부품 → 전용 장착점 · 실행 순서"),true);
                         for(const FString& P:Required)
@@ -402,6 +403,11 @@ void AFactoryRuntime::CreatePanel()
         Label(TEXT("센서 모니터"),true);
         if(bUseAssemblyIntegration&&ChaosSimulation)
         {
+            Rows->AddSlot().AutoHeight()[SNew(SCheckBox)
+                .IsChecked_Lambda([this](){return bShowTravelDepth?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+                .OnCheckStateChanged_Lambda([this](ECheckBoxState State){bShowTravelDepth=State==ECheckBoxState::Checked;})
+                [SNew(STextBlock).Font(Font).Text(FText::FromString(TEXT("전체 로봇 · 깊이 광선과 장애물 표시")))]];
+            Dynamic([this](){return DepthMonitor();});
             Label(TEXT("손목 카메라는 픽업 부품과 차체 기준을 촬영합니다. 카메라 X는 깊이, Y는 오른쪽, Z는 위쪽입니다. 장착 오차와 파지 반력은 Chaos에서 별도로 측정합니다."));
             Rows->AddSlot().AutoHeight().Padding(0,4)[SNew(SCheckBox)
                 .IsChecked_Lambda([this](){return ChaosSimulation->bPublishMeasurements?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})

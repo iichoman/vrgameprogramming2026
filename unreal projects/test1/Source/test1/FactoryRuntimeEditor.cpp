@@ -23,7 +23,8 @@ FString ViewSettingsPath(){return FPaths::ProjectSavedDir()/TEXT("FactoryEditorV
 }
 void AFactoryRuntime::EnsureRegistry()
 {
-    if(Registry)return;Registry=NewObject<UFactoryEquipmentRegistry>(this);Registry->Initialize();
+    if(Registry && Registry->Find(TEXT("seat_robot_left")) && Registry->Find(TEXT("seat_robot_right")))return;
+    Registry=NewObject<UFactoryEquipmentRegistry>(this);Registry->Initialize();
     for(const auto& D:ExtraEquipment){FString Error;if(!Registry->Register(D,Error))Status=Error;}
 }
 void AFactoryRuntime::BeginEdit(){History.Begin(Layout,SelectedId);}

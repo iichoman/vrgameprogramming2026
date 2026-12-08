@@ -5,6 +5,8 @@
     [switch]$SkipBuild,
     [switch]$BuildAlongsideEditor,
     [switch]$WheelsOnly,
+    [switch]$EditorPIE,
+    [Alias('AutomaticPaths')][switch]$AutoWheelCycle,
     [ValidateSet('wheel_fl')][string]$WheelCase,
     [ValidateSet('Auto','Preset')][string]$WheelPathMode='Auto',
     [switch]$StockWheelSupply,
@@ -34,6 +36,7 @@
     [ValidateSet('factory_p1','factory_p2')][string]$Map='factory_p1'
 )
 $ErrorActionPreference='Stop'
+if($EditorPIE -and ($Mode -ne 'Cycle' -or !$WheelsOnly -or $ShowGame -or $Disturbance -ne 'None')){throw 'EditorPIE requires a wheel station Cycle test with no injected disturbance.'}
 if(!$WheelCase -and ($PSBoundParameters.ContainsKey('WheelPathMode') -or $StockWheelSupply -or $SwitchWheelModeAfterGrip)){
     throw 'WheelPathMode, StockWheelSupply and SwitchWheelModeAfterGrip require -WheelCase.'
 }
@@ -49,8 +52,8 @@ if($PSBoundParameters.ContainsKey('SeatFixtureRank') -and !$PlanSeatIngress){thr
 if($UpstreamReport -and !$WithUpstreamFixture){throw 'UpstreamReport requires WithUpstreamFixture.'}
 if($UpstreamParts -and !$WithUpstreamFixture){throw 'UpstreamParts requires WithUpstreamFixture.'}
 if($WithUpstreamFixture){
-    if($Mode -ne 'Cabin' -or !$ModuleCase -or $ModuleCases){throw 'WithUpstreamFixture requires a single Cabin -ModuleCase.'}
-    if(!$ReportTag){$ReportTag=if($Map -eq 'factory_p2'){'P2Upstream'}else{'Upstream'}}
+    if(!(($Mode -eq 'Cabin' -and $ModuleCase -and !$ModuleCases) -or ($Mode -eq 'Doors' -and !$UpstreamParts))){throw 'WithUpstreamFixture requires one Cabin case or the complete Doors input fixture.'}
+    if($Mode -eq 'Cabin' -and !$ReportTag){$ReportTag=if($Map -eq 'factory_p2'){'P2Upstream'}else{'Upstream'}}
 }
 if(!$TimeoutSeconds){$TimeoutSeconds=if($TwoProducts){7200}elseif($Mode -in 'Cycle','Cabin','Doors'){3600}else{600}}
 if($ModuleCases){
@@ -105,13 +108,14 @@ if($Mode -eq 'Vision'){
 $flags=@{Physics='FactoryChaosTest';Cycle='FactoryChaosCycleTest';Lifecycle='FactoryRobotLifecycleTest';Cabin='FactoryModuleStationTest';Doors='FactoryDoorStationTest'}
 $reports=@{Physics='FactoryChaosReport.json';Cycle='FactoryChaosCycleReport.json';Lifecycle='FactoryRobotLifecycleReport.json';Cabin='FactoryModuleStationReport.json';Doors='FactoryDoorStationReport.json'}
 if($Map -eq 'factory_p2'){
+    $reports.Physics='FactoryP2StockPhysicsReport.json'
     $reports.Cycle=if($TwoProducts){'FactoryP2PipelineReport.json'}else{'FactoryP2ChaosCycleReport.json'}
     if($Mode -eq 'Cabin' -and !$ReportTag){$ReportTag='P2'}
 }
 $comparisonSuffix=if($PSBoundParameters.ContainsKey('ModuleTravelRatio')){'_travel_'+[Math]::Round(1000*$ModuleTravelRatio,[MidpointRounding]::AwayFromZero)}else{''}
 if($ReportTag -and $Mode -ne 'Cabin'){throw 'ReportTag requires -Mode Cabin.'}
 $tagSuffix=if($ReportTag){'_'+$ReportTag}else{''}
-$wheelSuffix=if($WheelCase){'_'+$WheelCase+$(if($WheelPathMode -eq 'Preset'){'_Preset'})+$(if($StockWheelSupply){'_Stock'})}else{''}
+$wheelSuffix=if($WheelCase){'_'+$WheelCase+$(if($WheelPathMode -eq 'Preset'){'_Preset'})+$(if($StockWheelSupply){'_Stock'})}elseif($WheelsOnly){if($EditorPIE){'_WheelsPIE'}else{'_Wheels'}}else{''}
 $mapSuffix=if($Map -eq 'factory_p2' -and $TwoProducts){'_P2Pipeline'}elseif($Map -eq 'factory_p2' -and $Mode -ne 'Cabin'){'_P2'}else{''}
 $logName='FactoryChaos'+$Mode+$mapSuffix+$(if($ModuleCases){'_batch'}else{$wheelSuffix})+$comparisonSuffix+$tagSuffix+'.log'
 $arguments=@((Join-Path $project 'test1.uproject'),"/Game/DigitalTwin/Maps/$Map",'-game',('-'+$flags[$Mode]),"-FactoryChaosHz=$ControlHz",'-unattended','-nosplash','-nosound','-NoSourceControl',('-log='+$logName))
@@ -122,11 +126,20 @@ if($WheelCase){
     if($StockWheelSupply){$arguments+='-FactoryStockWheelSupply'}
     if($SwitchWheelModeAfterGrip){$arguments+='-FactorySwitchWheelModeAfterGrip'}
 }
-if($ShowGame){
+if($EditorPIE){
+    $exe=Join-Path $EngineRoot 'Engine/Binaries/Win64/UnrealEditor.exe'
+    $entry=(Join-Path $PSScriptRoot 'run_factory_wheel_pie.py').Replace('\','/')
+    $arguments=@($arguments | Where-Object {$_ -ne '-game'})
+    $arguments+=@("-ExecutePythonScript=$entry",'-FactoryWheelPIE','-EnablePlugins=PythonScriptPlugin','-RenderOffscreen','-NoLiveCoding','-windowed','-ForceRes','-ResX=960','-ResY=540')
+}elseif($ShowGame){
     $exe=Join-Path $EngineRoot 'Engine/Binaries/Win64/UnrealEditor.exe'
     $arguments+=@('-windowed','-ResX=960','-ResY=540')
     $windowStyle='Normal'
 }else{$arguments+='-nullrhi'}
+if($AutoWheelCycle){
+    if($Mode -notin 'Cycle','Doors' -or $WheelCase){throw 'AutomaticPaths requires a Cycle or Doors test.'}
+    $arguments+='-FactoryAutoWheelCycle'
+}
 if(($WheelsOnly -or $Disturbance -ne 'None') -and $Mode -ne 'Cycle'){throw 'WheelsOnly and Disturbance require -Mode Cycle.'}
 if($WheelsOnly){$arguments+='-FactoryChaosWheelsOnly'}
 if($PlanSeatIngress){$arguments+='-FactoryPlanSeatIngress'}
@@ -185,6 +198,7 @@ if($PSBoundParameters.ContainsKey('WheelSpeed')){
     $arguments+='-FactoryWheelSpeed='+$WheelSpeed.ToString([Globalization.CultureInfo]::InvariantCulture)
     $reports.Cycle='FactoryWheelSpeedReport.json'
 }
+if($EditorPIE){$reports.Cycle=if($Map -eq 'factory_p2'){'FactoryP2WheelsPIE.json'}else{'FactoryWheelsPIE.json'}}
 $started=[DateTime]::UtcNow
 $rank=0
 $attempts=@()
@@ -217,6 +231,17 @@ do {
         $retry=($WheelPathMode -eq 'Auto' -and !$result.success -and $result.assembly.qualified -gt $rank -and $result.assembly.first_chaos_pass_wall_s -lt 0)
     }
 } while($retry)
+if($EditorPIE -and $result.success){
+    if($result.test_case -ne 'four_wheels' -or $result.wheel_tasks_completed -ne 4 -or
+       $result.physics_settings.planner_scheduling -ne 'interactive_frame_budget'){throw "Incomplete editor wheel test: $report"}
+    foreach($id in 'part_wheel_fl','part_wheel_rl','part_wheel_fr','part_wheel_rr'){
+        $part=@($result.parts | Where-Object id -eq $id)
+        if($part.Count -ne 1 -or $part[0].automatic_path_enabled -ne $AutoWheelCycle.IsPresent -or
+           !$part[0].home_confirmed -or !$part[0].wrist_pickup.registered -or
+           $part[0].grip_observed_at_s -lt 0 -or $part[0].mounted_observed_at_s -le $part[0].grip_observed_at_s -or
+           $part[0].max_displacement_while_held_cm -le 0){throw "Missing pickup, transport, attachment or return evidence for $id in $report"}
+    }
+}
 if($WheelCase -and $attempts.Count){
     $result | Add-Member -NotePropertyName physical_trials -NotePropertyValue $attempts
     $result | Add-Member -NotePropertyName process_wall_s -NotePropertyValue (([DateTime]::UtcNow-$started).TotalSeconds)

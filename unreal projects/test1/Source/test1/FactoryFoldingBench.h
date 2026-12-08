@@ -23,6 +23,9 @@ public:
     static constexpr double TransportMassKg=22.;
     static AFactoryFoldingBench* Build(AActor* Car,FString& Error);
     static AFactoryFoldingBench* BuildAt(AActor* Car,const FTransform& InCar,FString& Error);
+    UFUNCTION(CallInEditor,Category="Factory|Stock") bool PrepareFoldedStock();
+    void ReturnSupply(bool Shipped);
+    FTransform SupplyResetPose() const {return InletPose.Get(GetActorTransform());}
     AVehicleProcessModule* Receiver() const { return Jig; }
     static void AppendDatums(TArray<FFactorySeatMountPoint>& Out);
     void BindJig(AFactoryPhysicsBody* Body,UPhysicsConstraintComponent* CarMount);
@@ -35,7 +38,9 @@ public:
     void Record(FJsonObject& Report) const;
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 private:
-    UPROPERTY(Transient) TObjectPtr<USceneComponent> BackVisual;
+    UPROPERTY() TObjectPtr<USceneComponent> BackVisual;
+    TOptional<FTransform> InletPose;
+    static AFactoryFoldingBench* BindAt(AActor* Car,const FTransform& InCar,AFactoryFoldingBench* Stock,FString& Error);
     UPROPERTY(Transient) TObjectPtr<AVehicleProcessModule> Jig;
     UPROPERTY(Transient) TObjectPtr<AFactoryPhysicsBody> JigBody;
     UPROPERTY(Transient) TObjectPtr<UPhysicsConstraintComponent> JigMount;

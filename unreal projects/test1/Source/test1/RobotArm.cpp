@@ -13,6 +13,7 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "FactoryTaughtRoute.h"
+#include "FactoryAssemblyPathPlanner.h"
 #include "RobotCommercialProfile.h"
 
 namespace
@@ -402,4 +403,13 @@ void ARobotArm::UpdateVisuals()
 		JointNodes[i]->SetRelativeTransform(Relative);
 		CurrentAnglesDegrees.Add(FMath::RadiansToDegrees(Angles[i])); TargetAnglesDegrees.Add(FMath::RadiansToDegrees(MotionPath.IsEmpty()?Targets[i]:MotionPath.Last()[i]));
 	}
+}
+
+bool ARobotArm::PreviewTCP(double Horizon,FTransform& Out) const
+{
+    if(PendingMotion || ActiveTrajectory.Samples.Num()<2 || SegmentDuration<=0.)return false;
+    TArray<double> Q,V;
+    ActiveTrajectory.Reference(FMath::Min(SegmentElapsed+Horizon,SegmentDuration),Q,V);
+    if(!FRobotKinematics::ForwardKinematics(Definitions,Q,ToolInLastJointCm,Out))return false;
+    Out=Out*GetActorTransform();return true;
 }

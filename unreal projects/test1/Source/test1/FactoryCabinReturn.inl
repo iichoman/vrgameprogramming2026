@@ -29,7 +29,7 @@ bool PlanCabinHome(AFactoryCabinArm& Arm,const AFactoryPhysicsBody* Tool,const A
     Reused=false;
     if(Previous && !Previous->HomeInBase.IsEmpty())
     {
-        const FTransform Base=Arm.GetActorTransform();
+        const FTransform Base=Arm.WorkFrame();
         FTransform From=Start;
         TArray<FTransform> Trial;
         for(const auto& Local:Previous->HomeInBase)

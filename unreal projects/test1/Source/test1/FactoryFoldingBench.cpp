@@ -21,18 +21,15 @@ const FVector Lugs[]={{-15.,-RailOffsetY,-7.5},{-15.,RailOffsetY,-7.5},{5.,-Rail
 bool AddMesh(AActor* Owner,USceneComponent* Parent,UStaticMesh* Asset,FVector Center,FVector Size,bool Flat=false,bool Metal=false)
 {
     if(!Asset)return false;
-    auto* C=NewObject<UStaticMeshComponent>(Owner,NAME_None,RF_Transient);
+    auto* C=NewObject<UStaticMeshComponent>(Owner,NAME_None,Owner->HasAnyFlags(RF_Transient)?RF_Transient:RF_Transactional);
     Owner->AddInstanceComponent(C);C->SetupAttachment(Parent);C->SetMobility(EComponentMobility::Movable);
     C->SetStaticMesh(Asset);C->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     const auto Bounds=Asset->GetBoundingBox();
     const FVector Scale=(Flat?FVector(Size.Z,Size.Y,Size.X):Size)/Bounds.GetSize().ComponentMax(FVector(.001));
     const FQuat Rot(FVector::RightVector,Flat?UE_HALF_PI:0.);
     C->SetRelativeTransform(FTransform(Rot,Center-Rot.RotateVector(Scale*Bounds.GetCenter()),Scale));
-    if(Metal)if(auto* M=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/DigitalTwin/Factory/Runtime/M_FactoryTint")))
-    {
-        auto* Mat=UMaterialInstanceDynamic::Create(M,C);
-        Mat->SetVectorParameterValue(TEXT("Tint"),FLinearColor(.13f,.17f,.19f));C->SetMaterial(0,Mat);
-    }
+    if(Metal)if(auto* M=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/DigitalTwin/Camry/FullVehicleTest/Materials/M_FullVehicle_Dark")))
+        C->SetMaterial(0,M);
     C->RegisterComponent();return true;
 }
 UStaticMesh* Upholstery(const TCHAR* Name)
@@ -49,19 +46,32 @@ AFactoryFoldingBench* AFactoryFoldingBench::Build(AActor* Car,FString& Error)
     if(!Cushion || !Cushion->bHasReferencePose){Error=TEXT("접이식 후석의 차체 기준 누락");return nullptr;}
     FTransform InCar=Cushion->ReferencePoseInVehicle;
     InCar.AddToTranslation(FVector(-2.,0.,13.));
+    for(TActorIterator<AFactoryFoldingBench> It(Car->GetWorld());It;++It)
+        if(It->ActorHasTag(TEXT("FactoryP2FoldedStock")) && !It->VehicleFrame)
+            return BindAt(Car,InCar,*It,Error);
     return BuildAt(Car,InCar,Error);
 }
 
 AFactoryFoldingBench* AFactoryFoldingBench::BuildAt(AActor* Car,const FTransform& InCar,FString& Error)
 {
+    return BindAt(Car,InCar,nullptr,Error);
+}
+AFactoryFoldingBench* AFactoryFoldingBench::BindAt(AActor* Car,const FTransform& InCar,AFactoryFoldingBench* Stock,FString& Error)
+{
     const FTransform Mount=InCar*Car->GetActorTransform();
     FActorSpawnParameters Spawn;Spawn.Owner=Car;Spawn.ObjectFlags|=RF_Transient;
     Spawn.SpawnCollisionHandlingOverride=ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-    auto* Bench=Car->GetWorld()->SpawnActor<AFactoryFoldingBench>(StaticClass(),Mount,Spawn);
+    auto* Bench=Stock?Stock:Car->GetWorld()->SpawnActor<AFactoryFoldingBench>(StaticClass(),Mount,Spawn);
     if(!Bench){Error=TEXT("접이식 후석 생성 실패");return nullptr;}
+    if(Stock)
+    {
+        Stock->InletPose=Stock->GetActorTransform();
+        Stock->SetActorHiddenInGame(false);
+        Stock->SetActorTransform(Mount);
+    }
     auto* Jig=Car->GetWorld()->SpawnActor<AVehicleProcessModule>(AVehicleProcessModule::StaticClass(),Mount,Spawn);
     Bench->Jig=Jig;
-    auto Fail=[&](){Error=TEXT("접이식 후석·안착 지그의 메시 또는 장착 기준 누락");Bench->Destroy();return static_cast<AFactoryFoldingBench*>(nullptr);};
+    auto Fail=[&](){Error=TEXT("접이식 후석·안착 지그의 메시 또는 장착 기준 누락");Bench->ReturnSupply(false);return static_cast<AFactoryFoldingBench*>(nullptr);};
     if(!Jig)return Fail();
     auto Bind=[&](AVehicleProcessModule* Module,const TCHAR* Id)
     {
@@ -71,23 +81,41 @@ AFactoryFoldingBench* AFactoryFoldingBench::BuildAt(AActor* Car,const FTransform
     };
     if(!Bind(Bench,TEXT("Seat_Folding_Bench"))||!Bind(Jig,JigId))return Fail();
     auto* Cube=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cube"));
-    auto* Base=Bench->GetRootComponent();
-    if(!AddMesh(Bench,Base,Upholstery(TEXT("Seat_Rear_Cushion")),FVector(0,0,-2.5),FVector(42,110,8)))return Fail();
     for(double Side:{-1.,1.})
-    {
-        // Load-bearing end plates provide flat outboard gripper faces.
-        if(!AddMesh(Bench,Base,Cube,FVector(0,Side*56.25,0),FVector(44,1.5,15),false,true) ||
-           !AddMesh(Jig,Jig->GetRootComponent(),Cube,FVector(-5,Side*RailOffsetY,-11.08),FVector(26,4,7),false,true))return Fail();
-    }
-    if(!AddMesh(Bench,Base,Cube,FVector(0,0,-6.5),FVector(44,112,2),false,true))return Fail();
-    Bench->BackVisual=NewObject<USceneComponent>(Bench,NAME_None,RF_Transient);
-    Bench->AddInstanceComponent(Bench->BackVisual);Bench->BackVisual->SetMobility(EComponentMobility::Movable);
-    Bench->BackVisual->SetupAttachment(Base);Bench->BackVisual->SetRelativeLocation(BackCenter);Bench->BackVisual->RegisterComponent();
-    if(!AddMesh(Bench,Bench->BackVisual,Upholstery(TEXT("Seat_Rear_Back_L")),FVector(0,-27.2,0),FVector(41,54,6),true) ||
-       !AddMesh(Bench,Bench->BackVisual,Upholstery(TEXT("Seat_Rear_Back_R")),FVector(0,27.2,0),FVector(41,54,6),true))return Fail();
+        if(!AddMesh(Jig,Jig->GetRootComponent(),Cube,FVector(-5,Side*RailOffsetY,-11.08),FVector(26,4,7),false,true))return Fail();
+    if(!Bench->PrepareFoldedStock())return Fail();
     return Bench;
 }
 
+bool AFactoryFoldingBench::PrepareFoldedStock()
+{
+    if(BackVisual)return true;
+    auto* Cube=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cube"));
+    auto* Base=GetRootComponent();
+    if(!AddMesh(this,Base,Upholstery(TEXT("Seat_Rear_Cushion")),FVector(0,0,-2.5),FVector(42,110,8)))return false;
+    for(double Side:{-1.,1.})
+        if(!AddMesh(this,Base,Cube,FVector(0,Side*56.25,0),FVector(44,1.5,15),false,true))return false;
+    if(!AddMesh(this,Base,Cube,FVector(0,0,-6.5),FVector(44,112,2),false,true))return false;
+    BackVisual=NewObject<USceneComponent>(this,NAME_None,HasAnyFlags(RF_Transient)?RF_Transient:RF_Transactional);
+    AddInstanceComponent(BackVisual);BackVisual->SetMobility(EComponentMobility::Movable);
+    BackVisual->SetupAttachment(Base);BackVisual->SetRelativeLocation(BackCenter);BackVisual->RegisterComponent();
+    return AddMesh(this,BackVisual,Upholstery(TEXT("Seat_Rear_Back_L")),FVector(0,-27.2,0),FVector(41,54,6),true)
+        && AddMesh(this,BackVisual,Upholstery(TEXT("Seat_Rear_Back_R")),FVector(0,27.2,0),FVector(41,54,6),true);
+}
+void AFactoryFoldingBench::ReturnSupply(bool Shipped)
+{
+    if(!InletPose.IsSet()){Destroy();return;}
+    for(auto* Joint:{Hinge.Get(),Latch.Get()})if(IsValid(Joint))AFactoryPhysicsBody::Release(Joint);
+    Hinge=Latch=nullptr;
+    if(IsValid(BackBody)){BackBody->Visual.Reset();BackBody->Destroy();}
+    if(IsValid(Jig))Jig->Destroy();
+    BackBody=BaseBody=JigBody=nullptr;Jig=nullptr;JigMount=nullptr;
+    BackVisual->AttachToComponent(GetRootComponent(),FAttachmentTransformRules::KeepRelativeTransform);
+    BackVisual->SetRelativeTransform(FTransform(BackCenter));
+    DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
+    SetActorTransform(InletPose.GetValue());SetActorHiddenInGame(Shipped);
+    VehicleFrame=nullptr;Elapsed=Settled=Hold=0.;Pickups=0;bHeld=false;InletPose.Reset();
+}
 void AFactoryFoldingBench::AppendDatums(TArray<FFactorySeatMountPoint>& Out)
 {
     for(int32 I=0;I<UE_ARRAY_COUNT(Lugs);++I)Out.Add({3001+I,Lugs[I]});
@@ -192,6 +220,7 @@ EFactoryModuleStep AFactoryFoldingBench::Deploy(FFactoryChaosPart& Part,double D
 }
 void AFactoryFoldingBench::Record(FJsonObject& Out) const
 {
+    Out.SetBoolField(TEXT("used_map_supply"),InletPose.IsSet() && ActorHasTag(TEXT("FactoryP2FoldedStock")));
     Out.SetNumberField(TEXT("observed_pickups"),Pickups);
     Out.SetNumberField(TEXT("folded_transport_mass_kg"),TransportMassKg);
     Out.SetNumberField(TEXT("backrest_mass_kg"),BackMassKg);

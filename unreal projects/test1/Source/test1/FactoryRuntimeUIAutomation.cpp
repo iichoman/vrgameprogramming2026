@@ -1,5 +1,9 @@
 #include "FactoryRuntime.h"
 #include "FactoryViewport.h"
+#include "FactoryChaosSimulation.h"
+#include "FactoryPhysicsBody.h"
+#include "Components/StaticMeshComponent.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Layout/WidgetPath.h"
 #include "Widgets/SWindow.h"
@@ -17,7 +21,8 @@ bool AFactoryRuntime::RunUIChecks()
     if(!ViewportSurface.IsValid())return false;
     auto& App=FSlateApplication::Get();const auto Window=App.FindWidgetWindow(ViewportSurface.ToSharedRef());if(!Window)return false;
     bool Pass=true;TArray<TSharedPtr<FJsonValue>> Checks;
-    auto Check=[&](const TCHAR* Name,bool OK){auto C=MakeShared<FJsonObject>();C->SetStringField(TEXT("check"),Name);C->SetBoolField(TEXT("passed"),OK);Checks.Add(MakeShared<FJsonValueObject>(C));Pass&=OK;};
+    double ProductionDispatchSeconds=-1.;
+    auto Check=[&](const FString& Name,bool OK){auto C=MakeShared<FJsonObject>();C->SetStringField(TEXT("check"),Name);C->SetBoolField(TEXT("passed"),OK);Checks.Add(MakeShared<FJsonValueObject>(C));Pass&=OK;};
     const auto Geometry=ViewportSurface->GetCachedGeometry();const FVector2D Size(Geometry.GetLocalSize());
     auto Absolute=[&](FVector2D Local){return FVector2D(Geometry.LocalToAbsolute(Local));};
     auto IsSurface=[&](FVector2D Local){return App.LocateWindowUnderMouse(Absolute(Local),{Window.ToSharedRef()}).ContainsWidget(ViewportSurface.Get());};
@@ -97,17 +102,48 @@ bool AFactoryRuntime::RunUIChecks()
         const bool TurnedOn=Click(TEXT("조립 자동 경로 탐색 · 꺼짐"))&&IsAutoPathPlanningEnabled();
         const bool TurnedOff=Click(TEXT("조립 자동 경로 탐색 · 켜짐"))&&!IsAutoPathPlanningEnabled();
         Check(TEXT("wheel_planning_toggle_defaults_off_and_switches_both_ways"),DefaultOff&&TurnedOn&&TurnedOff);
-        const auto* Seat=Layout.Items.FindByPredicate([](const auto& I){return I.TypeId==TEXT("seat_robot");});
-        const FString Id=Seat?Seat->Id:FString();
-        const bool Listed=Click(TEXT("로봇 편집")) && Inspection().Tab==EFactoryDetailTab::Robots;
-        Check(TEXT("production_robot_list_opens_seat_inspector"),Listed && Seat && Click(ObjectName(Id)) &&
-            SelectedId==Id && Inspection().Tab==EFactoryDetailTab::Selection);
-        const auto Before=Layout.ToJson();
-        const bool Connected=Seat && Seat->Robot.SensorsConnected;
-        const bool Changed=Click(Connected?TEXT("센서 연결됨 · 분리"):TEXT("센서 분리됨 · 연결"));
-        const bool Applied=Changed && Layout.Find(Id) && Layout.Find(Id)->Robot.SensorsConnected!=Connected;
-        if(Applied)UndoEdit();
-        Check(TEXT("robot_edit_is_applied_and_undoable"),Applied && Layout.ToJson()==Before);
+        const TArray<FString> SeatIds=bAssembleRearSeatAsRow?TArray<FString>{TEXT("default_seat_robot"),TEXT("default_seat_robot_right")}:TArray<FString>{TEXT("default_seat_robot")};
+        for(const auto& SeatId:SeatIds)
+        {
+            const auto* Seat=Layout.Find(SeatId);
+            const FString Other=SeatId==TEXT("default_seat_robot")?TEXT("default_seat_robot_right"):TEXT("default_seat_robot");
+            const bool OtherConnected=Layout.Find(Other) && Layout.Find(Other)->Robot.SensorsConnected;
+            const FString Id=Seat?Seat->Id:FString();
+            const bool Listed=Click(TEXT("로봇 편집")) && Inspection().Tab==EFactoryDetailTab::Robots;
+            Check(TEXT("production_robot_list_opens_seat_inspector_")+Id,Listed && Seat && Click(ObjectName(Id)) &&
+                SelectedId==Id && Inspection().Tab==EFactoryDetailTab::Selection);
+            // Select from the scene and edit the inspector that this click actually opened.
+            auto* PC=UGameplayStatics::GetPlayerController(this,0);
+            int32 Width=0,Height=0;
+            if(PC)PC->GetViewportSize(Width,Height);
+            SelectedId.Empty();OpenDetails(EFactoryDetailTab::Robots);CreatePanel();
+            bool PickedSeat=false;
+            const auto OriginalCentre=CameraCentre;
+            const double OriginalWidth=CameraWidth;
+            for(auto* Link:ObjectMeshes(Id))
+            {
+                if(!Link->ComponentHasTag(TEXT("전완")) && !Link->ComponentHasTag(TEXT("상완")))continue;
+                if(!PC || !PC->PlayerCameraManager || Width<=0 || Height<=0)break;
+                CameraCentre=FVector2D(Link->Bounds.Origin);CameraWidth=1800.;UpdateCamera();
+                PC->PlayerCameraManager->UpdateCamera(0.f);
+                FVector2D Pixel;
+                if(!PC->ProjectWorldLocationToScreen(Link->Bounds.Origin,Pixel))continue;
+                const FVector2D Local=Pixel*Size/FVector2D(Width,Height);
+                if(!IsSurface(Local))continue;
+                Mouse(Local,Local,EKeys::LeftMouseButton);
+                PickedSeat=SelectedId==Id && Inspection().Tab==EFactoryDetailTab::Selection;
+                if(PickedSeat)break;
+            }
+            CameraCentre=OriginalCentre;CameraWidth=OriginalWidth;UpdateCamera();CreatePanel();
+            Check(TEXT("viewport_click_on_seat_arm_opens_editable_inspector_")+Id,PickedSeat);
+            const auto Before=Layout.ToJson();
+            const bool Connected=Seat && Seat->Robot.SensorsConnected;
+            const bool Changed=Click(Connected?TEXT("센서 연결됨 · 분리"):TEXT("센서 분리됨 · 연결"));
+            const bool Applied=Changed && Layout.Find(Id) && Layout.Find(Id)->Robot.SensorsConnected!=Connected;
+            const bool Independent=!Layout.Find(Other)||Layout.Find(Other)->Robot.SensorsConnected==OtherConnected;
+            if(Applied)UndoEdit();
+            Check(TEXT("robot_edit_is_applied_and_undoable_")+Id,Applied && Independent && Layout.ToJson()==Before);
+        }
         const bool Queued=Click(TEXT("2대 연속 생산"));
         const bool TwoQueued=Queued && SupplyEnabled && PendingVehicles==2 && SupplyMode==ESupplyMode::Manual;
         Click(TEXT("2대 연속 생산"));
@@ -122,10 +158,24 @@ bool AFactoryRuntime::RunUIChecks()
             const bool Manual=Click(TEXT("공급·설정")) && Click(TEXT("수동 공급"));
             Check(TEXT("manual_mode_stops_automatic_orders_and_keeps_existing_demand"),Manual && SupplyMode==ESupplyMode::Manual && PendingVehicles==1);
             ResetCycle();
+            if(ChaosSimulation->StageFirstProduct())
+            {
+                const auto Chassis=ChaosSimulation->Vehicle;
+                const bool Ordered=Click(TEXT("연속 생산"));
+                const double PressedAt=FPlatformTime::Seconds();
+                TickSupply(0.);
+                ProductionDispatchSeconds=FPlatformTime::Seconds()-PressedAt;
+                Check(TEXT("production_button_dispatches_staged_vehicle_to_real_pipeline"),
+                    Ordered && !ChaosSimulation->IsStockStaged() && ChaosSimulation->bRunning &&
+                    ChaosSimulation->HasActiveLine() && ChaosSimulation->Vehicle==Chassis && PendingVehicles==0);
+            }
+            else Check(TEXT("production_button_dispatches_staged_vehicle_to_real_pipeline"),false);
+            ResetCycle();
         }
     }
 #endif
     auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),Pass);Report->SetArrayField(TEXT("checks"),Checks);
+    if(ProductionDispatchSeconds>=0.)Report->SetNumberField(TEXT("production_dispatch_wall_s"),ProductionDispatchSeconds);
     Report->SetStringField(TEXT("scope"),TEXT("Synthetic Slate events and real rendered widget hit paths. No external mouse/OS input injection."));
     FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
     FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/(bAssembleRearSeatAsRow?TEXT("FactoryEditorUIReport_P2.json"):TEXT("FactoryEditorUIReport.json"))));return Pass;

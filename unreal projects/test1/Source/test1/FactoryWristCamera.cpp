@@ -1,3 +1,6 @@
+#include "RobotArm.h"
+#include "RobotChaosPhysics.h"
+#include "DrawDebugHelpers.h"
 #include "FactoryWristCamera.h"
 #include "FactoryPhysicsBody.h"
 #include "Components/BoxComponent.h"
@@ -219,4 +222,59 @@ bool UFactoryWristCamera::Expose(AFactoryPhysicsBody& Target,const FVector& Nomi
     UE_LOG(LogTemp,Display,TEXT("WRIST_CAMERA robot=%s object=%s marks=%d depth_cm=%.2f rms_mm=%.3f lens_cm=%s sim_s=%.3f"),
         *Id,*Target.PartId,R.Visible,R.CentreInCameraCm.X,R.ResidualMm,*Cam.GetLocation().ToCompactString(),Clock);
     return true;
+}
+
+bool UFactoryWristCamera::ScanTravel(const FVector& Aim,double Clock,const AActor* Wrist,const AActor* Held,bool Draw)
+{
+    if(ScanTime>=0. && Clock>=ScanTime && Clock-ScanTime<.10)return false;
+    DepthOrigin=GetComponentTransform().TransformPositionNoScale(WindowOffsetInWristCm);
+    const double StepDeg=220.*FMath::Clamp(ScanTime<0.?0.:Clock-ScanTime,0.,.25);
+    const FRotator Demand=Base.InverseTransformVectorNoScale(Aim-DepthOrigin).Rotation();
+    TravelHead.Yaw=FMath::FixedTurn(TravelHead.Yaw,Demand.Yaw,StepDeg);
+    TravelHead.Pitch=FMath::FixedTurn(TravelHead.Pitch,FMath::Clamp(Demand.Pitch,-85.,85.),StepDeg);
+    const FVector Direction=Base.TransformVectorNoScale(TravelHead.Vector());
+    const auto Head=FRotationMatrix::MakeFromX(Direction);
+    const double Range=FMath::Min(MaxRangeCm,FMath::Clamp(FVector::Dist(DepthOrigin,Aim)+30.,75.,240.));
+    const double Span=FMath::Tan(FMath::DegreesToRadians(FMath::Min(HorizontalFovDeg,80.)*.5));
+    FCollisionQueryParams Query(SCENE_QUERY_STAT(FactoryTravelDepth),false,GetOwner());
+    if(Wrist)Query.AddIgnoredActor(Wrist);
+    if(Held)Query.AddIgnoredActor(Held);
+    if(const auto* Robot=Cast<ARobotArm>(GetOwner());Robot && Robot->ChaosPhysics)
+    {
+        for(const auto& Link:Robot->ChaosPhysics->Links)Query.AddIgnoredActor(Link.Get());
+        Query.AddIgnoredActor(Robot->ChaosPhysics->Base.Get());
+    }
+    DepthReturns.Reset();NearestCm=Range;ScanTime=Clock;++ScanCount;
+    for(int Y=-2;Y<=2;++Y)for(int Z=-2;Z<=2;++Z)
+    {
+        const auto Ray=(Direction+Head.GetUnitAxis(EAxis::Y)*(.5*Y*Span)+Head.GetUnitAxis(EAxis::Z)*(.375*Z*Span)).GetSafeNormal();
+        const auto End=DepthOrigin+Ray*Range;
+        FHitResult Hit;
+        const bool Seen=GetWorld()->LineTraceSingleByChannel(Hit,DepthOrigin,End,FactoryOptics::TraceChannel,Query);
+        if(Seen){DepthReturns.Add({Hit.ImpactPoint,Hit.GetComponent()});NearestCm=FMath::Min(NearestCm,double(Hit.Distance));}
+        if(Draw)
+        {
+            DrawDebugLine(GetWorld(),DepthOrigin,Seen?Hit.ImpactPoint:End,Seen?FColor::Cyan:FColor(78,93,109),false,.12f,0,.12f);
+            if(Seen)DrawDebugPoint(GetWorld(),Hit.ImpactPoint,4.f,FColor::Yellow,false,.12f);
+        }
+    }
+    return true;
+}
+const UFactoryWristCamera::FDepthPoint* UFactoryWristCamera::InTravelCorridor(const FVector& From,const FVector& To,
+    double Radius,const AActor* Expected,const AActor* Fixture) const
+{
+    if(FVector::DistSquared(From,To)<1.)return nullptr;
+    for(const auto& Hit:DepthReturns)
+    {
+        const auto* Surface=Hit.Surface.Get();if(!Surface||Surface->GetOwner()==Expected||Surface->GetOwner()==Fixture)continue;
+        if(FVector::DotProduct(To-From,Hit.World-From)<=0.)continue;
+        if(FMath::PointDistToSegmentSquared(Hit.World,From,To)<FMath::Square(Radius))return &Hit;
+    }
+    return nullptr;
+}
+FString UFactoryWristCamera::ScanSummary() const
+{
+    if(!ScanCount)return TEXT("스캔 대기");
+    if(DepthReturns.IsEmpty())return FString::Printf(TEXT("반사점 없음 · 탐지 범위 %.1f cm · 새 우회 %d회 %s"),NearestCm,Detours,*AvoidanceState);
+    return FString::Printf(TEXT("깊이 %d/25점 · 최근접 %.1f cm · 새 우회 %d회 %s"),DepthReturns.Num(),NearestCm,Detours,*AvoidanceState);
 }

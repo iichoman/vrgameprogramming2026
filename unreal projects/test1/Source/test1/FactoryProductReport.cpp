@@ -234,6 +234,9 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
         Row->SetNumberField(TEXT("mounted_observed_at_s"),Part->MountedObservedAt);
         Row->SetBoolField(TEXT("mount_retained"),Part->IsRetainedOn(Vehicle.Get()));
         RecordPartMeasurements(*Row,*Part);
+        Row->SetNumberField(TEXT("travel_depth_scans"),Part->TravelScans);
+        Row->SetNumberField(TEXT("travel_depth_returns"),Part->TravelReturns);
+        Row->SetNumberField(TEXT("travel_depth_detours"),Part->TravelDetours);
         if(Part->bMounted||Part->MountedObservedAt>=0||LineStage==ELineStage::Inspection)
         {
             const auto Datums=FFactorySeatDatumInspection::Measure(*Part,Vehicle.Get(),Clock,MaxSampleAge);
@@ -282,7 +285,10 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
         Rows.Add(MakeShared<FJsonValueObject>(Row));
     };
     for(const auto& Job:Jobs)if(Job.Task.PartType==TEXT("wheel"))Record(Job.Task.Id,Job.Task.PartId,Job.Task.RobotId,&Job);
-    for(const auto& Source:ModuleSequence)Record(Source,Source,FFactoryModuleStation::UsesGlassArm(Source)?TEXT("glazing_robot"):TEXT("seat_robot"));
+    for(const auto& Source:ModuleSequence)
+    {
+        const auto* Part=Parts.Find(Source);Record(Source,Source,Part?Part->SensorRobotId:FString());
+    }
     for(const auto& Job:Jobs)if(Job.Task.PartType!=TEXT("wheel"))Record(Job.Task.Id,Job.Task.PartId,Job.Task.RobotId,&Job);
     Report->SetArrayField(TEXT("operations"),Rows);
     TArray<TSharedPtr<FJsonValue>> Channels;

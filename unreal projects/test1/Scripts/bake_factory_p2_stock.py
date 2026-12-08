@@ -1,0 +1,126 @@
+"""Bake or verify the editor layout against the 13 actual supplies from the P2 Chaos test."""
+import json
+import math
+from pathlib import Path
+
+import unreal
+
+
+LEVEL = "/Game/DigitalTwin/Maps/factory_p2"
+SAVED = Path(unreal.Paths.project_saved_dir()).resolve()
+BENCH = "module:Seat_Folding_Bench"
+PREVIEW_TAG = "FactoryP2FoldedStock"
+
+
+def transform(row):
+    pose = unreal.Transform()
+    pose.translation = unreal.Vector(*row["position_cm"])
+    pose.rotation = unreal.Quat(*row["rotation_xyzw"])
+    pose.scale3d = unreal.Vector(*row["scale"])
+    return pose
+
+
+def matches(pose, row):
+    p, q, s = pose.translation, pose.rotation, pose.scale3d
+    dot = sum(a * b for a, b in zip((q.x, q.y, q.z, q.w), row["rotation_xyzw"]))
+    return (math.dist((p.x, p.y, p.z), row["position_cm"]) < .02
+            and abs(abs(dot) - 1) < 1.e-6 and math.dist((s.x, s.y, s.z), row["scale"]) < .001)
+
+
+def place(component, row, bake):
+    if bake and not matches(component.get_world_transform(), row):
+        component.get_owner().modify()
+        component.modify()
+        component.set_world_transform(transform(row), False, True)
+    assert matches(component.get_world_transform(), row), component.get_path_name()
+
+
+def folded_preview(actors, inventory, original, row, bake):
+    # Keep the original rear CAD and its mounted frame for segmentation and the receiving jig.
+    parts = original.get_editor_property("mesh_parts")
+    if bake and any(p.get_editor_property("preview_visible") for p in parts):
+        original.modify()
+        for part in parts:
+            part.set_editor_property("preview_visible", False)
+        original.set_editor_property("mesh_parts", parts)
+        original.call_method("RebuildVisuals")
+    original_meshes = [c for c in original.get_components_by_class(unreal.StaticMeshComponent)
+                       if c.get_editor_property("static_mesh")]
+    if bake:
+        for component in original_meshes:
+            component.modify()
+            component.set_visibility(False)
+            component.set_hidden_in_game(True)
+    assert not any(c.is_visible() for c in original_meshes), [c.get_name() for c in original_meshes if c.is_visible()]
+    previews = [a for a in inventory if a.actor_has_tag(PREVIEW_TAG)]
+    assert len(previews) <= 1
+    preview = previews[0] if previews else None
+    surfaces = row["surfaces"]
+    assert len(surfaces) == 6
+    if bake:
+        if preview and not isinstance(preview, unreal.FactoryFoldingBench):
+            assert actors.destroy_actor(preview)
+            preview = None
+        if preview is None:
+            preview = actors.spawn_actor_from_class(unreal.FactoryFoldingBench, transform(row).translation)
+        preview.modify()
+        preview.set_actor_label("후석 공급대 · 접이식 모듈")
+        preview.set_folder_path("FactoryP2/Supply")
+        preview.set_editor_property("tags", [PREVIEW_TAG])
+        preview.set_editor_property("is_editor_only_actor", False)
+        preview.set_actor_hidden_in_game(False)
+        preview.set_actor_transform(transform(row), False, True)
+        assert preview.call_method("PrepareFoldedStock")
+    assert isinstance(preview, unreal.FactoryFoldingBench) and not preview.get_editor_property("is_editor_only_actor")
+    assert not preview.get_editor_property("hidden") and not preview.get_editor_property("vehicle_frame")
+    meshes = [c for c in preview.get_components_by_class(unreal.StaticMeshComponent) if c.get_editor_property("static_mesh")]
+    assert len(meshes) == len(surfaces)
+    for surface in surfaces:
+        possible = [c for c in meshes if c.get_editor_property("static_mesh").get_path_name() == surface["mesh"]]
+        component = next((c for c in possible if matches(c.get_world_transform(), surface)), None)
+        assert component and component.is_visible() and not component.get_editor_property("hidden_in_game"), surface["mesh"]
+        meshes.remove(component)
+
+
+
+def run():
+    bake = "-BakeFactoryStock" in unreal.SystemLibrary.get_command_line().split()
+    stock = json.loads((SAVED / "FactoryP2InitialStock.json").read_text(encoding="utf-8-sig"))
+    items = [i for i in stock if i not in ("vehicle_1", "carriage")]
+    assert len(items) == 13 and BENCH in items
+    levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+    assert levels.load_level(LEVEL)
+    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    factory, = [a for a in actors.get_all_level_actors() if isinstance(a, unreal.FactoryRuntime)]
+    if bake:
+        factory.modify()
+        assert factory.call_method("RefreshAssemblyHardware")
+    inventory = actors.get_all_level_actors()
+    arms = [a for a in inventory if isinstance(a, unreal.FactoryCabinArm)]
+    arm_ids = [str(a.get_editor_property("item_id")) for a in arms]
+    for robot in ("default_seat_robot", "default_seat_robot_right", "default_glazing_robot"):
+        assert arm_ids.count(robot) == 1, arm_ids
+    track = [c for c in factory.get_components_by_class(unreal.StaticMeshComponent) if c.component_has_tag("FactorySkidTrack")]
+    assert len(track) > 10
+    by_name = {a.get_name(): a for a in inventory}
+    # Move the carrier/chassis first. Some of the original visible modules are their children.
+    for key in ["carriage", "vehicle_1", *items]:
+        if key == BENCH:
+            continue
+        row = stock[key]
+        owner = by_name[row["owner"]]
+        scene = {c.get_name(): c for c in owner.get_components_by_class(unreal.SceneComponent)}
+        place(scene[row["component"]], row, bake)
+    original, = [a for a in inventory if isinstance(a, unreal.VehicleProcessModule)
+                 and str(a.get_editor_property("module_id")) == "Seat_Rear"]
+    folded_preview(actors, inventory, original, stock[BENCH], bake)
+    if bake:
+        assert levels.save_current_level()
+    (SAVED / "FactoryP2EditorStockReport.json").write_text(json.dumps({
+        "success": True, "saved_level": LEVEL, "baked_this_run": bake, "supplies": sorted(items),
+        "folded_surfaces": len(stock[BENCH]["surfaces"]), "robot_ids": arm_ids, "fixed_track_pieces": len(track),
+    }, indent=2), encoding="utf-8")
+    unreal.log("FACTORY_P2_EDITOR_STOCK_OK bake=%s supplies=%d" % (bake, len(items)))
+
+
+run()

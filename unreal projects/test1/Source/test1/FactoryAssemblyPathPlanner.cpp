@@ -316,10 +316,11 @@ bool Evaluate(const ARobotArm& Arm,const FAssemblyPathInput& In,FAssemblyPath& P
 {
     Path.EstimatedSeconds=0.;
     Path.EstimatedFromGrip=0.;
+    FRobotMotionScene Approach=Empty;Approach.bGuardApproach=true;
     FRobotMotionScene HomeScene=Installed;HomeScene.Contact.Reset();
     for(int32 I=0;I<Path.Legs.Num();++I)
     {
-        const auto& Scene=I==FAssemblyPath::Home?HomeScene:I<=FAssemblyPath::Pickup?Empty:I>=FAssemblyPath::Withdraw?Installed:Loaded;
+        const auto& Scene=I==FAssemblyPath::Home?HomeScene:I==FAssemblyPath::Approach?Approach:I==FAssemblyPath::Pickup?Empty:I>=FAssemblyPath::Withdraw?Installed:Loaded;
         auto& L=Path.Legs[I];
         if(!ClearLeg(Arm,Scene,L,Why)||!TimeLeg(Arm,In,Path.GripInPart,I,L))
         {Why=FString::Printf(TEXT("leg=%d %s"),I,Why.IsEmpty()?TEXT("grip load/moment"):*Why);return false;}
@@ -347,9 +348,58 @@ bool FactoryAssemblyPathPlanner::PlanHomeAfterWithdrawal(ARobotArm& Arm,USceneCo
         for(int I=0;I<6;++I)AtHome &= FMath::Abs(FMath::RadiansToDegrees(Prior->Samples.Last()[I])-Arm.InitialAnglesDegrees[I])<.05;
         if(AtHome && ClearLeg(Arm,Scene,*Prior,Why)){Leg=*Prior;return true;}
     }
-    FJointPose Q;
-    if(!Solve(Arm,Withdrawn,Arm.GetAnglesRadians(),Q)){Why=TEXT("퇴피 끝점 역기구학 실패");return false;}
-    return ConnectHome(Arm,Scene,Q,Leg,Why);
+    FJointPose Home=Arm.InitialAnglesDegrees;
+    if(Home.Num()!=6){Why=TEXT("대기 관절 자세 누락");return false;}
+    for(double& Angle:Home)Angle=FMath::DegreesToRadians(Angle);
+    if(!Scene.Clear(Arm,Home,Why)){Why=TEXT("대기 자세 간섭 · ")+Why;return false;}
+    // Cartesian withdrawal specifies a tool pose, not a unique elbow and wrist posture.
+    // Check the endpoints before spending the search budget on their connecting edges.
+    const FJointPose Current=Arm.GetAnglesRadians();
+    TArray<FJointPose> Seeds{Current};
+    if(Arm.PreferredIKSeedDegrees.Num()==6)
+    {
+        FJointPose Preferred=Arm.PreferredIKSeedDegrees;
+        for(double& Angle:Preferred)Angle=FMath::DegreesToRadians(Angle);
+        Seeds.Add(MoveTemp(Preferred));
+    }
+    for(double Side:{-1.,1.})
+    {
+        auto& Elbow=Seeds.Add_GetRef(Current);
+        Elbow[1]+=Side*.7;Elbow[2]-=Side*1.4;
+        auto& Wrist=Seeds.Add_GetRef(Current);
+        Wrist[3]+=Side*PI;Wrist[4]*=-1.;Wrist[5]-=Side*PI;
+    }
+    TArray<FJointPose> Tried;
+    for(const auto& Seed:Seeds)
+    {
+        FJointPose Q;
+        if(!Solve(Arm,Withdrawn,Seed,Q))continue;
+        if(Tried.ContainsByPredicate([&](const FJointPose& Other)
+        {
+            for(int I=0;I<6;++I)if(FMath::Abs(Other[I]-Q[I])>.01)return false;
+            return true;
+        }))continue;
+        Tried.Add(Q);
+        FString Obstacle;
+        if(Scene.Clear(Arm,Q,Obstacle) && ConnectHome(Arm,Scene,Q,Leg,Obstacle))return true;
+        if(Why.IsEmpty())Why=Obstacle;
+    }
+    if(Why.IsEmpty())Why=TEXT("퇴피 끝점 역기구학 실패");
+    return false;
+}
+
+bool FactoryAssemblyPathPlanner::PlanDepthBypass(ARobotArm& Arm,USceneComponent& Visual,bool Held,bool Wheel,
+    const FTransform& Goal,const TArray<double>& End,FRobotMotionTrajectory& Leg,FString& Why)
+{
+    if(!Arm.ChaosPhysics || !Arm.ChaosPhysics->Ready())return false;
+    TArray<double> Start,Velocity;Arm.ChaosPhysics->ReadState(Start,Velocity);
+    FRobotMotionScene Scene;Scene.Capture(Arm,&Visual,Held);
+    if(Wheel)Scene.AddJawEnvelope(Arm,!Held);
+    TArray<double> Q=End;FString Method;
+    if(Q.Num()!=6 && !Solve(Arm,Goal,Start,Q))return false;
+    if(!Scene.PrepareGeometry(true)||!Connect(Arm,Scene,Start,Q,35.,Leg,Why,Method))return false;
+    Leg.SetDuration(Arm.GetDefinitions());Leg.GoalTCP=Goal;
+    return Leg.Samples.Num()>1;
 }
 
 bool FactoryAssemblyPathPlanner::PlanLiveHome(ARobotArm& Arm,bool Wheel,FRobotMotionTrajectory& Leg,FString& Why)
@@ -382,6 +432,7 @@ bool FactoryAssemblyPathPlanner::Plan(ARobotArm& Arm,USceneComponent& Visual,con
     {Failure=TEXT("invalid arm state or insufficient grip force");return false;}
     FRobotMotionScene Empty,Installed;
     Empty.Capture(Arm,&Visual,false);Empty.AddJawEnvelope(Arm,true);
+    auto ApproachScene=Empty;ApproachScene.bGuardApproach=true;Empty.bGuardApproach=false;
     Installed.Capture(Arm,&Visual,false,nullptr,&In.Mount);Installed.AddJawEnvelope(Arm,true);
     if(!Empty.PrepareGeometry(true)||!Installed.PrepareGeometry(true)){Failure=TEXT("CAD geometry unavailable");return false;}
     auto CaptureLoad=[&](const FTransform& Grip,FRobotMotionScene& Loaded)
@@ -454,7 +505,8 @@ bool FactoryAssemblyPathPlanner::Plan(ARobotArm& Arm,USceneComponent& Visual,con
                 Stage=P::Approach;
                 if(!Solve(Arm,Before,Seed,ApproachQ))return false;
                 FString Ignore,Method;
-                if(!Connect(Arm,Empty,Start,ApproachQ,In.RadiusM*100.,L[P::Approach],Ignore,Method)){Why=Ignore;return false;}
+                if(!Connect(Arm,ApproachScene,Start,ApproachQ,In.RadiusM*100.,L[P::Approach],Ignore,Method)){Why=Ignore;return false;}
+                Trial.ApproachMethod=Method;Trial.ApproachBlocker=Ignore;
                 Stage=P::Pickup;if(!Cartesian(Arm,ApproachQ,Pick,false,L[P::Pickup]))return false;
                 Stage=P::Lift;if(!Cartesian(Arm,L[P::Pickup].Samples.Last(),Offset(Pick,FVector::UpVector*In.Lift),false,L[P::Lift]))return false;
                 Stage=P::Transfer;

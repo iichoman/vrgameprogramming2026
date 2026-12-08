@@ -94,6 +94,8 @@ private:
     int32 GlassTransferIndex=0,HomeIndex=0;
     bool bSetupCompleted=false;
     TArray<FTransform> HomeWaypoints;
+    TOptional<FTransform> DepthVia;
+    double DepthHoldStarted=-1.;
     bool bReusedPickup=false,bReusedEntry=false,bReusedHome=false;
     TOptional<EPhase> FaultPhase;
     FTransform LastLinkCheck=FTransform::Identity;

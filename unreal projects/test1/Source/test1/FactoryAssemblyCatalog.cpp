@@ -1,3 +1,4 @@
+#include "FactoryModuleStation.h"
 #include "FactoryRuntime.h"
 #include "FactoryAssemblyEquipment.h"
 #include "FactoryCabinArm.h"
@@ -155,7 +156,43 @@ bool AFactoryRuntime::InitializeAssemblyCatalog()
         }
         Layout.bCabinCellsInitialized=true;
     }
+    if(bAssembleRearSeatAsRow)
+    {
+        auto* SharedSeat=Layout.Items.FindByPredicate([](const auto& I){return I.TypeId==TEXT("seat_robot");});
+        if(SharedSeat)
+        {
+            if(!Registry->Find(TEXT("seat_robot_left")) || !Registry->Find(TEXT("seat_robot_right")))
+            {Status=TEXT("좌우 좌석 로봇 설비 정의 누락");return false;}
+            FFactoryLayoutItem Right=*SharedSeat;
+            const FVector2D Offset(SharedSeat->Transform().GetUnitAxis(EAxis::Y)*AFactoryCabinArm::SideOffsetCm);
+            Right.Id=TEXT("default_seat_robot_right");
+            Right.TypeId=TEXT("seat_robot_right");SharedSeat->TypeId=TEXT("seat_robot_left");
+            SharedSeat->Position-=Offset;Right.Position+=Offset;
+            for(auto* Item:{SharedSeat,&Right})
+            {
+                const auto* Type=Registry->Find(Item->TypeId);
+                Item->NameKo=Type->NameKo;Item->NameEn=Type->NameEn;Item->Size=Type->FootprintCm;
+                if(Item->Robot.CabinPorts.IsSet())
+                {
+                    const auto Allowed=CabinPortsFor(Item->TypeId);
+                    Item->Robot.CabinPorts.GetValue().RemoveAll([&](const FString& Id){return !Allowed.Contains(Id);});
+                }
+            }
+            Layout.Items.Add(MoveTemp(Right));
+        }
+    }
     return true;
+}
+AFactoryCabinArm* AFactoryRuntime::CabinArmFor(const FString& Id) const
+{
+    if(FFactoryModuleStation::UsesGlassArm(Id))return GlassArm.Get();
+    return bAssembleRearSeatAsRow && Id==TEXT("module:Seat_Front_R")?RightSeatArm.Get():SeatArm.Get();
+}
+TArray<FString> AFactoryRuntime::CabinPortsFor(const FString& Type) const
+{
+    if(Type==TEXT("seat_robot_left"))return {TEXT("module:Seat_Front_L"),TEXT("module:Seat_Folding_Bench")};
+    if(Type==TEXT("seat_robot_right"))return {TEXT("module:Seat_Front_R")};
+    return FFactoryModuleStation::DefaultPorts(Type==TEXT("glazing_robot"),bAssembleRearSeatAsRow);
 }
 void AFactoryRuntime::BindAssemblyRobots()
 {
@@ -222,10 +259,11 @@ void AFactoryRuntime::BindAssemblyRobots()
 
 bool AFactoryRuntime::ValidateAssemblyBindings(FString& Error) const
 {
-    if(!IsValid(SeatArm)||!IsValid(GlassArm))
+    if(!IsValid(SeatArm)||!IsValid(GlassArm)||(bAssembleRearSeatAsRow&&!IsValid(RightSeatArm)))
     {Error=TEXT("시트 로봇과 유리 흡착 로봇을 각각 한 대 배치하세요.");return false;}
-    for(const auto* Arm:{SeatArm.Get(),GlassArm.Get()})
+    for(const auto* Arm:{SeatArm.Get(),RightSeatArm.Get(),GlassArm.Get()})
     {
+        if(!Arm)continue;
         const auto& Item=Arm->GetDefinition();
         if(!Layout.Contains(Item)){Error=Item.NameKo+TEXT(" 작업 설비가 공장 경계 밖에 있습니다.");return false;}
         if(Layout.Items.FilterByPredicate([&](const auto& I){return I.TypeId==Item.TypeId;}).Num()!=1)

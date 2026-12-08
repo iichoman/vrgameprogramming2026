@@ -51,6 +51,8 @@ public:
     FString AssemblyMetrics() const;
     const FFactoryRobotCalibration* AssemblyCalibration(const FString& TypeId) const;
     FName AssemblyRuntimeTag() const;
+    bool bShowTravelDepth=false;
+    FString DepthMonitor() const;
     bool RunRobotLifecycleChecks();
     void RecoverAssemblyAfterReload();
     void QueueAssemblyReloadRecovery() { bAssemblyReloadPending=true; }
@@ -75,6 +77,8 @@ public:
     UPROPERTY(EditAnywhere, Category="Factory|Vehicle") FVector WheelPivotCm = FVector(-94.52773, -80.64976, 33.70584);
     UPROPERTY(EditAnywhere, Category="Factory|Visuals") TArray<FFactoryVisualOverride> VisualOverrides;
     UPROPERTY(EditAnywhere, Category="Factory|Catalog") TArray<TObjectPtr<UFactoryEquipmentDefinition>> ExtraEquipment;
+    void BuildTransportTrack();
+    UFUNCTION(CallInEditor,Category="Factory") bool RefreshAssemblyHardware();
     UFUNCTION(CallInEditor, Category="Factory") void BuildPreview();
     UFUNCTION() bool VerifySetup() const;
     virtual void Tick(float DeltaSeconds) override;
@@ -141,7 +145,11 @@ public:
     UFUNCTION() bool RunProcessEntryChecks();
     void StopCycle();
     void ResetCycle();
+    bool bStockPlacementPending=false;
     void CyclePlaybackRate();
+    AFactoryCabinArm* CabinArmFor(const FString& PartId) const;
+    TArray<FString> CabinPortsFor(const FString& Type) const;
+    UPROPERTY(Transient) TObjectPtr<AFactoryCabinArm> RightSeatArm;
     UPROPERTY(Transient) TObjectPtr<AFactoryCabinArm> SeatArm;
     UPROPERTY(Transient) TObjectPtr<AFactoryCabinArm> GlassArm;
     int32 PlaybackRate=1;

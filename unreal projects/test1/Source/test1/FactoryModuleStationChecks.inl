@@ -284,7 +284,7 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
         FVector::Distance(Part.Rigid->VisualPose().GetTranslation(),Rack.GetTranslation()));
     auto& ModuleStation=Handler(Part.Id);
     if(!TestValues.Contains(Part.Id+TEXT(".start_s")))TestValues.Add(Part.Id+TEXT(".start_s"),Clock);
-    const FString PreviousWrist=FFactoryModuleStation::UsesGlassArm(Part.Id)?TEXT("previous_glass_wrist"):TEXT("previous_seat_wrist");
+    const FString PreviousWrist=TEXT("previous_wrist/")+Part.SensorRobotId;
     if(!Part.Vision.Chassis.Valid())ReuseLockedChassisView(Part);
     const auto State=ModuleStation.Step(GetOwner(),*Vehicle.Get(),Part,Dt,Clock,MaxSampleAge,ActualVacuumPressurePa,ModuleDock(Part.Id),MeasuredCarriage);
     if(ModuleStation.CushionAnchorErrorMm.X>=0.)

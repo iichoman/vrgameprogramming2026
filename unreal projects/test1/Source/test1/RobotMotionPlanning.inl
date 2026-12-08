@@ -170,12 +170,45 @@ bool ARobotArm::AdvanceMotionPlanning()
     if(!R.bTriedTaughtRoute)
     {
         R.bTriedTaughtRoute=true;
-        if(FactoryTaughtRoute::Load(FactoryRouteId,R,Definitions))
+        auto SafeInCurrentScene=[&]()
+        {
+            if(!bGuardApproach)return true;
+            FString Hit;
+            for(int32 I=1;I<R.Trial.Samples.Num();++I)
+                if(!FRobotMotionPlanner::Edge(R.Trial.Samples[I-1],R.Trial.Samples[I],
+                    [&](const TArray<double>& Q){return MotionScene.Clear(*this,Q,Hit);}))
+                {
+                    WristCamera->AvoidanceState=Hit;++WristCamera->Detours;R.Trial={};
+                    UE_LOG(LogTemp,Display,TEXT("DEPTH_REPLAN robot=%s preset=%s obstacle=%s"),*GetName(),*FactoryRouteId,*Hit);
+                    return false;
+                }
+            return true;
+        };
+        TArray<double> ApproachPosture;
+        const bool GuardedPickup=bGuardApproach && !R.bLinear && !R.bJointOnly;
+        FString TaughtId=FactoryRouteId;
+        bool Taught=FactoryTaughtRoute::Load(TaughtId,R,Definitions,GuardedPickup?&ApproachPosture:nullptr);
+        if(!Taught && GuardedPickup && !TaughtId.IsEmpty())
+        {
+            // The previous operation can release at the hub or finish at home.
+            // Both programs must match the measured base, target, TCP and six joints.
+            TaughtId+=TEXT("_from_home");
+            Taught=FactoryTaughtRoute::Load(TaughtId,R,Definitions,nullptr,true);
+        }
+        if(Taught && GuardedPickup)
+        {
+            const double RecordedDuration=R.Trial.Duration;
+            R.Trial.Samples[0]=R.Start;
+            R.Trial.SetDuration(Definitions);
+            R.Trial.Duration=FMath::Max(RecordedDuration,R.Trial.Duration);
+        }
+        if(Taught && SafeInCurrentScene())
         {
             Install();bFollowingTaughtRoute=true;++TaughtRouteHits;
-            UE_LOG(LogTemp,Display,TEXT("FACTORY_TAUGHT_ROUTE %s"),*FactoryRouteId);
+            UE_LOG(LogTemp,Display,TEXT("FACTORY_TAUGHT_ROUTE %s"),*TaughtId);
             PendingMotion.Reset();LastStatus=TEXT("검증 경로 · PID 추종");return true;
         }
+        if(!ApproachPosture.IsEmpty())R.Seeds.Insert(MoveTemp(ApproachPosture),0);
         ++PlannedRouteCount;
     }
     auto Reject=[&](const FString& Detail)
@@ -265,6 +298,26 @@ bool ARobotArm::AdvanceMotionPlanning()
                     if(R.Route==Straight)R.Stops.Add(R.Goal);
                     else if(R.Route<=R.Goals.Num())Direct=R.Route-(R.bPreferStraight?1:0);
                     else Detour=R.Route-R.Goals.Num()-1;
+                    if(Detour==0 && bGuardApproach && !bMotionHolding && MotionPart.IsValid() && R.GoalIndex<R.Goals.Num())
+                    {
+                        // A free-space pickup may need a different elbow path even when its
+                        // registered target is unchanged. Try each observed IK branch.
+                        const auto& End=R.Goals[R.GoalIndex++];
+                        --R.Route; // All joint branches precede the Cartesian fallback.
+                        R.Trial={};R.Failure.Reset();
+                        const bool EndClear=MotionScene.Clear(*this,End,R.Failure);
+                        const bool Found=EndClear && FactoryAssemblyPathPlanner::PlanDepthBypass(
+                            *this,*MotionPart.Get(),false,bWheelTool,R.Goal,End,R.Trial,R.Failure);
+                        UE_LOG(LogTemp,Display,TEXT("PRESET_PICKUP_BRIDGE robot=%s route=%s branch=%d/%d end_clear=%d found=%d detail=%s"),
+                            *GetName(),*FactoryRouteId,R.GoalIndex,R.Goals.Num(),EndClear,Found,*R.Failure);
+                        if(Found)
+                        {
+                            R.Trial.Samples[0]=R.Start;R.Trial.StartTCP=R.From;
+                            R.Edge=R.EdgeSample=R.EdgeSteps=0;R.Phase=FRobotMotionRequest::EPhase::Check;
+                        }
+                        else R.Trial={};
+                        continue;
+                    }
                     if(Detour>=12)return Reject(R.Failure.IsEmpty()?TEXT("도달 가능한 충돌 없는 경로 없음"):R.Failure);
                 }
                 if(Direct!=INDEX_NONE)

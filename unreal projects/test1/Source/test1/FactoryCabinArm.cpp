@@ -1,3 +1,4 @@
+#include "EngineUtils.h"
 #include "FactoryCabinArm.h"
 #include "FactoryWristCamera.h"
 #include "Components/BoxComponent.h"
@@ -56,8 +57,12 @@ UStaticMeshComponent* AFactoryCabinArm::Block(FVector Position,FVector Size,FLin
 }
 void AFactoryCabinArm::Configure(const FFactoryLayoutItem& Item,UStaticMesh* Replacement)
 {
+    Peers.Reset();bPeersCaptured=false;
     Super::Configure(Item);
     bGlass=Item.TypeId==TEXT("glazing_robot");
+    Side=Item.TypeId==TEXT("seat_robot_left")?-1:Item.TypeId==TEXT("seat_robot_right")?1:0;
+    VisualRoot->SetRelativeLocation(FVector(0.,-Side*SideOffsetCm,0.));
+    if(Selection)Selection->SetRelativeLocation(FVector(0.,Side*SideOffsetCm,.6));
     // The glazing gantry parks on the opposite side of the car. Mount its
     // optical dome below the inboard lip of the flange, clear of the spindle.
     // The seat must clear the rear door aperture. Its Ø11 mm optical head sits
@@ -68,15 +73,28 @@ void AFactoryCabinArm::Configure(const FFactoryLayoutItem& Item,UStaticMesh* Rep
     for(UStaticMeshComponent* Part:Parts)if(Part->ComponentHasTag(TEXT("EquipmentFootprint")))Part->SetVisibility(false);
     const double RailHalfWidth=bGlass?705.:810.,BridgeHeight=bGlass?395.:350.;
     const FLinearColor Steel(.18f,.23f,.27f),Accent=bGlass?FLinearColor(.035f,.52f,.67f):FLinearColor(.95f,.40f,.06f);
-    for(double Y:{-RailHalfWidth,RailHalfWidth})
+    // Separate cantilevers leave the swept volume below the bridges free of uprights.
+    const double TrackZ=Side?615.:BridgeHeight;
+    const double OuterY=Side?900.:RailHalfWidth;
+    for(double Y:{-OuterY,OuterY})
     {
-        Block(FVector(0,Y,BridgeHeight+20),FVector(650,16,20),Steel);
-        for(double X:{-312.,312.})
-            Block(FVector(X,Y,BridgeHeight/2),FVector(18,18,BridgeHeight+20),Steel);
+        if(Side && Y*Side<0.)continue;
+        Block(FVector(0,Y,TrackZ+20),FVector(Side?770.:650.,16,20),Steel);
+        for(double Sign:{-1.,1.})
+        {
+            auto* Column=Block(FVector(Sign*(Side?375.:312.),Y,TrackZ*.5),FVector(18,18,TrackZ+20),Steel);
+            if(Side)
+            {
+                Column->ComponentTags.Add(TEXT("SeatGantryColumn"));
+                Column->SetCollisionProfileName(TEXT("BlockAll"));
+                Column->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+            }
+        }
     }
     Bridge=Block({},FVector(22,2*RailHalfWidth+18,20),Steel);
     Carriage=Block({},FVector(42,55,28),Accent);
     if(!bGlass)VerticalSlide=Block({},FVector(14,14,100),Steel);
+    if(Side)ShoulderBracket=Block({},FVector(34.,14.,14.),Steel);
     Upper=Block({},FVector(100,18,18),Accent);
     Forearm=Block({},FVector(100,12,12),Accent);
     if(!bGlass)DistalLink=Block({},FVector(HandLength,8,8),Steel);
@@ -89,15 +107,15 @@ void AFactoryCabinArm::Configure(const FFactoryLayoutItem& Item,UStaticMesh* Rep
 }
 FTransform AFactoryCabinArm::Home() const
 {
-    if(InitialParkInBase.IsSet())return InitialParkInBase.GetValue()*GetActorTransform();
-    return FTransform(FVector(0,bGlass?420.:-420.,230.))*GetActorTransform();
+    if(InitialParkInBase.IsSet())return InitialParkInBase.GetValue()*WorkFrame();
+    return FTransform(FVector(0,bGlass||Side>0?420.:-420.,230.))*WorkFrame();
 }
-void AFactoryCabinArm::GuideForearmThrough(const FVector& WorldCentre,double Side,bool RaisedShoulder)
+void AFactoryCabinArm::GuideForearmThrough(const FVector& WorldCentre,double OpeningSide,bool RaisedShoulder)
 {
     ElbowRoute.Reset();
     bRaisedShoulder=RaisedShoulder;
-    ApertureLocal=GetActorTransform().InverseTransformPosition(WorldCentre);
-    ApertureSide=FMath::Sign(Side);
+    ApertureLocal=WorkFrame().InverseTransformPosition(WorldCentre);
+    ApertureSide=FMath::Sign(OpeningSide);
 }
 bool AFactoryCabinArm::PlaceLinks(const FVector& C,const FVector& Direction,FVector& A,FVector& B) const
 {
@@ -131,13 +149,13 @@ bool AFactoryCabinArm::PlaceLinks(const FVector& C,const FVector& Direction,FVec
 }
 bool AFactoryCabinArm::Solve(const FTransform& Shoe,FVector& A,FVector& B,FVector& C,FVector* Hand) const
 {
-    C=GetActorTransform().InverseTransformPosition(Shoe.TransformPosition(FVector(0,0,27)));
+    C=WorkFrame().InverseTransformPosition(Shoe.TransformPosition(FVector(0,0,27)));
     const double RailHalfWidth=bGlass?705.:810.,BridgeHeight=bGlass?395.:350.;
     if(ApertureSide!=0. && !bGlass)
     {
         if(!ElbowRoute.IsEmpty())
         {
-            const FTransform Local=Shoe.GetRelativeTransform(GetActorTransform());
+            const FTransform Local=Shoe.GetRelativeTransform(WorkFrame());
             double Best=TNumericLimits<double>::Max();
             FVector Direction=ElbowRoute[0].Direction;
             FVector Distal=ElbowRoute[0].Distal;
@@ -231,7 +249,7 @@ bool AFactoryCabinArm::PlanElbow(const FTransform& Shoe,const AActor* Wrist,cons
     const FTransform& PayloadPose,TArray<FElbowSample>& Samples,FString& Blocker,const FFactorySeatClearance& Scene,int32 Leg,
     const FElbowSample* Hint,bool Limited) const
 {
-    const FTransform Local=Shoe.GetRelativeTransform(GetActorTransform());
+    const FTransform Local=Shoe.GetRelativeTransform(WorkFrame());
     const FVector C=Local.TransformPosition(FVector(0,0,27));
     const FVector ToPortal=ApertureLocal-C;
     const double Across=ToPortal.Y*ApertureSide;
@@ -262,7 +280,7 @@ bool AFactoryCabinArm::PlanElbow(const FTransform& Shoe,const AActor* Wrist,cons
         FVector(-1.,0.,0.),FVector(1.,0.,0.),FVector(-1.,ApertureSide*.4,0.).GetSafeNormal(),
         FVector(-1.,-ApertureSide*.35,.2).GetSafeNormal(),FVector(1.,ApertureSide*.4,.2).GetSafeNormal()};
     TArray<FVector,TInlineAllocator<16>> Tips;
-    const auto Base=GetActorTransform();
+    const auto Base=WorkFrame();
     for(const FVector& Tip:TipCandidates)
     {
         if(Tip.IsNearlyZero() || Tips.ContainsByPredicate([&](const FVector& V){return V.Dot(Tip)>.9995;}))continue;
@@ -307,10 +325,36 @@ bool AFactoryCabinArm::CheckLinks(const FVector& A,const FVector& B,const FVecto
     if(ProjectedPart)Query.AddIgnoredActor(ProjectedPart);
     auto Clear=[&](FVector Start,FVector End,double Width,const TCHAR* Name)
     {
-        Start=GetActorTransform().TransformPosition(Start);
-        End=GetActorTransform().TransformPosition(End);
+        if(Side)
+        {
+            for(double X:{-375.,375.})
+            {
+                const FBox Column(FVector(X-9.,Side*900.-9.,-10.),FVector(X+9.,Side*900.+9.,625.));
+                const auto Envelope=Column.ExpandBy(Width*.71);
+                if(Envelope.IsInsideOrOn(Start)||FMath::LineBoxIntersection(Envelope,Start,End,End-Start))
+                {Blocker=FString(Name)+TEXT(" · 좌석 레일 지주");return false;}
+            }
+        }
+        Start=WorkFrame().TransformPosition(Start);
+        End=WorkFrame().TransformPosition(End);
         const FVector Delta=End-Start;
         const FTransform LinkWorld(Delta.Rotation().Quaternion(),(Start+End)*.5);
+        if(Side)
+        {
+            if(!bPeersCaptured)
+            {
+                for(TActorIterator<AFactoryCabinArm> It(GetWorld());It;++It)
+                    if(*It!=this && It->GetOwner()==GetOwner())Peers.Add(*It);
+                bPeersCaptured=true;
+            }
+            const FVector Extent=FVector(Delta.Size(),Width,Width)*.5;
+            const auto Bounds=FBox(-Extent,Extent).TransformBy(LinkWorld);
+            for(const auto& Peer:Peers)if(Peer.IsValid())
+                for(auto* Mesh:{Peer->Upper.Get(),Peer->Forearm.Get(),Peer->DistalLink.Get(),Peer->VerticalSlide.Get(),Peer->Carriage.Get()})
+                    if(IsValid(Mesh) && Mesh->IsVisible() && Bounds.Intersect(Mesh->Bounds.GetBox()) &&
+                        Mesh->OverlapComponent(LinkWorld.GetLocation(),LinkWorld.GetRotation(),FCollisionShape::MakeBox(Extent)))
+                    {Blocker=FString(Name)+TEXT(" · ")+Peer->ItemId;return false;}
+        }
         if(Scene)
         {
             if(!Scene->LinkBlocked(LinkWorld,FVector(Delta.Size(),Width,Width)*.5,ProjectedPose,Blocker))return true;
@@ -340,7 +384,18 @@ bool AFactoryCabinArm::CheckLinks(const FVector& A,const FVector& B,const FVecto
         return true;
     };
     if(Hand && !Clear(*Hand,C,8.,TEXT("손목 연결 링크")))return false;
-    if(!bGlass && A.Z<349.9 && !Clear(A,FVector(A.X,A.Y,350.),14.,TEXT("갠트리 승강축")))return false;
+    if(!bGlass && (Side || A.Z<349.9))
+    {
+        const FVector Foot=SlideFoot(A,B);
+        const FVector AxisEnd(Foot.X,Foot.Y,Side?615.:350.);
+        if(Side && Hand)
+        {
+            FVector P,Q;
+            FMath::SegmentDistToSegmentSafe(Foot,AxisEnd,B,*Hand,P,Q);
+            if(FVector::DistSquared(P,Q)<FMath::Square(13.)){Blocker=TEXT("전완 · 좌석 승강축");return false;}
+        }
+        if(!Clear(Foot,AxisEnd,14.,TEXT("갠트리 승강축")))return false;
+    }
     return Clear(B,Hand?*Hand:C,12.,TEXT("전완")) && Clear(A,B,18.,TEXT("상완"));
 }
 
@@ -385,22 +440,31 @@ bool AFactoryCabinArm::ValidateRoute(const TArray<FElbowSample>& Samples,const F
     }
     return true;
 }
+FVector AFactoryCabinArm::SlideFoot(const FVector& A,const FVector& B) const
+{
+    // Offset the prismatic spindle behind the shoulder joint, away from the upper arm.
+    return Side?A+(A-B).GetSafeNormal2D(UE_SMALL_NUMBER,FVector(0.,Side,0.))*32.:A;
+}
 void AFactoryCabinArm::DisplayPose(const FTransform& Pose)
 {
     FVector A,B,C,H;
     if(!Solve(Pose,A,B,C,&H))return;
-    const double RailZ=bGlass?395.:350.;
-    Bridge->SetRelativeLocation(FVector(A.X,0,RailZ+10.));
-    Carriage->SetRelativeLocation(FVector(A.X,A.Y,RailZ));
+    const double RailZ=Side?615.:(bGlass?395.:350.);
+    const auto Foot=SlideFoot(A,B);
+    // The travelling cantilever connects the outboard track directly to the carriage.
+    if(Side)Link(Bridge,FVector(Foot.X,Side*900.,RailZ+10.),FVector(Foot.X,Foot.Y,RailZ+10.),20.);
+    else Bridge->SetRelativeLocation(FVector(A.X,0,RailZ+10.));
+    Carriage->SetRelativeLocation(FVector(Foot.X,Foot.Y,RailZ));
+    if(ShoulderBracket)Link(ShoulderBracket,Foot,A,14.);
     if(VerticalSlide)
     {
         VerticalSlide->SetVisibility(A.Z<RailZ-.1);
-        if(VerticalSlide->IsVisible())Link(VerticalSlide,A,FVector(A.X,A.Y,RailZ),14.);
+        if(VerticalSlide->IsVisible())Link(VerticalSlide,Foot,FVector(Foot.X,Foot.Y,RailZ),14.);
     }
     Link(Upper,A,B,18.);
     Link(Forearm,B,bGlass?C:H,12.);
     if(DistalLink)Link(DistalLink,H,C,8.);
     Elbow->SetRelativeLocation(B);
-    Flange->SetWorldLocationAndRotation(GetActorTransform().TransformPosition(C),Pose.GetRotation());
+    Flange->SetWorldLocationAndRotation(WorkFrame().TransformPosition(C),Pose.GetRotation());
     WristCamera->SetMount(Pose);
 }

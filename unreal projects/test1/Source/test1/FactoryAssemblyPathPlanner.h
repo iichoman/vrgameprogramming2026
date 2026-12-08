@@ -24,7 +24,7 @@ struct FAssemblyPath
     double EstimatedSeconds=0.,EstimatedFromGrip=0.;
     int32 Candidates=0,Qualified=0,Selected=INDEX_NONE;
     bool bCacheHit=false;
-    FString DirectBlocker,TransferMethod;
+    FString DirectBlocker,TransferMethod,ApproachMethod,ApproachBlocker;
 
     // Commit only after release, retention, withdrawal and measured return home.
     bool Save(const FString& Filename,const FAssemblyPathInput& Input,const FTransform& Base) const;
@@ -39,6 +39,8 @@ namespace FactoryAssemblyPathPlanner
         TFunctionRef<double(int32,int32)> Cross,int32 MaxChecks,TArray<int32>& Path,double& Seconds,int32& Checks);
     bool PlanHomeAfterWithdrawal(ARobotArm& Arm,USceneComponent& Part,const FTransform& Installed,
         const FTransform& Withdrawn,bool Wheel,FRobotMotionTrajectory& Leg,FString& Why,const FRobotMotionTrajectory* Prior=nullptr);
+    bool PlanDepthBypass(ARobotArm& Arm,USceneComponent& Visual,bool Held,bool Wheel,
+        const FTransform& Goal,const TArray<double>& End,FRobotMotionTrajectory& Leg,FString& Why);
     bool PlanLiveHome(ARobotArm& Arm,bool Wheel,FRobotMotionTrajectory& Leg,FString& Why);
     bool Plan(ARobotArm& Arm,USceneComponent& Visual,const FAssemblyPathInput& Input,
         const FString& CacheFile,FAssemblyPath& Result,FString& Failure);

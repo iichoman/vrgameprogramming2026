@@ -36,6 +36,7 @@ struct FFactoryChaosPart
     double GripObservedAt = -1, MountedObservedAt = -1, CarriedDistanceCm = 0;
     uint32 StationToolId = 0;
     FString SensorRobotId;
+    int32 TravelScans=0,TravelReturns=0,TravelDetours=0;
     FFactoryRobotSettings Settings;
     FFactoryWristSurvey Vision;
     FTransform SupplyDatum=FTransform::Identity;
@@ -87,6 +88,8 @@ struct FFactoryChaosJob
     FAssemblyPathInput PathInput;
     double WheelWithdrawalCm() const { return AssemblyPath ? PathInput.Withdrawal : 30.; }
     FString PathCache,ForbiddenPair;
+    int32 AvoidanceAttempts=0;
+    double SensorHoldAt=-1.;
     double PlanStartWall=-1.,SearchWall=0.,FirstPassedWall=-1.,RetreatAt=-1.,RetentionSeconds=0.;
     int32 ForbiddenContacts=0;
     uint8 CommandedAssemblyLegs=0;
@@ -102,6 +105,7 @@ public:
     UFactoryChaosSimulation();
     virtual ~UFactoryChaosSimulation() override;
     bool Start();
+    bool StageFirstProduct(bool bWaitForOrder=true);
     bool ResumeProduction(bool ReplacePart=false);
     bool CanRecover() const;
     bool CanReplaceFaultPart() const;
@@ -112,6 +116,7 @@ public:
     void Stop();
     void Clear();
     bool IsPrepared() const {return Vehicle.IsValid()||Pipeline.IsValid();}
+    bool IsStockStaged() const {return bStockStaged;}
     FString Summary() const;
     FString ActiveProcessName() const;
     int32 OperationCount() const { return Jobs.Num()+ModuleSequence.Num(); }
@@ -196,9 +201,10 @@ private:
     // This component owns one product's parts, jobs and station progress.
     // IDs in Parts are local to this vehicle.
     FGuid ProductId;
-    FFactoryModuleStation SeatHandler,GlassHandler;
-    FFactoryModuleStation& Handler(const FString& Id){auto* Root=LineRoot();return FFactoryModuleStation::UsesGlassArm(Id)?Root->GlassHandler:Root->SeatHandler;}
-    const FFactoryModuleStation& Handler(const FString& Id) const {auto* Root=LineRoot();return FFactoryModuleStation::UsesGlassArm(Id)?Root->GlassHandler:Root->SeatHandler;}
+    bool bSplitSeatHandlers=false;
+    FFactoryModuleStation SeatHandler,RightSeatHandler,GlassHandler;
+    FFactoryModuleStation& Handler(const FString& Id){auto* Root=LineRoot();return FFactoryModuleStation::UsesGlassArm(Id)?Root->GlassHandler:(Id==TEXT("module:Seat_Front_R")&&Root->bSplitSeatHandlers?Root->RightSeatHandler:Root->SeatHandler);}
+    const FFactoryModuleStation& Handler(const FString& Id) const {auto* Root=LineRoot();return FFactoryModuleStation::UsesGlassArm(Id)?Root->GlassHandler:(Id==TEXT("module:Seat_Front_R")&&Root->bSplitSeatHandlers?Root->RightSeatHandler:Root->SeatHandler);}
     FTransform ModuleDock(const FString& Id) const
     {
         FTransform Dock=CabinDock;
@@ -231,12 +237,15 @@ private:
     double PhaseTime=0,StableTime=0,LastSample=-1,TotalMassKg=0;
     bool ConfigureFeed(FFactoryChaosPart& Part,const FTransform& Pickup);
     bool ConnectFeedRail(FFactoryChaosPart& Part);
+    bool RearDoorPending(const FString& TaskId) const;
     void AdvanceFeeds(double Dt);
     void AddTransferBed(FVector From,FVector To,double WidthCm);
     TArray<TWeakObjectPtr<UStaticMeshComponent>> TransferBeds;
     double PreparationWallSeconds=0,TransferSeconds=0,AssemblySeconds=0;
     double FinalInspectionAt=-1.;
     bool Prepare();
+    bool bStockStaged=false;
+    bool ApplyCabinRecipe(FString& Error);
     AFactoryPhysicsBody* AddBody(USceneComponent* Root,const FString& Id,double Mass,FBox Bounds);
     void StepJob(FFactoryChaosJob& Job,double Dt);
     void ReuseLockedChassisView(FFactoryChaosPart& Part) const;

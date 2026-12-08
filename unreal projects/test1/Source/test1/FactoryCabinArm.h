@@ -17,9 +17,11 @@ public:
     AFactoryCabinArm();
     UPROPERTY(VisibleAnywhere,Category="Factory|Sensors") TObjectPtr<class UFactoryWristCamera> WristCamera;
     virtual void Configure(const FFactoryLayoutItem& Item,UStaticMesh* Replacement=nullptr) override;
-    static bool IsHandler(const FString& Type){return Type==TEXT("seat_robot")||Type==TEXT("glazing_robot");}
+    static bool IsHandler(const FString& Type){return Type==TEXT("seat_robot")||Type==TEXT("seat_robot_left")||Type==TEXT("seat_robot_right")||Type==TEXT("glazing_robot");}
+    static constexpr double SideOffsetCm=445.;
+    FTransform WorkFrame() const {return FTransform(FVector(0.,-Side*SideOffsetCm,0.))*GetActorTransform();}
     FTransform Home() const;
-    void SetInitialParkForTest(const FTransform& Pose){InitialParkInBase=Pose.GetRelativeTransform(GetActorTransform());}
+    void SetInitialParkForTest(const FTransform& Pose){InitialParkInBase=Pose.GetRelativeTransform(WorkFrame());}
     bool Tracks(const FTransform& Shoe) const;
     bool LoadPathClear(const FTransform& Shoe,const AActor* Wrist,FString& Blocker,
         const AFactoryPhysicsBody* ProjectedPart=nullptr,const FTransform* ProjectedPose=nullptr) const;
@@ -42,7 +44,10 @@ public:
     const TArray<FElbowSample>& GetElbowRoute() const {return ElbowRoute;}
     bool ValidateRoute(const TArray<FElbowSample>& Samples,const FFactorySeatClearance& Scene,FString& Obstacle) const;
 private:
+    mutable TArray<TWeakObjectPtr<AFactoryCabinArm>> Peers;
+    mutable bool bPeersCaptured=false;
     TOptional<FTransform> InitialParkInBase;
+    UPROPERTY() int32 Side=0;
     bool bGlass=false;
     bool bRaisedShoulder=false;
     FVector ApertureLocal=FVector::ZeroVector;
@@ -56,6 +61,8 @@ private:
         const FVector* Hand=nullptr) const;
     UPROPERTY() TObjectPtr<UStaticMeshComponent> Bridge;
     UPROPERTY() TObjectPtr<UStaticMeshComponent> Carriage;
+    FVector SlideFoot(const FVector& A,const FVector& B) const;
+    UPROPERTY() TObjectPtr<UStaticMeshComponent> ShoulderBracket;
     UPROPERTY() TObjectPtr<UStaticMeshComponent> VerticalSlide;
     UPROPERTY() TObjectPtr<UStaticMeshComponent> Upper;
     UPROPERTY() TObjectPtr<UStaticMeshComponent> Forearm;

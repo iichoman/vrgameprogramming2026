@@ -1,3 +1,5 @@
+#include "Components/BoxComponent.h"
+#include "FactoryPhysicsBody.h"
 #include "RobotMotionPlanner.h"
 #include "RobotArm.h"
 #include "RobotChaosPhysics.h"
@@ -288,6 +290,8 @@ bool InPart(const USceneComponent* C,const USceneComponent* Root){return Root&&(
 
 void FRobotMotionScene::Capture(ARobotArm& Arm,USceneComponent* Part,bool Held,const FTransform* TCPInPart,const FTransform* InstalledPart)
 {
+    DepthObstacle=Arm.DepthObstacle;SurveyedPickup=Arm.SurveyedPickup;SurveyedBodyFrame=Arm.SurveyedBodyFrame;
+    bGuardApproach=Arm.bGuardApproach && SurveyedPickup.IsValid() && Part && SurveyedPickup->Visual.Get()==Part && !Held && !InstalledPart;
     Contact=Part;bHeld=Held;Shapes.Reset();Obstacles.Reset();bHasCollisionPrimitives=false;
     if(IsValid(Part))ContactInTCP=Part->GetComponentTransform().GetRelativeTransform(Arm.GetTCPWorld());
     for(const auto& B:Arm.MeshBindings)if(B.Mesh&&B.JointIndex>=0)
@@ -398,6 +402,23 @@ bool FRobotMotionScene::Clear(const ARobotArm& Arm,const TArray<double>& Q,FStri
     ON_SCOPE_EXIT{static int SlowLogged=0;const double Ms=1000*(FPlatformTime::Seconds()-Started);if(Ms>8&&SlowLogged++<25)UE_LOG(LogTemp,Display,TEXT("MOTION_QUERY_SLOW %s %.2fms %s"),*Arm.GetName(),Ms,*Reason);};
     FTransform TCP;TArray<FTransform> Frames;
     if(!FRobotKinematics::ForwardKinematics(Arm.GetDefinitions(),Q,Arm.ToolInLastJointCm,TCP,&Frames))return false;
+    if(bGuardApproach && SurveyedPickup.IsValid() && Arm.ChaosPhysics && Arm.ChaosPhysics->Ready())
+    {
+        auto* Part=SurveyedPickup.Get();
+        // Query the cooked target in the coordinate frame registered by the camera.
+        // The box encloses each configured rigid wrist link including a servo tracking margin.
+        for(int32 I=3;I<6;++I)
+        {
+            const auto* Link=Arm.ChaosPhysics->Links[I].Get();
+            const auto Proposed=Link->ShapeInVisual*Frames[I]*Arm.GetActorTransform();
+            const auto AtBody=Proposed.GetRelativeTransform(SurveyedBodyFrame)*Part->Body->GetComponentTransform();
+            const FVector Extent=Link->Body->GetScaledBoxExtent()+FVector(1.5);
+            const double Reach=Extent.Size()+Part->Body->Bounds.SphereRadius;
+            if(FVector::DistSquared(Proposed.GetLocation(),SurveyedBodyFrame.GetLocation())>Reach*Reach)continue;
+            if(Part->Body->OverlapComponent(AtBody.GetLocation(),AtBody.GetRotation(),FCollisionShape::MakeBox(Extent)))
+            {Reason=FString::Printf(TEXT("깊이 관측 · 링크 %d / %s"),I+1,*Part->PartId);return false;}
+        }
+    }
     for(const FIntPoint& Pair:SelfPairs)
     {
         const auto& A=Shapes[Pair.X];const auto& B=Shapes[Pair.Y];
@@ -443,13 +464,16 @@ bool FRobotMotionScene::Clear(const ARobotArm& Arm,const TArray<double>& Q,FStri
         const FVector Extent=S.Bounds.GetExtent()*Pose.GetScale3D().GetAbs();
         const FTransform BoxPose(Pose.GetRotation(),Pose.TransformPosition(S.Bounds.GetCenter()));
         const FBox BoxBounds=FBox(-Extent,Extent).TransformBy(BoxPose);
+        if(auto* Surface=DepthObstacle.Get();Surface && BoxBounds.Intersect(Surface->Bounds.GetBox()) &&
+            Surface->OverlapComponent(BoxPose.GetLocation(),BoxPose.GetRotation(),FCollisionShape::MakeBox(Extent)))
+        {Reason=TEXT("깊이 카메라 · ")+GetNameSafe(Surface->GetOwner());return false;}
         for(const auto& O:Obstacles)
         {
             if(!BoxBounds.Intersect(O.Bounds))continue;
             auto* C=O.Component.Get();if(!Visible(C))continue;
             // The wrist/tool may touch only the explicitly selected part; upper
             // arm/elbow still collide with it. No whole-car collision exemption.
-            if(!S.bPayload&&S.Joint>=4&&InPart(C,Contact.Get()))continue;
+            if(!bGuardApproach&&!S.bPayload&&S.Joint>=4&&InPart(C,Contact.Get()))continue;
             const auto& World=O.World;
             const auto Bounds=C->GetStaticMesh()->GetBoundingBox();
             const FMatrix ToMesh=BoxPose.ToMatrixWithScale()*World.ToInverseMatrixWithScale();

@@ -18,6 +18,8 @@ void UFactoryEquipmentRegistry::Initialize()
     Add(TEXT("assembly_wheel_right"),TEXT("휠 로봇 · 우측"),TEXT("Right Wheel Robot"),TEXT("로봇"),EFactoryItemKind::ArticulatedRobot,{120,120},AFactoryAssemblyEquipment::StaticClass(),TEXT("팀원 IK/PID · 우측 앞/뒤 휠 작업. 배치 후 작업에 연결하세요."));
     Add(TEXT("assembly_door"),TEXT("도어 작업 로봇"),TEXT("Door Robot"),TEXT("로봇"),EFactoryItemKind::ArticulatedRobot,{120,120},AFactoryAssemblyEquipment::StaticClass(),TEXT("팀원 IK/PID · 왼쪽 앞·뒷문 작업. 배치 후 작업에 연결하세요."));
     Add(TEXT("seat_robot"),TEXT("시트 조립 로봇"),TEXT("Seat Handling Robot"),TEXT("로봇"),EFactoryItemKind::ArticulatedRobot,{650,1640},AFactoryCabinArm::StaticClass(),TEXT("뒷문 개구부로 좌석을 반입하고 지정된 장착점에 체결하는 천장 주행 로봇."));
+    Add(TEXT("seat_robot_left"),TEXT("왼쪽 시트 조립 로봇"),TEXT("Left Seat Handling Robot"),TEXT("로봇"),EFactoryItemKind::ArticulatedRobot,{650,940},AFactoryCabinArm::StaticClass(),TEXT("뒷문 개구부로 좌석을 반입하고 지정된 장착점에 체결하는 천장 주행 로봇."));
+    Add(TEXT("seat_robot_right"),TEXT("오른쪽 시트 조립 로봇"),TEXT("Right Seat Handling Robot"),TEXT("로봇"),EFactoryItemKind::ArticulatedRobot,{650,940},AFactoryCabinArm::StaticClass(),TEXT("뒷문 개구부로 좌석을 반입하고 지정된 장착점에 체결하는 천장 주행 로봇."));
     Add(TEXT("glazing_robot"),TEXT("고정 유리 흡착 로봇"),TEXT("Glazing Robot"),TEXT("로봇"),EFactoryItemKind::ArticulatedRobot,{650,1640},AFactoryCabinArm::StaticClass(),TEXT("유리 도크에서 앞유리와 뒤유리를 흡착 운반합니다."));
     Add(TEXT("zone"),TEXT("작업 구역"),TEXT("Work Zone"),TEXT("구역"),EFactoryItemKind::Zone,{600,400},AFactoryEquipment::StaticClass(),TEXT("바닥을 드래그해 구역을 그립니다."));
     Add(TEXT("vehicle_station"),TEXT("차량 정지대"),TEXT("Vehicle Station"),TEXT("설비"),EFactoryItemKind::VehicleStation,{520,220},AFactoryEquipment::StaticClass(),TEXT("차량과 허브 기준 위치. 휠 작업에 연결해서 사용합니다."));

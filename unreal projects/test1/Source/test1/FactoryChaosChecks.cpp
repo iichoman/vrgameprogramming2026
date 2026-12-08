@@ -7,6 +7,8 @@
 #include "RobotArm.h"
 #include "RobotChaosPhysics.h"
 #include "Components/BoxComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
 #include "PhysicsEngine/PhysicsConstraintComponent.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonSerializer.h"
@@ -17,13 +19,84 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 
+namespace
+{
+TSharedPtr<FJsonObject> StockPose(const FTransform& T)
+{
+    auto Out=MakeShared<FJsonObject>();
+    const FVector P=T.GetLocation(),S=T.GetScale3D();
+    const FQuat Q=T.GetRotation();
+    auto Write=[&](const TCHAR* Name,std::initializer_list<double> Numbers)
+    {
+        TArray<TSharedPtr<FJsonValue>> Values;
+        for(double N:Numbers)Values.Add(MakeShared<FJsonValueNumber>(N));
+        Out->SetArrayField(Name,Values);
+    };
+    Write(TEXT("position_cm"),{P.X,P.Y,P.Z});
+    Write(TEXT("rotation_xyzw"),{Q.X,Q.Y,Q.Z,Q.W});
+    Write(TEXT("scale"),{S.X,S.Y,S.Z});
+    return Out;
+}
+
+TSharedPtr<FJsonObject> StockVisual(const AFactoryPhysicsBody& Body)
+{
+    const auto* Root=Body.Visual.Get();
+    auto Out=StockPose(Root->GetComponentTransform());
+    Out->SetStringField(TEXT("owner"),Root->GetOwner()->GetName());
+    Out->SetStringField(TEXT("component"),Root->GetName());
+    if(Body.PartId==TEXT("module:Seat_Folding_Bench"))
+    {
+        TArray<TSharedPtr<FJsonValue>> Surfaces;
+        TInlineComponentArray<UStaticMeshComponent*> Meshes(Root->GetOwner());
+        for(const auto* M:Meshes)if(M->IsVisible() && M->GetStaticMesh())
+        {
+            auto Surface=StockPose(M->GetComponentTransform());
+            Surface->SetStringField(TEXT("mesh"),M->GetStaticMesh()->GetPathName());
+            Surfaces.Add(MakeShared<FJsonValueObject>(Surface));
+        }
+        Out->SetArrayField(TEXT("surfaces"),Surfaces);
+    }
+    return Out;
+}
+}
+
 bool UFactoryChaosSimulation::TickCycleCheck()
 {
     auto* R=Runtime();if(!R)return true;
+    auto MeasureTrack=[&](bool Initial,double& FixedMotion,double& PalletTravel,double& LateralMotion)
+    {
+        int32 Count=0;
+        if(!Carriage.IsValid() || !Carriage->Visual.IsValid())return false;
+        auto Displacement=[&](const FString& Key,const FVector& Point)
+        {
+            FVector Delta;
+            for(int32 Axis=0;Axis<3;++Axis)
+            {
+                const auto Name=Key+FString::FromInt(Axis);
+                if(Initial)TestValues.Add(Name,Point[Axis]);
+                Delta[Axis]=Point[Axis]-TestValues.FindRef(Name);
+            }
+            return Delta;
+        };
+        TInlineComponentArray<UStaticMeshComponent*> Fixed(R);
+        for(const auto* Mesh:Fixed)if(Mesh->ComponentHasTag(TEXT("FactorySkidTrack")))
+        {
+            ++Count;FixedMotion=FMath::Max(FixedMotion,Displacement(Mesh->GetName(),Mesh->GetComponentLocation()).Size());
+        }
+        TInlineComponentArray<UStaticMeshComponent*> Pallet(Carriage->Visual->GetOwner());
+        for(const auto* Mesh:Pallet)if(Mesh->ComponentHasTag(TEXT("VehiclePallet")) && Mesh->IsVisible())
+        {
+            const auto D=Displacement(TEXT("pallet"),Mesh->GetComponentLocation());
+            PalletTravel=FVector::DotProduct(D,RailAxis);LateralMotion=(D-PalletTravel*RailAxis).Size();
+            return Count>2;
+        }
+        return false;
+    };
     if(TestPhase==0)
     {
         TestPhase=1;R->TestAssemblyLine->ConfigureIncidentDemo(0);R->ResetCycle();
         FParse::Value(FCommandLine::Get(),TEXT("FactoryWheelCase="),SingleWheelCase);
+        if(FParse::Param(FCommandLine::Get(),TEXT("FactoryAutoWheelCycle")))R->SetAutoPathPlanningEnabled(true);
         if(!SingleWheelCase.IsEmpty())
         {
             bStockWheelFixture=FParse::Param(FCommandLine::Get(),TEXT("FactoryStockWheelSupply"));
@@ -50,6 +123,7 @@ bool UFactoryChaosSimulation::TickCycleCheck()
             ModuleSequence.Reset();
             if(Jobs.Num()!=1||Jobs[0].Task.PartType!=TEXT("wheel"))Fault(TEXT("단일 휠 작업 ID 불일치"));
         }
+        if(R->bAssembleRearSeatAsRow){double Fixed=0.,Travel=0.,Across=0.;MeasureTrack(true,Fixed,Travel,Across);}
         return true;
     }
     if(TestPhase==99)return true;
@@ -111,7 +185,30 @@ bool UFactoryChaosSimulation::TickCycleCheck()
             OK=R->ExitedVehicles==2 && TestValues.Contains(TEXT("first_exit")) && R->CompletionInterval>0. &&
                 DifferentFirstVehicle && ProductId.IsValid() && TestValues.FindRef(Key)==2.;
         }
+        const bool FullP2=R->bAssembleRearSeatAsRow&&!WheelsOnly&&!TwoProducts&&SingleWheelCase.IsEmpty();
+        int32 Monitored=0;
+        bool Dual=false,Track=false;double Fixed=0.,Travel=0.,Across=0.;
+        if(FullP2)
+        {
+            for(const auto& Job:Jobs)if(const auto* P=Parts.Find(Job.Task.PartId);P && P->TravelScans>0 && P->TravelReturns>0)++Monitored;
+            for(const auto& Id:ModuleSequence)if(const auto* P=Parts.Find(Id);P && P->TravelScans>0 && P->TravelReturns>0)++Monitored;
+            const auto* L=Parts.Find(TEXT("module:Seat_Front_L"));const auto* Right=Parts.Find(TEXT("module:Seat_Front_R"));
+            const auto* Bench=Parts.Find(TEXT("module:Seat_Folding_Bench"));
+            Dual=L&&Right&&Bench&&L->StationToolId!=0&&Right->StationToolId!=0&&Right->StationToolId!=L->StationToolId &&
+                L->StationToolId==Bench->StationToolId && L->SensorRobotId!=Right->SensorRobotId;
+            Track=MeasureTrack(false,Fixed,Travel,Across) && Fixed<.01 && Travel>300. && Across<1.;
+            OK &= Monitored==OperationCount() && Dual && Track;
+        }
         auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),OK);Report->SetStringField(TEXT("status"),R->Status);
+        if(FullP2)
+        {
+            Report->SetNumberField(TEXT("maximum_fixed_rail_displacement_cm"),Fixed);
+            Report->SetNumberField(TEXT("pallet_travel_cm"),Travel);
+            Report->SetNumberField(TEXT("pallet_off_axis_cm"),Across);
+            Report->SetBoolField(TEXT("vehicle_track_pass"),Track);
+            Report->SetNumberField(TEXT("operations_with_depth_returns"),Monitored);
+            Report->SetBoolField(TEXT("distinct_seat_wrists_and_correct_rear_owner"),Dual);
+        }
         if(TwoProducts)
         {
             TArray<TSharedPtr<FJsonValue>> Exited;
@@ -201,8 +298,12 @@ bool UFactoryChaosSimulation::TickCycleCheck()
             if(bStockWheelFixture)ReportName+=TEXT("_Stock");
             ReportName+=TEXT(".json");
         }
+        const bool EditorWheelCheck=FParse::Param(FCommandLine::Get(),TEXT("FactoryWheelPIE"));
+        if(EditorWheelCheck)ReportName=R->bAssembleRearSeatAsRow?TEXT("FactoryP2WheelsPIE.json"):TEXT("FactoryWheelsPIE.json");
         FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/ReportName));
-        TestPhase=99;FPlatformMisc::RequestExitWithStatus(false,OK?0:1);return true;
+        TestPhase=99;
+        if(!EditorWheelCheck)FPlatformMisc::RequestExitWithStatus(false,OK?0:1);
+        return true;
     }
     return false;
 }
@@ -250,7 +351,8 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         auto Values=MakeShared<FJsonObject>();for(auto& V:TestValues)Values->SetNumberField(V.Key,V.Value);Report->SetObjectField(TEXT("measurements"),Values);
         Report->SetStringField(TEXT("scope"),TEXT("Real world-stepped Chaos integration; proxy geometry and assumed parameters. Not OEM accuracy or full assembly acceptance."));
         FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
-        FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("FactoryChaosReport.json")));
+        const TCHAR* ReportFile=Runtime()->bAssembleRearSeatAsRow?TEXT("FactoryP2StockPhysicsReport.json"):TEXT("FactoryChaosReport.json");
+        FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/ReportFile));
         for(auto B:TestBodies)if(B.IsValid())B->Destroy();AFactoryPhysicsBody::Release(TestHold);AFactoryPhysicsBody::Release(TestBreak);
         TestPhase=99;FPlatformMisc::RequestExitWithStatus(false,OK?0:1);
     };
@@ -258,9 +360,86 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
     if(TestPhase==0)
     {
         auto* R=Runtime();if(!R||!R->TestAssemblyLine)return;
-        R->TestAssemblyLine->ConfigureIncidentDemo(0);R->ResetCycle();
+        R->TestAssemblyLine->ConfigureIncidentDemo(0);
+        TMap<FString,TWeakObjectPtr<AFactoryPhysicsBody>> Staged;
+        if(R->bAssembleRearSeatAsRow)
+        {
+            // Leave the normal map idle across actual physics frames before issuing the first order.
+            TestTime+=Dt;
+            if(TestTime<.5)return;
+            const bool Ready=IsStockStaged() && Vehicle.IsValid() && !ProductId.IsValid() && !bRunning && Clock==0.;
+            Check(TEXT("first_stock_waits_for_order"),Ready);
+            if(!Ready){UE_LOG(LogTemp,Error,TEXT("STOCK_SETUP %s"),*R->Status);Finish();return;}
+            const auto Chassis=Vehicle->VisualPose();
+            bool InNests=true;
+            auto Stock=MakeShared<FJsonObject>();
+            Stock->SetObjectField(TEXT("vehicle_1"),StockVisual(*Vehicle.Get()));
+            Stock->SetObjectField(TEXT("carriage"),StockVisual(*Carriage.Get()));
+            for(const auto& Pair:Parts)
+            {
+                const auto& P=Pair.Value;
+                if(!P.Supply)continue;
+                Staged.Add(P.Id,P.Rigid);
+                FTransform Inlet=P.SupplyDatum;
+                Inlet.AddToTranslation(-P.FeedAxis*35.);
+                const auto* B=P.Rigid.Get();
+                InNests &= B && !B->Body->IsSimulatingPhysics() && B->Visual.IsValid()
+                    && B->Visual->GetComponentTransform().Equals(Inlet,.01) && !B->Visual->GetOwner()->IsHidden()
+                    && FVector::Dist(Inlet.GetLocation(),(P.MountInVehicle*Chassis).GetLocation())>80.;
+                if(B && B->Visual.IsValid())Stock->SetObjectField(P.Id,StockVisual(*B));
+            }
+            Check(TEXT("all_13_physical_loads_already_in_separate_nests"),InNests && Staged.Num()==13);
+            Check(TEXT("empty_chassis_waits_at_infeed"),!Vehicle->Body->IsSimulatingPhysics() &&
+                FVector::Dist(Chassis.GetLocation(),WheelStation.GetLocation())>100.);
+            TestValues.Add(TEXT("staged_supply_count"),Staged.Num());
+            TestValues.Add(TEXT("stock_preparation_before_order_wall_s"),PreparationWallSeconds);
+            FString Json;FJsonSerializer::Serialize(Stock,TJsonWriterFactory<>::Create(&Json));
+            FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("FactoryP2InitialStock.json")));
+            TestTime=0.;
+        }
+        else R->ResetCycle();
         const bool Prepared=Start();Check(TEXT("factory_physical_scene_created"),Prepared);
         if(!Prepared){UE_LOG(LogTemp,Error,TEXT("CHAOS_SETUP %s"),*R->Status);Finish();return;}
+        if(R->bAssembleRearSeatAsRow)
+        {
+            bool Same=ProductId.IsValid() && !IsStockStaged();
+            for(const auto& Pair:Staged)
+            {
+                const auto* P=Parts.Find(Pair.Key);
+                Same &= Pair.Value.IsValid() && P && P->Rigid==Pair.Value && P->Rigid->Body->IsSimulatingPhysics();
+            }
+            Check(TEXT("first_order_activates_the_same_13_bodies"),Same);
+        }
+        TestPhase=R->bAssembleRearSeatAsRow?5:6;
+        TestTime=0.;
+        if(TestPhase==5)TestValues.Add(TEXT("chassis_at_order_x_cm"),Vehicle->VisualPose().GetLocation().X);
+    }
+    if(TestPhase==5)
+    {
+        // Eleven nests feed immediately. Two front door carriers must stay upstream of the occupied aisle.
+        StepProduct(Dt);
+        TestTime+=Dt;
+        int32 Arrived=0;
+        for(const auto& Pair:Parts)if(Pair.Value.bFeedArrived)++Arrived;
+        if(bRunning && Arrived<11 && TestTime<32.)return;
+        int32 WaitingFront=0;
+        for(const auto& J:Jobs)if(RearDoorPending(J.Task.Id))
+        {
+            const auto* P=Parts.Find(J.Task.PartId);
+            if(P && !P->bFeedArrived && P->Supply && P->Rigid.IsValid() &&
+                FVector::Dist(P->Rigid->Body->GetComponentLocation(),P->FeedGoal-P->FeedAxis*35.)<.1)++WaitingFront;
+        }
+        const double Travel=FMath::Abs(Vehicle->VisualPose().GetLocation().X-TestValues[TEXT("chassis_at_order_x_cm")]);
+        const bool Moved=bRunning && Arrived==11 && WaitingFront==2 && Travel>1.;
+        Check(TEXT("available_feeds_arrive_and_front_doors_hold_upstream"),Moved);
+        TestValues.Add(TEXT("pickup_sensors_confirmed"),Arrived);
+        TestValues.Add(TEXT("pickup_sensors_confirmed_sim_s"),Clock);
+        TestValues.Add(TEXT("chassis_travel_by_last_arrival_cm"),Travel);
+        if(!Moved){UE_LOG(LogTemp,Error,TEXT("STOCK_FEEDS %s"),*Failure);Finish();return;}
+        TestPhase=6;
+    }
+    if(TestPhase==6)
+    {
         bRunning=false;
         Check(TEXT("all_registered_parts_have_chaos_bodies"),Parts.Num()>=8&&BodyCount>=34);
         bool CheckedProductMount=false;

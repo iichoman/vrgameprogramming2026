@@ -33,7 +33,8 @@ namespace FactoryTaughtRoute
         if (!Out.IsError()) FFileHelper::SaveArrayToFile(Bytes,*Filename(Dir,Id));
     }
 
-    inline bool Load(const FString& Id, FRobotMotionRequest& R, const TArray<FRobotJointDefinition>& Joints)
+    inline bool Load(const FString& Id, FRobotMotionRequest& R, const TArray<FRobotJointDefinition>& Joints,
+        TArray<double>* ApproachPosture=nullptr,bool FromHome=false)
     {
         if (Id.IsEmpty() || FParse::Param(FCommandLine::Get(),TEXT("FactoryBakeRoutes"))) return false;
         TArray<uint8> Bytes;
@@ -43,15 +44,25 @@ namespace FactoryTaughtRoute
         uint32 Version=0; FTransform Base,Goal,Start; bool Linear=false;
         double Speed=0,Duration=0; int32 Count=0;
         In << Version << Base << Goal << Start << Linear << Speed << Duration << Count;
-        auto Near=[](const FTransform& A,const FTransform& B)
+        if(FromHome && !In.IsError())
         {
-            return A.IsValid() && FVector::Dist(A.GetLocation(),B.GetLocation())<=.08
-                && A.GetRotation().AngularDistance(B.GetRotation())<=FMath::DegreesToRadians(.1);
+            UE_LOG(LogTemp,Display,TEXT("PRESET_HOME_MEASUREMENT route=%s start_cm=%.4f start_deg=%.4f goal_cm=%.4f goal_deg=%.4f"),
+                *Id,FVector::Dist(Start.GetLocation(),R.From.GetLocation()),FMath::RadiansToDegrees(Start.GetRotation().AngularDistance(R.From.GetRotation())),
+                FVector::Dist(Goal.GetLocation(),R.Goal.GetLocation()),FMath::RadiansToDegrees(Goal.GetRotation().AngularDistance(R.Goal.GetRotation())));
+        }
+        auto Near=[](const FTransform& A,const FTransform& B,double Cm=.08,double Degrees=.1)
+        {
+            return A.IsValid() && FVector::Dist(A.GetLocation(),B.GetLocation())<=Cm
+                && A.GetRotation().AngularDistance(B.GetRotation())<=FMath::DegreesToRadians(Degrees);
         };
         if (In.IsError() || Version!=1 || Count<2 || Count>10000 || Joints.Num()!=6 || R.Start.Num()!=6 ||
             In.TotalSize()-In.Tell()!=int64(Count)*6*sizeof(double) || !Base.Equals(R.Base,.0001) ||
-            !Near(Start,R.From) || !Near(Goal,R.Goal) || Linear!=R.bLinear || !FMath::IsFinite(Duration) ||
+            !Near(Goal,R.Goal) || Linear!=R.bLinear || !FMath::IsFinite(Duration) ||
             Duration<=0 || !FMath::IsNearlyEqual(Speed,R.LinearPeakSpeedCmPerSecond)) return false;
+        // A servo settles within the factory home window. Only a guarded, unloaded
+        // home departure reanchors the first knot and checks every edge from that knot.
+        const bool SameStart=FromHome?Near(Start,R.From,1.,.75):Near(Start,R.From);
+        if(!SameStart && !ApproachPosture)return false;
         FRobotMotionTrajectory Trial;
         Trial.Samples.SetNum(Count); Trial.StartTCP=R.From; Trial.GoalTCP=R.Goal; Trial.bLinear=Linear;
         for (auto& Pose:Trial.Samples)
@@ -63,8 +74,12 @@ namespace FactoryTaughtRoute
                 if (!FMath::IsFinite(Pose[J]) || Pose[J]<Joints[J].MinRadians-1.e-7 || Pose[J]>Joints[J].MaxRadians+1.e-7) return false;
             }
         }
+        // A changed start invalidates the path but its final redundant-arm posture
+        // remains an IK seed for the same registered base, target, and tool motion.
+        if(ApproachPosture)*ApproachPosture=Trial.Samples.Last();
+        if(!SameStart)return false;
         for (int J=0;J<6;++J)
-            if (FMath::Abs(Trial.Samples[0][J]-R.Start[J])>FMath::DegreesToRadians(.15)) return false;
+            if (FMath::Abs(Trial.Samples[0][J]-R.Start[J])>FMath::DegreesToRadians(FromHome?.5:.15)) return false;
         Trial.SetDuration(Joints);
         Trial.Duration=FMath::Max(Trial.Duration,Duration);
         R.Trial=MoveTemp(Trial);

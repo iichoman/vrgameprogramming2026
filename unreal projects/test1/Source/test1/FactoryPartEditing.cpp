@@ -1,6 +1,8 @@
 #include "FactoryRuntime.h"
 #include "FactoryChaosSimulation.h"
 #include "FactoryAssemblyEquipment.h"
+#include "FactoryCabinArm.h"
+#include "Engine/StaticMesh.h"
 #include "AutonomousAssemblyLine.h"
 #include "WheelAssemblyCell.h"
 #include "DoorAssemblyCell.h"
@@ -137,9 +139,17 @@ FString AFactoryRuntime::HitRobot(FVector2D Pixel) const
 {
     auto* PC=UGameplayStatics::GetPlayerController(this,0);FVector O,D;if(!PC||!PC->DeprojectScreenPositionToWorld(Pixel.X,Pixel.Y,O,D))return {};
     FString Best;double Dist=100000;
-    for(const auto& Pair:Equipment)if(auto* A=Cast<AFactoryAssemblyEquipment>(Pair.Value.Get()))if(A->GetArm())
+    for(const auto& Pair:Equipment)
     {
-        const double T=RayBox(O,D,A->GetArm()->GetComponentsBoundingBox(true));if(T>=0&&T<Dist){Dist=T;Best=Pair.Key;}
+        const auto* Actor=Pair.Value.Get();
+        if(!Actor || !(Actor->IsA<AFactoryAssemblyEquipment>() || Actor->IsA<AFactoryCabinArm>()))continue;
+        for(const auto* Link:ObjectMeshes(Pair.Key))
+        {
+            const FTransform& World=Link->GetComponentTransform();
+            // Test each visible link in its own axes. The empty span inside a gantry stays clickable.
+            const double T=RayBox(World.InverseTransformPosition(O),World.InverseTransformVector(D),Link->GetStaticMesh()->GetBoundingBox());
+            if(T>=0 && T<Dist){Dist=T;Best=Pair.Key;}
+        }
     }
     return Best;
 }

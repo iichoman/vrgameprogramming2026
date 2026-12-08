@@ -53,6 +53,11 @@ struct TEST1_API FRobotMotionScene
     TArray<FObstacle> Obstacles;
     TWeakObjectPtr<USceneComponent> Contact;
     FTransform ContactInTCP;
+    // The selected wrist is allowed to make contact only after pregrasp is reached.
+    TWeakObjectPtr<class AFactoryPhysicsBody> SurveyedPickup;
+    FTransform SurveyedBodyFrame=FTransform::Identity;
+    TWeakObjectPtr<UPrimitiveComponent> DepthObstacle;
+    bool bGuardApproach=false;
     bool bHeld = false;
     bool bHasCollisionPrimitives = false;
 };

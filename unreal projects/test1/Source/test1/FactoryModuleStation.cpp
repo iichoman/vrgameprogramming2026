@@ -497,7 +497,7 @@ bool SeatWristClears(const AFactoryPhysicsBody& Part,const AFactoryPhysicsBody& 
                 const AFactoryCabinArm::FElbowSample* Hint=nullptr;
                 if(Recorded)
                 {
-                    const auto Local=Shoe.GetRelativeTransform(Arm.GetActorTransform());
+                    const auto Local=Shoe.GetRelativeTransform(Arm.WorkFrame());
                     double Best=TNumericLimits<double>::Max();
                     for(const auto& S:*Recorded)if(S.Leg==Leg)
                     {
@@ -1619,7 +1619,7 @@ bool FFactoryModuleStation::SaveVerifiedRoute(const FFactoryChaosPart& Part) con
 bool FFactoryModuleStation::WriteRoute(const FFactoryChaosPart& Part,const FString& File) const
 {
     const auto& Samples=Arm->GetElbowRoute();
-    const auto Base=Arm->GetActorTransform();
+    const auto Base=Arm->WorkFrame();
     TArray<uint8> Data;
     FMemoryWriter Out(Data);
     if(!ReadWriteSeatSetup(Out,Part,Supply,PlanningVehicle,PlanningStart,Base))return false;
@@ -1723,11 +1723,11 @@ bool FFactoryModuleStation::PrimeRepeatSeatStart(AActor* Owner,const AFactoryPhy
     const FFactoryChaosPart& Previous,FString& Reason)
 {
     auto* Factory=Cast<AFactoryRuntime>(Owner);
-    auto* CabinArm=Factory?Factory->SeatArm.Get():nullptr;
+    auto* CabinArm=Factory?Factory->CabinArmFor(Previous.Id):nullptr;
     if(!CabinArm || !Previous.Rigid.IsValid())return false;
     FStoredSeatProgram PreviousProgram;
     const FString File=SeatRouteFile(FPaths::ProjectContentDir()/TEXT("DigitalTwin/Routes"),Previous.Id);
-    const auto Base=CabinArm->GetActorTransform();
+    const auto Base=CabinArm->WorkFrame();
     if(!LoadSeatProgram(File,Previous,Previous.Rigid->VisualPose(),Vehicle.VisualPose(),CabinArm->Home(),Base,PreviousProgram) ||
         PreviousProgram.Samples.IsEmpty() || PreviousProgram.Samples.Last().Leg!=4)
     {Reason=TEXT("직전 후석 작업의 검증된 퇴피 자세를 읽지 못함");return false;}
@@ -1740,7 +1740,7 @@ bool FFactoryModuleStation::PrimeRepeatSeatStart(AActor* Owner,const AFactoryPhy
 bool FFactoryModuleStation::ReadRoute(const FFactoryChaosPart& Part,const AFactoryPhysicsBody& Vehicle,FTransform& Surface,const FString& File,TArray<FTransform>& PriorIngress,bool* Unchanged,bool VariableIngress)
 {
     if(Unchanged)*Unchanged=false;
-    const auto Base=Arm->GetActorTransform();
+    const auto Base=Arm->WorkFrame();
     FStoredSeatProgram Program;
     if(!LoadSeatProgram(File,Part,Supply,PlanningVehicle,PlanningStart,Base,Program,VariableIngress))return false;
     auto& [Grip,Samples,Exit,Ingress,DockOffset,DockPitch,SettingsMatch,StartMatch]=Program;
@@ -1887,7 +1887,7 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
         || Part.bMounted || !Part.Rigid->Body->IsSimulatingPhysics()) return false;
     auto* Factory=Cast<AFactoryRuntime>(Owner);
     if(!Factory)return false;
-    Arm=UsesGlassArm(Part.Id)?Factory->GlassArm.Get():Factory->SeatArm.Get();
+    Arm=Factory->CabinArmFor(Part.Id);
     if(!Arm.IsValid()){Error=TEXT("담당 로봇 설비 누락");return false;}
     PartId = Part.Id;
     CushionOffsetInVehicle.Reset();
@@ -1937,39 +1937,25 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
             ReadRoute(Part,Vehicle,Surface,Part.Verified->SeatFile,Search.PriorIngress,&Part.bUsedSeatRoute,PlannedFront);
         bReusedPickup=Found && Part.bUsedSeatRoute;
         if(Found)++Part.ReplayedLegs;
-        else if(PlannedFront)
+        const bool FreshSearch=CommissionFrontSeat() && PlannedFront;
+        if(!Found && !FreshSearch && RejectedSeatPads.IsEmpty())
         {
-            if(!Automatic && RejectedSeatPads.IsEmpty())
-            {
+            // Reuse the commissioned grip only after checking this measured rack, payload,
+            // installed neighbours and wrist. A newly assigned arm receives a new pickup.
+            if(PlannedFront)
                 Found=ReadRoute(Part,Vehicle,Surface,P2FrontRoute(),Search.PriorIngress,&Part.bUsedSeatRoute,true);
-                // Older installations may only have the tipped-rack P2 program.
-                // Try the validated upright program against the actual rack, cargo,
-                // arm and neighbours before requesting an online candidate.
-                if(!Found)
-                    Found=ReadRoute(Part,Vehicle,Surface,Legacy,Search.PriorIngress,&Part.bUsedSeatRoute);
-            }
-            if(Automatic)
-            {
-                FStoredSeatProgram Seed;
-                if(!LoadSeatProgram(Legacy,Part,Supply,PlanningVehicle,PlanningStart,Arm->GetActorTransform(),Seed))
-                {Error=TEXT("왼쪽 앞좌석 기준 개구부 경로를 읽지 못함");return false;}
-                Found=PlanFrontIngress(Part,Vehicle,*Arm.Get(),Tool.Get(),Seed,RejectedSeatPads,Surface,IngressInVehicle,ExitInVehicle,Error);
-                Part.SeatSearchSeconds+=FPlatformTime::Seconds()-ReadStart;
-                if(!Found)
-                {
-                    UE_LOG(LogTemp,Warning,TEXT("SEAT_REVERSE_PLANNER_FAILED pads=%d edges=%d seconds=%.3f cause=%s"),
-                        Part.SeatGripCandidates,Part.SeatEdgeChecks,Part.SeatSearchSeconds,*Error);
-                    return false;
-                }
-            }
+            if(!Found)Found=ReadRoute(Part,Vehicle,Surface,Legacy,Search.PriorIngress,&Part.bUsedSeatRoute);
         }
-        else if(!Automatic)
-            Found=RejectedSeatPads.IsEmpty() && ReadRoute(Part,Vehicle,Surface,Legacy,Search.PriorIngress,&Part.bUsedSeatRoute);
-        else
+        if(!Found && Automatic)
         {
             FStoredSeatProgram Seed;
-            if(LoadSeatProgram(Legacy,Part,Supply,PlanningVehicle,PlanningStart,Arm->GetActorTransform(),Seed))
-                Search.PriorIngress=MoveTemp(Seed.Ingress);
+            const bool HasSeed=LoadSeatProgram(Legacy,Part,Supply,PlanningVehicle,PlanningStart,Arm->WorkFrame(),Seed);
+            if(PlannedFront && HasSeed)
+            {
+                Found=PlanFrontIngress(Part,Vehicle,*Arm.Get(),Tool.Get(),Seed,RejectedSeatPads,Surface,IngressInVehicle,ExitInVehicle,Error);
+                Part.SeatSearchSeconds+=FPlatformTime::Seconds()-ReadStart;
+            }
+            if(!Found && HasSeed)Search.PriorIngress=MoveTemp(Seed.Ingress);
         }
         if(!Automatic && !Found)
         {
@@ -2107,7 +2093,7 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
     {Error=PartId+TEXT(" · 장착 후 원위치 경로 간섭 · ")+Error;return false;}
     if(bReusedHome)++Part.ReplayedLegs;
     Part.Candidate.HomeInBase.Reset();
-    for(const auto& Pose:HomeWaypoints)Part.Candidate.HomeInBase.Add(Pose.GetRelativeTransform(Arm->GetActorTransform()));
+    for(const auto& Pose:HomeWaypoints)Part.Candidate.HomeInBase.Add(Pose.GetRelativeTransform(Arm->WorkFrame()));
     HomeIndex=0;
     if (bReusingTool)
     {
@@ -3332,6 +3318,85 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     // insertion. Hold the finite drive at its current reference while the
     // four measured feet and gripped workpiece settle for fastening.
     if(SupportingFoot!=INDEX_NONE || CushionSupported)Command=Reference;
+    // Inspect the corridor before the servo moves. Source CAD still checks the complete
+    // load, links, aperture and fixtures while the depth camera supplies live obstacles.
+    auto& Depth=*Arm->WristCamera;
+    const auto* Factory=Cast<AFactoryRuntime>(Owner);
+    if(Depth.ScanTravel(Goal.GetLocation(),Clock,Tool.Get(),Held?Part.Rigid.Get():nullptr,Factory && Factory->bShowTravelDepth))
+    {++Part.TravelScans;Part.TravelReturns+=Depth.DepthReturns.Num();}
+    const auto Start=Actual.GetLocation();
+    const FVector Look=Start+(Goal.GetLocation()-Start).GetClampedToMaxSize(45.);
+    const auto* Obstruction=Depth.InTravelCorridor(Start,Look,5.,Part.Rigid.Get(),&Vehicle);
+    // A return close to the TCP in a door opening can be a measured, cleared jamb.
+    // Stop only if the observed surface intersects the projected tool on this stroke.
+    if(Obstruction && (Phase==EPhase::Traverse || Phase==EPhase::Seat || Phase==EPhase::Retreat))
+    {
+        const auto* Surface=Obstruction->Surface.Get();
+        const FVector Forward=(Goal.GetLocation()-Start).GetClampedToMaxSize(8.);
+        const auto Extent=Tool->Body->GetScaledBoxExtent()+FVector(.2);
+        bool Intersects=false;
+        for(int I=1;I<=4 && !Intersects;++I)
+            Intersects=Surface->OverlapComponent(Start+Forward*(I*.25),Actual.GetRotation(),FCollisionShape::MakeBox(Extent));
+        if(!Intersects)Obstruction=nullptr;
+    }
+    if(DepthVia.IsSet() || Obstruction)
+    {
+        const bool FreeTravel=Phase==EPhase::CrossAisle || Phase==EPhase::RaiseEmpty || Phase==EPhase::Park ||
+            Phase==EPhase::Entry || (Phase==EPhase::Lift && FVector::Dist(Start,PickupStandoff.GetLocation())>25.);
+        auto ClearEdge=[&](const FTransform& From,const FTransform& To,const FFactorySeatClearance* Space)
+        {
+            const int32 Steps=FMath::Max(1,FMath::CeilToInt(FMath::Max(FVector::Distance(From.GetLocation(),To.GetLocation())/3.,
+                FMath::RadiansToDegrees(From.GetRotation().AngularDistance(To.GetRotation()))/3.)));
+            for(int32 I=1;I<=Steps;++I)
+            {
+                FTransform At;At.Blend(From,To,double(I)/Steps);
+                const FTransform Load=Held?LoadedTCP.Inverse()*At:FTransform::Identity;
+                FString Why;
+                if(!Arm->LoadPathClear(At,Tool.Get(),Why,Held?Part.Rigid.Get():nullptr,Held?&Load:nullptr) ||
+                   (Space && Space->CargoBlocked(Load,Why)))return false;
+            }
+            return true;
+        };
+        if(!DepthVia.IsSet() && Obstruction && FreeTravel && DepthHoldStarted<0.)
+        {
+            const auto* Surface=Obstruction->Surface.Get();
+            const double Clearance=Held?FMath::Max(20.,Part.Rigid->Body->Bounds.BoxExtent.GetMin()):14.;
+            const auto Heading=(Goal.GetLocation()-Start).GetSafeNormal();
+            const auto Across=FVector::CrossProduct(Heading,FVector::UpVector).GetSafeNormal(UE_SMALL_NUMBER,FVector::RightVector);
+            TUniquePtr<FFactorySeatClearance> Space;
+            if(Held)Space=MakeUnique<FFactorySeatClearance>(*Part.Rigid.Get(),Tool.Get(),Part.MeasuredTarget);
+            for(const FVector& Dir:{FVector::UpVector,Across,-Across})
+            {
+                const double Reach=FVector::DotProduct(Surface->Bounds.BoxExtent,Dir.GetAbs())+Clearance;
+                FTransform Via=Actual;Via.SetLocation(Obstruction->World+Dir*Reach);
+                if(ClearEdge(Actual,Via,Space.Get()) && ClearEdge(Via,Goal,Space.Get()))
+                {DepthVia=Via;++Depth.Detours;++Part.TravelDetours;Depth.AvoidanceState=TEXT("우회 이동");break;}
+            }
+        }
+        if(DepthVia.IsSet())
+        {
+            if(FVector::Dist(Start,DepthVia->GetLocation())>1.)
+            {
+                if(Held)
+                {
+                    FFactorySeatClearance Space(*Part.Rigid.Get(),Tool.Get(),Part.MeasuredTarget);
+                    if(!ClearEdge(Actual,DepthVia.GetValue(),&Space)){DepthVia.Reset();Hold();return EFactoryModuleStep::Running;}
+                }
+                else if(!ClearEdge(Actual,DepthVia.GetValue(),nullptr)){DepthVia.Reset();Hold();return EFactoryModuleStep::Running;}
+                Drive(DepthVia.GetValue(),Held?12.:25.,Dt);
+                return EFactoryModuleStep::Running;
+            }
+            DepthVia.Reset();Depth.AvoidanceState.Empty();
+        }
+        else if(Obstruction)
+        {
+            if(DepthHoldStarted<0.)DepthHoldStarted=Clock;
+            Hold();Depth.AvoidanceState=TEXT("장애물 제거 대기");Status=Depth.AvoidanceState;
+            if(Clock-DepthHoldStarted>6.)return Fail(Status+TEXT(" · ")+GetNameSafe(Obstruction->Surface.Get()));
+            return EFactoryModuleStep::Running;
+        }
+    }
+    else {if(DepthHoldStarted>=0.)bHoldingStop=false;DepthHoldStarted=-1.;Depth.AvoidanceState.Empty();}
     if(!Arm->Tracks(Command))return Fail(TEXT("작업 경로가 로봇 링크 도달 범위를 벗어났습니다."));
     if(bLoadVelocityServo)DriveLoadVelocity(Part,LoadedTCP.Inverse()*Command,Dt,(MovingFrontGuide||SectionedGuide)?&GuideTarget:nullptr,
         FineBackHold?FMath::Clamp((NoProgressSeconds-.3)/.65,0.,1.):0.);

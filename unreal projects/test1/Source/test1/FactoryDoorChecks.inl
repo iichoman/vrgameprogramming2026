@@ -86,6 +86,7 @@ void UFactoryChaosSimulation::TickDoorCheck(double)
     {
         Factory->TestAssemblyLine->ConfigureIncidentDemo(0);
         Factory->ResetCycle();
+        if(FParse::Param(FCommandLine::Get(),TEXT("FactoryAutoWheelCycle")))Factory->SetAutoPathPlanningEnabled(true);
         TestPhase=1;
         if(Start()&&InstallStationTestFixture(ModuleSequence))
         {
