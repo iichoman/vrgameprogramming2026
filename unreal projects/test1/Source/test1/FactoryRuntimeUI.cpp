@@ -240,6 +240,9 @@ void AFactoryRuntime::CreatePanel()
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("다시 실행"),[this](){RedoEdit();},TAttribute<bool>::CreateLambda([this](){return CanRedo();}))];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(FixedProduction()?TEXT("공급·설정"):TEXT("공장·저장"),[this](){OpenDetails(EFactoryDetailTab::Layout);})];
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("상황 시연"),[this](){OpenDetails(EFactoryDetailTab::Demo);})];
+    if(ChaosSimulation&&!bDoorOnlyPreview)
+        Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("작업자 호출"),[this](){ChaosSimulation->CallSafetyWorker();},
+            TAttribute<bool>::CreateLambda([this](){return ChaosSimulation&&ChaosSimulation->CanCallSafetyWorker();}))];
     if(bUseAssemblyIntegration)
     {
         auto OpenCloseup=[this](bool Door)
@@ -404,6 +407,8 @@ void AFactoryRuntime::CreatePanel()
         if(bUseAssemblyIntegration&&ChaosSimulation)
         {
             Label(TEXT("Chaos 물리 모드 · 이전 좌표 주입형 사고 시연은 사용하지 않습니다."));
+            Label(TEXT("Play 중 로봇이 움직일 때 상단 '작업자 호출'을 누르면 해당 로봇의 안전 구역 경계를 지나갑니다."));
+            Dynamic([this](){return ChaosSimulation->SafetyWorkerSummary();});
             Rows->AddSlot().AutoHeight()[Button(TEXT("정상 조건 준비"),[this](){if(IsValid(TestAssemblyLine)){TestAssemblyLine->ConfigureIncidentDemo(0);ResetCycle();}},Editing)];
             Label(TEXT("질량·힘·진공·센서 주기는 FactoryRuntime / ChaosSimulation에서 설정합니다. 기존 시연 프리셋은 재검증 전까지 미지원입니다."));
         }

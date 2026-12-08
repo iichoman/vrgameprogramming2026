@@ -1,5 +1,6 @@
 #include "FactoryChaosSimulation.h"
 #include "FactoryWheelRecovery.h"
+#include "FactorySafetyVisitor.h"
 #include "FactoryPhysicsBody.h"
 #include "FactoryPhysicsConstraint.h"
 #include "FactoryRuntime.h"
@@ -247,8 +248,47 @@ FString UFactoryChaosSimulation::WheelRecoverySummary() const
         Text+=FString::Printf(TEXT("%d호차 %s · %s\n"),FMath::Max(1,LineNumber),*Runtime()->ObjectName(J.Task.RobotId),*J.WheelRecoveryStatus);
     return Text;
 }
+bool UFactoryChaosSimulation::CanCallSafetyWorker() const
+{
+    if(LineRoot()!=this)return LineRoot()->CanCallSafetyWorker();
+    if(!bRunning||IsValid(SafetyVisitor))return false;
+    auto HasMovingArm=[](const UFactoryChaosSimulation* Product)
+    {return Product->Jobs.ContainsByPredicate([](const FFactoryChaosJob& J)
+        {return !J.bComplete&&!J.WheelRecoveryPhase&&J.bCommanded&&J.Robot.IsValid();});};
+    if(HasMovingArm(this))return true;
+    for(const UFactoryChaosSimulation* Product:Following)if(HasMovingArm(Product))return true;
+    return false;
+}
+bool UFactoryChaosSimulation::CallSafetyWorker()
+{
+    if(LineRoot()!=this)return LineRoot()->CallSafetyWorker();
+    if(!CanCallSafetyWorker())return false;
+    ARobotArm* Arm=nullptr;
+    const UFactoryChaosSimulation* TargetProduct=this;
+    auto FindArm=[&](const UFactoryChaosSimulation* Product)
+    {for(const auto& J:Product->Jobs)if(!J.bComplete&&!J.WheelRecoveryPhase&&J.bCommanded&&J.Robot.IsValid())return J.Robot.Get();return static_cast<ARobotArm*>(nullptr);};
+    Arm=FindArm(this);
+    if(!Arm)for(const UFactoryChaosSimulation* Product:Following)if((Arm=FindArm(Product)))
+    {TargetProduct=Product;break;}
+    if(!Arm)return false;
+    FActorSpawnParameters Params;Params.Owner=GetOwner();Params.ObjectFlags|=RF_Transient;
+    Params.SpawnCollisionHandlingOverride=ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    auto* Visitor=GetWorld()->SpawnActor<AFactorySafetyVisitor>(Params);
+    const FBox VehicleBounds=TargetProduct->Vehicle.IsValid()?TargetProduct->Vehicle->Body->Bounds.GetBox():FBox(EForceInit::ForceInit);
+    if(!Visitor||!Visitor->BeginVisit(Arm,RecoverySafetyRadiusCm,VehicleBounds))
+    {if(Visitor)Visitor->Destroy();return false;}
+    SafetyVisitor=Visitor;NextSafetyRefresh=0.;RefreshSafetyActors();
+    UE_LOG(LogTemp,Display,TEXT("FACTORY_SAFETY_WORKER_CALLED robot=%s"),*Arm->GetName());
+    return true;
+}
+FString UFactoryChaosSimulation::SafetyWorkerSummary() const
+{
+    if(LineRoot()!=this)return LineRoot()->SafetyWorkerSummary();
+    return IsValid(SafetyVisitor)?SafetyVisitor->Status():FString();
+}
 void UFactoryChaosSimulation::ClearWheelRecovery()
 {
+    if(IsValid(SafetyVisitor))SafetyVisitor->Destroy();SafetyVisitor=nullptr;
     for(auto& Pair:WheelRecoveryMachines)if(IsValid(Pair.Value))Pair.Value->Destroy();WheelRecoveryMachines.Reset();
     for(auto Actor:RecoveryStockVisuals)if(IsValid(Actor))Actor->Destroy();RecoveryStockVisuals.Reset();
     SafetyActors.Reset();NextSafetyRefresh=0;

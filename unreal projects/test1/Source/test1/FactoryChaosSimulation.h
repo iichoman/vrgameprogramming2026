@@ -19,6 +19,7 @@ class UProceduralMeshComponent;
 class UStaticMeshComponent;
 class UMaterialInstanceDynamic;
 class AFactoryWheelRecovery;
+class AFactorySafetyVisitor;
 
 // Sensor output is separate from the Chaos body used as simulation truth.
 // A camera provider can replace the ideal provider without changing the job logic.
@@ -192,6 +193,9 @@ public:
     const UFactoryChaosSimulation* ObservationProduct(bool Door=false) const;
     FString ObservationProductLabel(bool Door=false) const;
     FString WheelRecoverySummary() const;
+    bool CanCallSafetyWorker() const;
+    bool CallSafetyWorker();
+    FString SafetyWorkerSummary() const;
     bool CanResumeWheelRecovery() const;
     void ResumeWheelRecovery();
     UPROPERTY(EditAnywhere,Category="Factory|Safety",meta=(Units="cm",ClampMin="50")) double RecoverySafetyRadiusCm=180.;
@@ -240,6 +244,7 @@ public:
     bool TickCycleCheck();
 private:
     UPROPERTY(Transient) TMap<FString,TObjectPtr<AFactoryWheelRecovery>> WheelRecoveryMachines;
+    UPROPERTY(Transient) TObjectPtr<AFactorySafetyVisitor> SafetyVisitor;
     UPROPERTY(Transient) TArray<TObjectPtr<AActor>> RecoveryStockVisuals;
     bool BeginWheelRecovery(FFactoryChaosJob& Job);
     void AdvanceWheelRecovery(FFactoryChaosJob& Job,double Dt);
