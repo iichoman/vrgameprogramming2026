@@ -2219,6 +2219,7 @@ EFactoryModuleStep FFactoryModuleStation::Fail(const FString& Reason)
 void FFactoryModuleStation::Drive(const FTransform& Goal, double Speed, double Dt,double Rate,
     const FTransform* PreviousGuide,const FTransform* NextGuide)
 {
+    CommandSpeedLimitCmS=Speed;
     if (!Axes.IsValid() || !Tool.IsValid()) return;
     const FTransform Actual = Tool->Body->GetComponentTransform();
     // Limit command lead so a blocked tool cannot charge the spring over the
@@ -2333,6 +2334,7 @@ void FFactoryModuleStation::FinishJob()
 
 void FFactoryModuleStation::Clear()
 {
+    CommandSpeedLimitCmS=0.;ActiveSpeedFraction=1.;
     auto* Axis = Axes.Get();
     AFactoryPhysicsBody::Release(Axis);
     if (Tool.IsValid()) Tool->Destroy();
@@ -2454,6 +2456,7 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     const bool PrecisionSeat=PrecisionBack||PrecisionCushion||BolsterTransit;
     const double PhaseRate=Phase>=EPhase::Retreat?Part.Settings.Return:
         (Phase==EPhase::Approach||Phase==EPhase::Seat)?Part.Settings.Approach:Part.Settings.Travel;
+    ActiveSpeedFraction=PhaseRate;
     double PhaseTimeout=PrecisionSeat?240.:45.;
     if(Phase==EPhase::Traverse && TracksRigidSeat(PartId) &&
         IngressInVehicle.IsValidIndex(SeatWaypoint) && SeatWaypoint>0)

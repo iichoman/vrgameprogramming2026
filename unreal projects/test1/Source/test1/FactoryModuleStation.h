@@ -67,6 +67,8 @@ struct FFactoryModuleStation
 
     FString Status, Error;
     uint32 ToolInstanceId() const;
+    bool SpeedTelemetry(double& Limit,double& Measured) const;
+    double ActiveSpeedFraction=1.;
     double MeasuredRackTravelCm = 0.;
     double RackDistanceCm = 0.;
     // Front attachment datums of the rear cushion, from the measured seat
@@ -74,6 +76,7 @@ struct FFactoryModuleStation
     FVector2D CushionAnchorErrorMm=FVector2D(-1.,-1.);
 
 private:
+    double CommandSpeedLimitCmS=0.;
     enum class EPhase : uint8 { RaiseEmpty, CrossAisle, RackStandoff, Approach, Capture, Lift, Entry, Traverse, Upright, Seat, Retain, Retreat, Park, Done, Fault };
     EPhase Phase = EPhase::Approach;
     TWeakObjectPtr<AFactoryCabinArm> Arm;

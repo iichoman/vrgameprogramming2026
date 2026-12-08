@@ -67,6 +67,7 @@ bool UFactoryChaosSimulation::InstallStationTestFixture(const TArray<FString>& M
         Part->Rigid->ResetPose(Pose);
         Part->Mount=Part->CreateAssemblyMount(GetOwner(),*Vehicle.Get(),Pose);
         Part->bMounted=IsValid(Part->Mount);
+        Part->bFeedArrived=true;Part->FeedIntegral=0.;
         if(!Part->IsRetainedOn(Vehicle.Get())||
             !Part->Rigid->InCaptureRegion(FTransform::Identity,Pose,.05,.1))
         {Fault(TEXT("공정 시험 투입 부품 장착 위치·연결 오류 · ")+Id);return false;}
@@ -105,6 +106,38 @@ void UFactoryChaosSimulation::TickDoorCheck(double)
             return;
         }
         if(Failure.IsEmpty())Failure=Factory->Status;
+    }
+    if(FParse::Param(FCommandLine::Get(),TEXT("FactoryDoorPreviewStartupTest"))&&(Clock>=.5||!Failure.IsEmpty()))
+    {
+        const bool OnlyDoors=Jobs.Num()==4&&!Jobs.ContainsByPredicate([](const auto& J){return J.Task.PartType!=TEXT("door");});
+        const bool CorrectStage=LineStage==ELineStage::DockDoors||LineStage==ELineStage::Doors;
+        const bool OK=Factory->bDoorOnlyPreview&&OnlyDoors&&ModuleSequence.IsEmpty()&&CorrectStage&&Failure.IsEmpty();
+        auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),OK);
+        Report->SetBoolField(TEXT("only_door_jobs"),OnlyDoors);Report->SetBoolField(TEXT("door_stage"),CorrectStage);
+        Report->SetNumberField(TEXT("seconds"),Clock);Report->SetStringField(TEXT("failure"),Failure);
+        FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
+        FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("FactoryDoorPreviewStartupReport.json")));
+        TestPhase=99;FPlatformMisc::RequestExitWithStatus(false,OK?0:1);return;
+    }
+    if(FParse::Param(FCommandLine::Get(),TEXT("FactoryDoorLaserTest")))
+    {
+        if(Clock>=.5&&!TestValues.Contains(TEXT("door_laser_started")))
+        {TestValues.Add(TEXT("door_laser_started"),1);StartDoorLaserScan(0);}
+        if(DoorLaser.Rows>=40||Clock>8||!Failure.IsEmpty())
+        {
+            const bool OK=DoorLaser.Rows==40&&DoorLaser.Rays==1000&&DoorLaser.Hits>0&&DoorLaser.Hits<=DoorLaser.Rays
+                &&DoorLaser.MinRangeCm>0&&DoorLaser.MaxRangeCm>=DoorLaser.MinRangeCm&&Failure.IsEmpty();
+            auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),OK);
+            Report->SetNumberField(TEXT("rows"),DoorLaser.Rows);Report->SetNumberField(TEXT("rays"),DoorLaser.Rays);
+            Report->SetNumberField(TEXT("hits"),DoorLaser.Hits);Report->SetNumberField(TEXT("occluded"),DoorLaser.Occluded);
+            Report->SetNumberField(TEXT("min_range_mm"),DoorLaser.MinRangeCm*10.);
+            Report->SetNumberField(TEXT("max_range_mm"),DoorLaser.MaxRangeCm*10.);
+            Report->SetStringField(TEXT("failure"),Failure);Report->SetStringField(TEXT("status"),DoorLaser.Status);
+            FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
+            FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("FactoryDoorLaserReport.json")));
+            TestPhase=99;FPlatformMisc::RequestExitWithStatus(false,OK?0:1);
+        }
+        return;
     }
     int32 DoorCount=0,Passed=0;
     TSet<FString> UniqueParts;

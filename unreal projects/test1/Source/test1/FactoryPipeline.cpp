@@ -141,6 +141,7 @@ bool FFactoryPipeline::MakePart(UFactoryChaosSimulation& P,const FStockBody& S)
     }
     Part.FeedAxis=S.FeedAxis;Part.FeedGoal=S.FeedGoal;
     Part.SupplyDatum=S.Inlet;
+    Part.RecoveryNominalTCP=Part.TCPInPart;
     Part.SupplyDatum.AddToTranslation(Part.FeedGoal-(S.Shape*S.Inlet).GetLocation());
     return P.ConnectFeedRail(Part);
 }
@@ -220,7 +221,7 @@ bool FFactoryPipeline::ClearToDock(const UFactoryChaosSimulation& Root,int32 Seq
 
 void UFactoryChaosSimulation::BeginLineIfEnabled()
 {
-    if(!Runtime()->bAssembleRearSeatAsRow || !SingleWheelCase.IsEmpty())return;
+    if(Runtime()->bDoorOnlyPreview || !Runtime()->bAssembleRearSeatAsRow || !SingleWheelCase.IsEmpty())return;
     for(const TCHAR* Test:{TEXT("FactoryModuleStationTest"),TEXT("FactoryDoorStationTest"),TEXT("FactoryChaosTest"),
         TEXT("FactoryChaosWheelsOnly"),TEXT("FactoryNoGripTest"),TEXT("FactoryChaosRecoveryTest"),TEXT("FactoryChaosBreakGripTest")})
         if(FParse::Param(FCommandLine::Get(),Test))return;
@@ -239,6 +240,8 @@ bool UFactoryChaosSimulation::TryAdmitQueuedVehicle()
     Other->MotorForceLimitN=MotorForceLimitN;Other->CruiseSpeedMps=CruiseSpeedMps;Other->MechanicalGripCapacityN=MechanicalGripCapacityN;
     Other->VacuumPressurePa=VacuumPressurePa;Other->VacuumLeakPerSecond=VacuumLeakPerSecond;
     Other->bPublishMeasurements=bPublishMeasurements;Other->SamplePeriod=SamplePeriod;Other->MaxSampleAge=MaxSampleAge;
+    Other->SensorDemoMode=SensorDemoMode;Other->SensorDemoStarted=SensorDemoMode?0.:-1.;
+    Other->bEnableFrontLeftLaser=bEnableFrontLeftLaser;
     Following.Add(Other);
     if(!Pipeline->Admit(*Other))
     {

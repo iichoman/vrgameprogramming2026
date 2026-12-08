@@ -1,4 +1,6 @@
 #include "SensorAssemblyLine.h"
+#include "FactoryRuntime.h"
+#include "AutonomousAssemblyLine.h"
 #include "AssemblyDebugVisualization.h"
 #include "WheelAssemblyCell.h"
 #include "DoorAssemblyCell.h"
@@ -269,11 +271,14 @@ void ASensorAssemblyLine::SetSensorVisualization(bool Enabled)
 }
 void ASensorAssemblyLine::DrawSensorVisualization() const
 {
-    if(WheelCell)WheelCell->bShowSensorVisualization=bShowSensorVisualization;
+    bool Visible=bShowSensorVisualization;
+    if(GetWorld())for(TActorIterator<AFactoryRuntime> It(GetWorld());It;++It)
+        if(It->TestAssemblyLine==this&&It->bExperimentPanelOpen){Visible=false;break;}
+    if(WheelCell)WheelCell->bShowSensorVisualization=Visible;
     for(auto* Cell:{DoorCell.Get(),SecondDoorCell.Get()})if(Cell)
-    {Cell->bShowSensorVisualization=bShowSensorVisualization;for(auto P:Cell->PartPlants)if(IsValid(P))P->bShowContacts=bShowSensorVisualization;}
+    {Cell->bShowSensorVisualization=Visible;for(auto P:Cell->PartPlants)if(IsValid(P))P->bShowContacts=Visible;}
 
-    if (!bShowSensorVisualization || !Sensors || !GetWorld() || (GetWorld()->WorldType!=EWorldType::PIE && GetWorld()->WorldType!=EWorldType::Game)) return;
+    if (!Visible || !Sensors || !GetWorld() || (GetWorld()->WorldType!=EWorldType::PIE && GetWorld()->WorldType!=EWorldType::Game)) return;
 	if(DoorCell&&DoorCell->MeasuredDoorWidthCm>0)
 	{
 		const FColor Color=DoorCell->bDoorSizePassed?FColor::Green:FColor::Red;
