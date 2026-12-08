@@ -2,6 +2,7 @@
 #include "FactoryWristCamera.h"
 #include "RobotChaosPhysics.h"
 #include "FactoryPhysicsBody.h"
+#include "DoorGripperGeometry.h"
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/BoxComponent.h"
@@ -246,9 +247,42 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
     {LastStatus=TEXT("충돌 형상 준비 중 · 로봇 대기");return true;}
     if(PendingMotion&&!AdvanceMotionPlanning())return false;
     const auto PreviousAngles=Angles;const auto PreviousControllers=Controllers;
-    SegmentElapsed+=Dt;
     TArray<double> Reference=Targets,Feed;Feed.Init(0,Targets.Num());
-    if(ActiveTrajectory.Samples.Num()>1)ActiveTrajectory.Reference(SegmentElapsed,Reference,Feed);
+    double CommandStep=Dt;
+    if(ActiveTrajectory.Samples.Num()>1)
+    {
+        ActiveTrajectory.Reference(SegmentElapsed+Dt,Reference,Feed);
+        if(ChaosPhysics && ChaosPhysics->Active() && bMotionHolding && !bWheelTool && SegmentElapsed<SegmentDuration)
+        {
+            // Limit the sampled advance of the OUTERMOST vacuum pad, including wrist
+            // rotation. On a slow frame the solver still gets the full physics step.
+            // Reserve half of the 2 cm grip separation limit for tracking dynamics.
+            constexpr double MaxPadStepCm=1.;
+            const double Radius=FMath::Sqrt(2.)*DoorGripperGeometry::PadOffsetCm+DoorGripperGeometry::PadRadiusCm;
+            TArray<double> Prior,Ignored;
+            ActiveTrajectory.Reference(SegmentElapsed,Prior,Ignored);
+            FTransform Start,End;
+            if(!FRobotKinematics::ForwardKinematics(Definitions,Prior,ToolInLastJointCm,Start) ||
+                !FRobotKinematics::ForwardKinematics(Definitions,Reference,ToolInLastJointCm,End))return false;
+            auto PadAdvance=[&](){return FVector::Dist(Start.GetLocation(),End.GetLocation())+
+                Radius*Start.GetRotation().AngularDistance(End.GetRotation());};
+            if(PadAdvance()>MaxPadStepCm)
+            {
+                double Low=0.,High=Dt;
+                for(int32 I=0;I<7;++I)
+                {
+                    const double Mid=(Low+High)*.5;
+                    ActiveTrajectory.Reference(SegmentElapsed+Mid,Reference,Feed);
+                    if(!FRobotKinematics::ForwardKinematics(Definitions,Reference,ToolInLastJointCm,End))return false;
+                    if(PadAdvance()<=MaxPadStepCm)Low=Mid;else High=Mid;
+                }
+                CommandStep=Low;
+                ActiveTrajectory.Reference(SegmentElapsed+CommandStep,Reference,Feed);
+                for(double& Speed:Feed)Speed*=CommandStep/Dt;
+            }
+        }
+    }
+    SegmentElapsed+=CommandStep;
 	if(ChaosPhysics&&ChaosPhysics->Active())
     {
         if(!ActiveTrajectory.InCorridor(GetTCPWorld()))

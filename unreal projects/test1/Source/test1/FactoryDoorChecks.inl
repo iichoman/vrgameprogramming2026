@@ -152,9 +152,14 @@ void UFactoryChaosSimulation::TickDoorCheck(double)
             const bool ReleasedAtPresentation=FMath::Abs(OpenDegrees-ExpectedOpening)<=1.;
             const bool ToolCleared=FMath::Abs(Job.VerifiedWithdrawalCm-FMath::Sqrt(25.*25.+17.5*17.5))<=.5;
             Passed+=Job.bComplete&&SawGrip&&Peak>25&&ReleasedAtPresentation&&ToolCleared&&Swung&&TestedLatch&&Retained
-                &&Part->Vision.Pickup.Valid()&&Part->Vision.Chassis.Valid();
+                &&Part->bHomeConfirmed&&Part->Vision.Pickup.Valid()&&Part->Vision.Chassis.Valid()
+                &&Job.DoorPickup.ContactView.Valid()&&Job.DoorPickup.ErrorMm>=0.&&Job.DoorPickup.ErrorMm<=10.&&Job.DoorPickup.AngleDegrees<=3.;
             if(Job.bComplete||!bRunning)RecordPartMeasurements(*Row,*Part);
             Row->SetBoolField(TEXT("observed_grip"),SawGrip);
+            Row->SetNumberField(TEXT("capture_error_mm"),Job.DoorPickup.ErrorMm);
+            Row->SetNumberField(TEXT("capture_angle_deg"),Job.DoorPickup.AngleDegrees);
+            Row->SetNumberField(TEXT("capture_corrections"),Job.DoorPickup.Corrections);
+            Row->SetNumberField(TEXT("capture_view_at_s"),Job.DoorPickup.ContactView.ExposedAt);
             Row->SetBoolField(TEXT("retained"),Retained);
             Row->SetNumberField(TEXT("released_open_angle_deg"),OpenDegrees);
             Row->SetNumberField(TEXT("target_open_angle_deg"),ExpectedOpening);
@@ -192,6 +197,8 @@ void UFactoryChaosSimulation::TickDoorCheck(double)
     Report->SetStringField(TEXT("failure"),Failure.IsEmpty()&&!Success?Factory->Status:Failure);
     Report->SetArrayField(TEXT("doors"),Rows);
     FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
-    const bool Saved=FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("FactoryDoorStationReport.json")));
+    FString Name=TEXT("FactoryDoorStationReport"),Tag;
+    if(FParse::Value(FCommandLine::Get(),TEXT("FactoryReportTag="),Tag))Name+=TEXT("_")+FPaths::MakeValidFileName(Tag.Left(32));
+    const bool Saved=FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/(Name+TEXT(".json"))));
     TestPhase=99;FPlatformMisc::RequestExitWithStatus(false,Success&&Saved?0:1);
 }

@@ -211,6 +211,11 @@ bool UFactoryChaosSimulation::ResumeProduction(bool ReplacePart)
             J.ForbiddenContacts=0;J.ForbiddenPair.Reset();
             if(J.Robot.IsValid())J.Robot->bMotionBlocked=false;
             auto* P=Product->Parts.Find(J.Task.PartId);
+            if(J.Stage<=1 && P && P->Type==TEXT("door"))
+            {
+                J.DoorPickup={};
+                P->Vision.Pickup={};
+            }
             if(J.Stage==0 && P){P->AutomaticPath.Reset();P->Vision={};P->TCPInPart=P->NominalGrip;}
             else if(P && J.Stage<=5 && P->Vision.Chassis.Valid())P->Vision.Chassis={};
         }

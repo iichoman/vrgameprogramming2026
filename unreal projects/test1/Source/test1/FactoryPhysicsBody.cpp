@@ -47,7 +47,7 @@ FBox AFactoryPhysicsBody::VisibleBounds(USceneComponent* Root)
 }
 void AFactoryPhysicsBody::ConfigureBox(const FTransform& Pose,FVector Extent,double Mass,bool Simulate)
 {
-    SurveyedLandmarks.Reset();
+    SurveyedLandmarks.Reset();NextLandmarkRay=0;
     // The station reads blocking contacts via OnComponentHit and explicitly
     // probes each sensor. No logic subscribes to trigger-overlap events on
     // this body. Updating trigger lists per convex hull dominated frame time.
@@ -76,8 +76,9 @@ bool AFactoryPhysicsBody::Configure(USceneComponent* Root,const FString& Id,doub
     ConfigureBox(ShapeInVisual*Root->GetComponentTransform(),Bounds.GetExtent(),Mass,false);
     if(Id==AFactoryFoldingBench::PartId)
     {
-        // End plates bound the complete cassette, including the locked backrest.
-        if(!CastChecked<UFactoryCollisionShape>(Body)->UseCarrierEnvelope(Bounds.GetExtent()))return false;
+        // The two hinged backs tilt above the carrier. Preserve the empty
+        // space between the upholstery and the clamp rail.
+        if(!CastChecked<UFactoryCollisionShape>(Body)->UseComponentHulls(Root,Bounds,true))return false;
         Body->SetMassOverrideInKg(NAME_None,Mass,true);return true;
     }
     const bool Shell=Id.StartsWith(TEXT("vehicle_"));

@@ -136,7 +136,7 @@ public:
     TArray<FString> RecentOutfeeds;
     bool SupplyEnabled=false;
     bool IsAutoPathPlanningEnabled() const { return bAutoPlanAssemblyPaths; }
-    void SetAutoPathPlanningEnabled(bool Enabled) { bAutoPlanAssemblyPaths=Enabled; bNeedsPanel=true; }
+    void SetAutoPathPlanningEnabled(bool Enabled);
     void RequestVehicle(int32 Count=1);
     void StartTwoVehicleBatch();
     void TickSupply(double Dt);

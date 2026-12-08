@@ -10,7 +10,7 @@ struct FFactoryChaosPart;
 struct FFactorySeatMountPoint;
 enum class EFactoryModuleStep : uint8;
 
-/** P2's rear-seat cassette travels with the backrest mechanically locked flat.
+/** P2's rear-seat cassette travels with the backrest mechanically locked at its transport angle.
  * The docking jig unfolds it on a transverse hinge after the empty wrist clears. */
 UCLASS(NotBlueprintable)
 class TEST1_API AFactoryFoldingBench : public AVehicleProcessModule
@@ -34,8 +34,10 @@ public:
     EFactoryModuleStep Deploy(FFactoryChaosPart& Part,double Dt,FString& Status);
     bool IsLatched() const;
     void SampleGrip(bool Gripped);
-    void ReplaceUninstalledStock(){Pickups=0;bHeld=false;}
+    FGuid TransportGeometry(FGuid Current) const {return FoldedGeometry.IsValid()?FoldedGeometry:Current;}
+    void ReplaceUninstalledStock(){Pickups=0;bHeld=false;TransportAngles.Reset();}
     void Record(FJsonObject& Report) const;
+    virtual void PostRegisterAllComponents() override;
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 private:
     UPROPERTY() TObjectPtr<USceneComponent> BackVisual;
@@ -50,7 +52,9 @@ private:
     UPROPERTY(Transient) TObjectPtr<UPhysicsConstraintComponent> Latch;
     bool StartHinge(FFactoryChaosPart& Part);
     double AngleDegrees() const;
-    double Elapsed=0.,Settled=0.,Hold=0.;
+    double Elapsed=0.,Settled=0.,Hold=0.,HingeIntegral=0.;
+    TOptional<FVector2D> TransportAngles;
+    FGuid FoldedGeometry;
     int32 Pickups=0;
     bool bHeld=false;
 };

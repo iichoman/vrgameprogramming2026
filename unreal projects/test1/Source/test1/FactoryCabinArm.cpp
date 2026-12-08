@@ -112,10 +112,16 @@ FTransform AFactoryCabinArm::Home() const
 }
 void AFactoryCabinArm::GuideForearmThrough(const FVector& WorldCentre,double OpeningSide,bool RaisedShoulder)
 {
-    ElbowRoute.Reset();
+    UseElbowRoute({});
     bRaisedShoulder=RaisedShoulder;
     ApertureLocal=WorkFrame().InverseTransformPosition(WorldCentre);
     ApertureSide=FMath::Sign(OpeningSide);
+}
+void AFactoryCabinArm::UseElbowRoute(TArray<FElbowSample> Samples)
+{
+    ElbowRoute=MoveTemp(Samples);
+    SamplesByLeg.Reset();
+    for(int32 I=0;I<ElbowRoute.Num();++I)SamplesByLeg.FindOrAdd(ElbowRoute[I].Leg).Add(I);
 }
 bool AFactoryCabinArm::PlaceLinks(const FVector& C,const FVector& Direction,FVector& A,FVector& B) const
 {
@@ -159,11 +165,11 @@ bool AFactoryCabinArm::Solve(const FTransform& Shoe,FVector& A,FVector& B,FVecto
             double Best=TNumericLimits<double>::Max();
             FVector Direction=ElbowRoute[0].Direction;
             FVector Distal=ElbowRoute[0].Distal;
-            for(int32 I=0;I<ElbowRoute.Num();++I)
+            const auto* Samples=SamplesByLeg.Find(TrackingLeg);
+            if(Samples)for(const int32 I:*Samples)
             {
                 const auto& Start=ElbowRoute[FMath::Max(0,I-1)];
                 const auto& End=ElbowRoute[I];
-                if(End.Leg!=TrackingLeg)continue;
                 // Three non-collinear flange points also distinguish a pure
                 // roll about the spindle when its centre is stationary.
                 const FVector D=End.Shoe.GetLocation()-Start.Shoe.GetLocation();

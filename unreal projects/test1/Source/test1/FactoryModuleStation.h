@@ -47,6 +47,8 @@ struct FFactoryModuleStation
     static TArray<FString> DefaultPorts(bool Glass, bool AssembleRearSeatAsRow);
     static bool Handles(const FString& ModuleId);
     static bool TracksRigidSeat(const FString& ModuleId);
+    static void PrepareAtDock(FFactoryChaosPart& Part,const FTransform& Dock,AFactoryCabinArm& Arm,
+        const TMap<const AFactoryPhysicsBody*,FTransform>& BodyFrames,bool AllowRepair);
     static FTransform SupplyPose(const FString& ModuleId, const FTransform& DockedVehicleWorld,
                                  const FTransform& MountInVehicle,const AFactoryPhysicsBody* Load=nullptr);
     static bool PrimeRepeatSeatStart(AActor* Owner,const AFactoryPhysicsBody& Vehicle,const FFactoryChaosPart& Previous,FString& Reason);

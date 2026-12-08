@@ -153,6 +153,7 @@ void UFactoryChaosSimulation::ClearInstalledPairs()
 }
 void UFactoryChaosSimulation::Clear()
 {
+    OpticalQueue.Reset();
     for(UFactoryChaosSimulation* Other:Following)if(IsValid(Other))Other->DestroyComponent();
     FaultProduct.Reset();FaultPartId.Reset();bResumeThisProduct=false;RecoveryEvents.Reset();
     Following.Reset();Pipeline.Reset();WaitingDock.Reset();bShipped=false;LineNumber=0;AdmittedAt=DockWaitSeconds=0.;
@@ -394,8 +395,43 @@ bool UFactoryChaosSimulation::Prepare()
         FoldingBench->BindJig(Dock->Rigid.Get(),Dock->Mount);
     }
     ActualVacuumPressurePa=VacuumPressurePa;
+    RefreshSeatDockPlans();
+    OpticalQueue.Insert(Vehicle,0);
     BodyCount=Bodies.Num()+Robots.Num()*6;CarriageTarget=Carriage->Body->GetComponentLocation()+WheelStation.GetLocation()-Vehicle->VisualPose().GetLocation();
     return true;
+}
+void UFactoryChaosSimulation::RefreshSeatDockPlans()
+{
+    if(!Vehicle.IsValid() || !Runtime()->bAssembleRearSeatAsRow || !SingleWheelCase.IsEmpty() ||
+        FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosWheelsOnly")))return;
+    TSet<FString> Scheduled;
+    for(const auto& Id:ModuleSequence)
+    {
+        auto* Arm=Runtime()->CabinArmFor(Id);
+        if(!Arm || !FFactoryModuleStation::TracksRigidSeat(Id))continue;
+        auto* Waiting=Parts.Find(Id);
+        if(!Waiting)continue;
+        if(Waiting->bMounted || Waiting->AutomaticPath.IsSet()){Scheduled.Add(Id);continue;}
+        auto& Work=*Waiting;
+        const FTransform Dock=ModuleDock(Id);
+        TMap<const AFactoryPhysicsBody*,FTransform> BodyFrames;
+        BodyFrames.Add(Vehicle.Get(),Vehicle->ShapeInVisual*Dock);
+        for(const auto& Pair:Parts)
+        {
+            const auto& P=Pair.Value;
+            if(!P.Rigid.IsValid())continue;
+            if(P.bMounted || Scheduled.Contains(P.Id) || P.Type==TEXT("wheel"))
+                BodyFrames.Add(P.Rigid.Get(),P.Rigid->ShapeInVisual*(P.MountInVehicle*Dock));
+        }
+        BodyFrames.Add(Work.Rigid.Get(),Work.Rigid->ShapeInVisual*Work.SupplyDatum);
+        const bool Auto=Runtime()->IsAutoPathPlanningEnabled() || FParse::Param(FCommandLine::Get(),TEXT("FactorySeatSurvey")) ||
+            FParse::Param(FCommandLine::Get(),TEXT("FactoryPlanSeatIngress"));
+        FFactoryModuleStation::PrepareAtDock(Work,Dock,*Arm,BodyFrames,Auto);
+        OpticalQueue.AddUnique(Work.Rigid);
+        if(Pipeline)for(auto& Stock:Pipeline->Stock)if(Stock.Id==Id)Stock.DockPlan=Work.DockPlan;
+        Scheduled.Add(Id);
+    }
+    for(UFactoryChaosSimulation* Other:Following)if(IsValid(Other))Other->RefreshSeatDockPlans();
 }
 void UFactoryChaosSimulation::AddTransferBed(FVector From,FVector To,double WidthCm)
 {
@@ -705,7 +741,8 @@ bool UFactoryChaosSimulation::Move(FFactoryChaosJob& J,const FTransform& Goal)
     {
         J.Robot->DepthObstacle.Reset();J.AvoidanceAttempts=0;
         const bool OnlineDoor=J.Task.PartType==TEXT("door") && Parts.FindChecked(J.Task.PartId).AutomaticPath.Get(false);
-        J.Robot->FactoryRouteId=!OnlineDoor && !J.AssemblyPath && J.RecoveryAttempts==0
+        const bool PickupCorrection=J.Stage==1 && J.DoorPickup.CorrectedGoal.IsSet();
+        J.Robot->FactoryRouteId=!OnlineDoor && !PickupCorrection && !J.AssemblyPath && J.RecoveryAttempts==0
             ?FString::Printf(TEXT("%s_%s_%s_%d_%d"),*J.Task.RobotId,*J.Task.Id,*J.Task.PartId,J.Stage,J.LoadedDoorAlignments):FString();
         J.bCommanded=true;
         const bool DoorInsertion=J.Stage==5&&J.Task.PartType==TEXT("door");
@@ -834,6 +871,57 @@ void UFactoryChaosSimulation::ReuseLockedChassisView(FFactoryChaosPart& Part) co
             *Shot.CameraId,*Part.Vision.Chassis.ReusedFrom,*Part.Id,Shot.ExposedAt);
         return;
     }
+}
+
+bool UFactoryChaosSimulation::ConfirmDoorPickup(FFactoryChaosJob& J,FFactoryChaosPart& P,
+    const FTransform& Actual,const FTransform& Command)
+{
+    auto& Pickup=J.DoorPickup;
+    auto& View=Pickup.ContactView;
+    if(Pickup.ViewStartedAt<0.)Pickup.ViewStartedAt=Clock;
+    if(!J.Robot->WristCamera->ObserveWithStation(*P.Rigid.Get(),P.FeedGoal,FTransform::Identity,
+        J.Task.RobotId,Clock,View,DoorStation))
+    {
+        if(Clock-Pickup.ViewStartedAt>2.5)
+            Fault(J.Task.Id+TEXT(" · 흡착 직전 도어 표면 재측정 실패 · ")+View.Reason,&J);
+        return false;
+    }
+
+    const FTransform Observed=P.TCPInPart*View.ObjectWorld;
+    const FTransform Surface=P.TCPInPart*P.Rigid->VisualPose();
+    const FVector Offset=Observed.GetLocation()-Actual.GetLocation();
+    const double ObservedAngle=FMath::RadiansToDegrees(Observed.GetRotation().AngularDistance(Actual.GetRotation()));
+    Pickup.ErrorMm=10.*FVector::Dist(Actual.GetLocation(),Surface.GetLocation());
+    Pickup.AngleDegrees=FMath::RadiansToDegrees(Actual.GetRotation().AngularDistance(Surface.GetRotation()));
+    const bool InRegion=Offset.Size()<=1. && ObservedAngle<=3. &&
+        P.Rigid->InCaptureRegion(P.TCPInPart,Actual,1.,3.);
+    UE_LOG(LogTemp,Display,TEXT("DOOR_PICKUP_CONTACT task=%s correction=%d optical_mm=%.3f physical_mm=%.3f physical_deg=%.3f normal_mm=%.3f rack_shift_mm=%.3f survey_age_s=%.3f view=%d accepted=%d"),
+        *J.Task.Id,Pickup.Corrections,10.*Offset.Size(),Pickup.ErrorMm,Pickup.AngleDegrees,
+        -10.*FVector::DotProduct(Offset,Observed.GetUnitAxis(EAxis::Z)),
+        10.*FVector::Dist(Observed.GetLocation(),(P.TCPInPart*P.Vision.Pickup.ObjectWorld).GetLocation()),
+        Clock-P.Vision.Pickup.ExposedAt,View.StationView,InRegion);
+    if(InRegion)return true;
+    if(Pickup.Corrections>=3 || Offset.Size()>3. || ObservedAngle>4.)
+    {
+        Fault(FString::Printf(TEXT("%s · 도어 흡착 접촉 영역 불일치 · 위치 %.1f mm / 각도 %.2f° · 재정렬 %d회"),
+            *J.Task.Id,Pickup.ErrorMm,Pickup.AngleDegrees,Pickup.Corrections),&J);
+        return false;
+    }
+
+    // Use measured surface and TCP to close the loop. A small tracking trim may
+    // slide the cups across the skin, but must not drive them through the panel.
+    FVector Trim=(Command.GetLocation()-Actual.GetLocation()).GetClampedToMaxSize(.5);
+    const FVector Normal=Observed.GetUnitAxis(EAxis::Z);
+    Trim+=Normal*FMath::Max(0.,-.2-FVector::DotProduct(Trim,Normal));
+    FTransform NextGoal=Observed;
+    NextGoal.AddToTranslation(Trim);
+    Pickup.CorrectedGoal=NextGoal;
+    ++Pickup.Corrections;
+    Pickup.ViewStartedAt=-1.;
+    View={};
+    J.bCommanded=false;
+    J.Stable=0.;
+    return false;
 }
 
 void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
@@ -979,18 +1067,28 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
     }
     else if(J.Stage==1)
     {
+        if(J.DoorPickup.CorrectedGoal.IsSet())Goal=J.DoorPickup.CorrectedGoal.GetValue();
         if(Move(J,Goal))
         {
             const auto Actual=J.Robot->GetTCPWorld();
             auto* Tool=J.Robot->ChaosPhysics->ToolBody();
-            if(FVector::Distance(Actual.GetLocation(),Goal.GetLocation())>1||Actual.GetRotation().AngularDistance(Goal.GetRotation())>FMath::DegreesToRadians(2.)
-                ||Tool->GetPhysicsLinearVelocityAtPoint(Actual.GetLocation()).Size()>2||Tool->GetPhysicsAngularVelocityInRadians().Size()>.05)
+            const double GoalDistance=FVector::Distance(Actual.GetLocation(),Goal.GetLocation());
+            const double GoalAngle=Actual.GetRotation().AngularDistance(Goal.GetRotation());
+            const bool NearCommand=GoalDistance<=1. && GoalAngle<=FMath::DegreesToRadians(2.);
+            const bool StoppedNearDoor=Door && GoalDistance<=3. && GoalAngle<=FMath::DegreesToRadians(4.) &&
+                J.Robot->IsAtJointTarget(.6);
+            if((!NearCommand && !StoppedNearDoor) || Tool->GetPhysicsLinearVelocityAtPoint(Actual.GetLocation()).Size()>2 ||
+                Tool->GetPhysicsAngularVelocityInRadians().Size()>.05)
             {J.Stable=0;return;}
             J.Stable+=Dt;if(J.Stable<.15)return;
             const double Capacity=P->Type==TEXT("door")?FMath::Min(P->Settings.VacuumPa,ActualVacuumPressurePa)*4*PI*.03*.03:
                 P->Settings.GripN*P->Settings.Friction*(MechanicalGripCapacityN/1500.);
             if(Capacity<=0){Fault(TEXT("파지 유지력 없음"),&J);return;}
-            if(!P->Rigid->InCaptureRegion(P->TCPInPart,Actual,1,3)){Fault(TEXT("실제 파지 접촉 영역 불일치 · 센서/툴 보정 확인"),&J);return;}
+            if(Door)
+            {
+                if(!ConfirmDoorPickup(J,*P,Actual,Goal))return;
+            }
+            else if(!P->Rigid->InCaptureRegion(P->TCPInPart,Actual,1,3)){Fault(TEXT("실제 파지 접촉 영역 불일치 · 센서/툴 보정 확인"),&J);return;}
             // Capture the actual contact pose, never snap the workpiece to the tool.
             P->Grip=AFactoryPhysicsBody::Connect(GetOwner(),P->Rigid->Body,J.Robot->ChaosPhysics->ToolBody(),Actual,Capacity,Capacity*.15);
             if(!IsValid(P->Grip)){Fault(TEXT("툴과 부품의 파지 구속 생성 실패"),&J);return;}
@@ -1238,9 +1336,16 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
         else {P->bMounted=true;RegisterInstalledBody(P->Rigid.Get());J.Stage=13;J.bCommanded=false;J.Stable=J.Elapsed=0.;}
     }
 }
+void UFactoryChaosSimulation::PrepareNextOpticalSurface()
+{
+    if(OpticalQueue.IsEmpty())return;
+    auto* Body=OpticalQueue[0].Get();
+    if(!Body || Body->PrepareOpticalLandmarks(12,FPlatformTime::Seconds()+.0015))OpticalQueue.RemoveAt(0,1,EAllowShrinking::No);
+}
 void UFactoryChaosSimulation::TickComponent(float Dt,ELevelTick Type,FActorComponentTickFunction* Tick)
 {
     Super::TickComponent(Dt,Type,Tick);
+    PrepareNextOpticalSurface();
     if(LineOwner.IsValid())return;
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryDoorStationTest"))){TickDoorCheck(Dt);if(TestPhase==99)return;}
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryModuleStationTest"))){TickModuleCheck(Dt);return;}
@@ -1263,6 +1368,7 @@ void UFactoryChaosSimulation::TickComponent(float Dt,ELevelTick Type,FActorCompo
 void UFactoryChaosSimulation::StepProduct(float Dt)
 {
     if(bStockStaged || !Vehicle.IsValid())return;
+    if(LineOwner.IsValid())PrepareNextOpticalSurface();
     Dt=FMath::Min(Dt,UPhysicsSettings::Get()->MaxPhysicsDeltaTime);
     Clock+=Dt;
     AdvanceFeeds(Dt);
