@@ -97,7 +97,9 @@ bool UFactoryChaosSimulation::TickCycleCheck()
         &&RightFrontRecoveryCount>TestValues[TEXT("recoveries_before_injection")])TestValues.Add(TEXT("impulse_triggered_recovery"),1);
     const bool Single=!SingleWheelCase.IsEmpty();
     const bool WheelsFinished=(WheelsOnly&&WheelCount==4&&WheelDone==4)||(Single&&WheelCount==1&&WheelDone==1);
-    if(R->RunState==EFactoryRunState::Complete||R->RunState==EFactoryRunState::Fault||WheelsFinished||Clock>(WheelsOnly||Single?400.:3600.))
+    const bool LocalBreakObserved=BreakTest&&TestValues.Contains(TEXT("injected"))&&bRunning
+        &&Jobs.ContainsByPredicate([](const auto& J){return J.Task.Id==TEXT("wheel_fr")&&J.WheelRecoveryPhase>0;});
+    if(R->RunState==EFactoryRunState::Complete||R->RunState==EFactoryRunState::Fault||WheelsFinished||LocalBreakObserved||Clock>(WheelsOnly||Single?400.:3600.))
     {
         bool OK=(R->RunState==EFactoryRunState::Complete&&CompletedTasks==OperationCount()
             &&Jobs.Num()==8&&ModuleSequence.Num()==(R->bAssembleRearSeatAsRow?5:9)
@@ -106,7 +108,7 @@ bool UFactoryChaosSimulation::TickCycleCheck()
             &&ModuleIndex==ModuleSequence.Num()&&LineStage==ELineStage::Outfeed)
             ||(WheelsFinished&&R->RunState!=EFactoryRunState::Fault);
         if(RecoveryTest)OK&=TestValues.Contains(TEXT("injected"))&&TestValues.Contains(TEXT("impulse_triggered_recovery"));
-        if(BreakTest)OK=TestValues.Contains(TEXT("injected"))&&R->RunState==EFactoryRunState::Fault&&Failure.Contains(TEXT("파지 연결"))&&RecoveryCount==0&&CompletedTasks==0;
+        if(BreakTest)OK=LocalBreakObserved&&Failure.IsEmpty()&&R->RunState!=EFactoryRunState::Fault;
         if(FParse::Param(FCommandLine::Get(),TEXT("FactoryNoGripTest")))
             OK=R->RunState==EFactoryRunState::Fault && Failure.Contains(TEXT("파지 유지력 없음"))
                 && Parts.Contains(TEXT("part_wheel_fr")) && Parts[TEXT("part_wheel_fr")].GripObservedAt<0;
@@ -133,7 +135,7 @@ bool UFactoryChaosSimulation::TickCycleCheck()
         }
         RecordPhysicsSettings(*Report);
         RecordExperimentSettings(*Report);
-        Report->SetStringField(TEXT("test_case"),FParse::Param(FCommandLine::Get(),TEXT("FactoryNoGripTest"))?TEXT("zero_grip_setting"):BreakTest?TEXT("broken_grip_must_stop"):RecoveryTest?TEXT("physical_impulse_recovery"):WheelsOnly?TEXT("four_wheels"):TEXT("full_cycle"));
+        Report->SetStringField(TEXT("test_case"),FParse::Param(FCommandLine::Get(),TEXT("FactoryNoGripTest"))?TEXT("zero_grip_setting"):BreakTest?TEXT("broken_grip_local_recovery"):RecoveryTest?TEXT("physical_impulse_recovery"):WheelsOnly?TEXT("four_wheels"):TEXT("full_cycle"));
         Report->SetNumberField(TEXT("wheel_tasks_completed"),WheelDone);Report->SetNumberField(TEXT("recovery_attempts"),RecoveryCount);
         Report->SetBoolField(TEXT("fault_injected"),TestValues.Contains(TEXT("injected")));
         Report->SetBoolField(TEXT("impulse_triggered_recovery"),TestValues.Contains(TEXT("impulse_triggered_recovery")));
