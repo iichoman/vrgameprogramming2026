@@ -585,6 +585,7 @@ bool AFactoryRuntime::ValidateRun(FString& Error) const
 }
 void AFactoryRuntime::RequestVehicle()
 {
+    if(bDoorOnlyPreview)return;
     if(!FixedProduction()||RunState==EFactoryRunState::Fault||RunState==EFactoryRunState::Stopped)return;
     if(!SupplyEnabled){SupplyEnabled=true;NextSupply=SupplyClock+SupplyPeriod;}
     if(PendingVehicles<1024)++PendingVehicles;
@@ -592,6 +593,7 @@ void AFactoryRuntime::RequestVehicle()
 }
 void AFactoryRuntime::TickSupply(double Dt)
 {
+    if(bDoorOnlyPreview)return;
     SupplyClock+=Dt;
     if(!SupplyEnabled)return;
     if(RunState==EFactoryRunState::Fault||RunState==EFactoryRunState::Stopped){SupplyEnabled=false;PendingVehicles=0;return;}

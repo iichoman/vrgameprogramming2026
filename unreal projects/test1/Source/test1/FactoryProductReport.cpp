@@ -87,6 +87,7 @@ void UFactoryChaosSimulation::RecordPhysicsSettings(FJsonObject& Report)
 void UFactoryChaosSimulation::WriteProductResult(bool Passed)
 {
     FinishExperimentRun(Passed?TEXT("완료"):TEXT("공정 이상"),Failure);
+    if(Runtime()&&Runtime()->bDoorOnlyPreview)return;
     if(!ProductId.IsValid())return;
     // Isolated station and fault-injection runs write their own test reports.
     for(const TCHAR* Flag:{TEXT("FactoryChaosTest"),TEXT("FactoryModuleStationTest"),TEXT("FactoryDoorStationTest"),

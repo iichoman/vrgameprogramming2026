@@ -218,8 +218,8 @@ void AFactoryRuntime::CreatePanel()
         bNeedsPanel=true;
     })];
     Top->AddSlot().FillWidth(1).VAlign(VAlign_Center)[SNew(STextBlock).Font(HeadingFont).ColorAndOpacity(Text).Text_Lambda([this](){return FText::FromString(TEXT("공장 시뮬레이터  ·  ")+StateText()+(bDirty?TEXT("  • 미저장"):TEXT("")));})];
-    Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("실행"),[this](){if(FixedProduction()){RequestVehicle();return;}if(!StartCycle()){RefreshInspection();OpenDetails(EFactoryDetailTab::Problems);}},Editing)];
-    if(FixedProduction())
+    Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("실행"),[this](){if(FixedProduction()&&!bDoorOnlyPreview){RequestVehicle();return;}if(!StartCycle()){RefreshInspection();OpenDetails(EFactoryDetailTab::Problems);}},Editing)];
+    if(FixedProduction()&&!bDoorOnlyPreview)
     {
         Top->AddSlot().AutoWidth()[Button(TEXT("차체 공급 +1"),[this](){RequestVehicle();})];
     }

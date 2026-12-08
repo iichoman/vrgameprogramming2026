@@ -394,9 +394,13 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         bool NoMotorTorque=true;for(double Torque:Robots[0]->ChaosPhysics->TorqueNm)NoMotorTorque&=FMath::IsNearlyZero(Torque);
         Check(TEXT("zero_motor_capacity_disables_drive_not_unlimited_force"),NoMotorTorque&&Robots[0]->ChaosPhysics->ToolBody()->IsSimulatingPhysics());
         Robots[0]->TorqueLimitScale=TestValues[TEXT("motor_scale_before_power_loss")];
+        SetSensorDemo(2);ObserveSensor(TEXT("vehicle_1"));
+        FailureTask=TEXT("door_rr");FailureStage=4;FailureEvidence=TEXT("reset probe");
         const int Before=Bodies.Num();Clear();
         Check(TEXT("reset_releases_all_managed_bodies"),Before>0&&Bodies.IsEmpty()&&Parts.IsEmpty()&&Robots.IsEmpty());
         bPublishMeasurements=true;Runtime()->ResetCycle();
+        Check(TEXT("reset_clears_sensor_demo_and_delayed_packets"),SensorDemoMode==0&&PendingObservations.IsEmpty()&&SensorDemoStarted<0&&SensorReceivedSample<0);
+        Check(TEXT("reset_clears_failure_target_and_evidence"),FailureTask.IsEmpty()&&FailureEvidence.IsEmpty()&&FailureStage==INDEX_NONE);
         const bool Restarted=Start();Check(TEXT("physics_can_restart_after_reset"),Restarted);bRunning=false;
         if(!Restarted){Finish();return;}
         TestPhase=4;TestTime=0;

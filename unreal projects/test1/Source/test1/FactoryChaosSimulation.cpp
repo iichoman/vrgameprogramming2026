@@ -179,6 +179,8 @@ void UFactoryChaosSimulation::ClearInstalledPairs()
 void UFactoryChaosSimulation::Clear()
 {
     if(bRunning)FinishExperimentRun(TEXT("편집 복귀"));
+    FailureTask.Empty();FailureEvidence.Empty();FailureStage=INDEX_NONE;
+    SensorDemoMode=0;SensorDemoStarted=SensorReceivedSample=SensorReceivedAt=-1;PendingObservations.Reset();
     ActiveExperimentRun=INDEX_NONE;
     for(auto Bed:TransferBeds)if(Bed.IsValid())Bed->DestroyComponent();
     TransferBeds.Reset();
@@ -527,6 +529,15 @@ bool UFactoryChaosSimulation::Start()
         P->MountInVehicle=J.TargetInVehicle;P->SensorRobotId=J.Task.RobotId;
         if(const auto* I=R->Layout.Find(J.Task.RobotId))P->Settings=I->Robot;
     }
+    if(R->bDoorOnlyPreview)
+    {
+        if(!PrepareDoorTestInput())
+        {const FString Reason=Failure;Clear();R->Status=TEXT("문 시험 초기화 실패 · ")+Reason;return false;}
+        ModuleSequence.Reset();ModuleIndex=0;
+        LineStage=ELineStage::DockDoors;
+        CarriageTarget=Carriage->Body->GetComponentLocation();
+        LastSample=-1;Sample();
+    }
     PreparationWallSeconds=FPlatformTime::Seconds()-PreparationStart;TransferSeconds=AssemblySeconds=0.;
     for(auto Robot:Robots)if(Robot.IsValid()){
         Robot->TaughtRouteHits=0;Robot->PlannedRouteCount=0;
@@ -543,7 +554,7 @@ bool UFactoryChaosSimulation::Start()
 void UFactoryChaosSimulation::Stop()
 {
     if(bRunning)FinishExperimentRun(TEXT("사용자 정지"));
-    bRunning=false;for(auto R:Robots)if(R.IsValid())R->Halt();
+    bRunning=false;ClearWheelLaserVisual();for(auto R:Robots)if(R.IsValid())R->Halt();
     SeatHandler.Hold();GlassHandler.Hold();
     if(Carriage.IsValid())CarriageTarget=Carriage->Body->GetComponentLocation();
     if(auto* R=Runtime()){R->RunState=EFactoryRunState::Stopped;R->Status=TEXT("정지 · 모터 제동/자세 유지 · 중력과 접촉은 계속 계산");}
@@ -1155,6 +1166,11 @@ void UFactoryChaosSimulation::TickComponent(float Dt,ELevelTick Type,FActorCompo
         }
         else if((StableTime+=Dt)>=.5)
         {
+            if(R->bDoorOnlyPreview)
+            {
+                bRunning=false;R->RunState=EFactoryRunState::Complete;R->LastCycleSeconds=R->SimulationSeconds;
+                WriteProductResult(true);R->Status=Summary();return;
+            }
             FTransform Exit=DoorStation;Exit.AddToTranslation(RailAxis*300.);
             TransferTo(Exit,ELineStage::Outfeed);
         }
