@@ -12,6 +12,8 @@ Play에서 상단 **로봇 속도·설정**을 열어 왼쪽 휠 로봇을 선�
 
 2026-12-09 `테스트3(4b112b1)`을 통합한 `codex/p2-test3-integration`에서 전체 사이클을 재검사했다. 휠 4개를 장착하고 첫 좌석을 파지해 개구부를 통과하던 시뮬레이션 136.90초에 안전 정지했다. `module:Seat_Front_L` 경유점 5에서 좌석 외곽 편차 13.38 mm가 인증 여유 12.00 mm를 넘었다. 접촉 대상으로 `vehicle_1`이 기록됐다. 아래 테스트3의 13/13 완주 및 시간 수치는 팀원 원본 브랜치의 측정치이며, 이 통합 브랜치에서 재현되지는 않았다. 좌석 경로 또는 물리 구동을 담당하는 팀원과 해당 지점을 검토해야 한다. 기록은 `Saved/Logs/FactoryChaosCycle_P2.log`와 `Saved/FactoryP2ChaosCycleReport.json`에 있다.
 
+같은 통합 DLL에서 휠 회수 자동 재가동, P2 UI 렌더링, 로봇별 속도 측정 화면을 통과했다. 선행 조립품을 시험 치구로 놓고 별도 실행한 유리 검사에서는 앞유리·뒷유리 2/2, 도어 검사에서는 4/4가 장착·공구 복귀까지 통과했다. 도어 검사의 왼쪽 앞문은 퇴피 경로 편차를 감지해 한 번 자동 복구했다. 별도 검사 통과는 좌석을 포함한 연속 13개 공정 완주를 의미하지 않는다. 유리·도어 기록은 `Saved/FactoryModuleStationReport_batch_P2Upstream.json`, `Saved/FactoryDoorStationReport.json`에 있다.
+
 ```powershell
 .\Scripts\TestFactoryEditorUI.ps1 -Map factory_p2 -UIOnly
 .\Scripts\RunFactoryChaosTest.ps1 -Map factory_p2 -Mode Cycle -WheelsOnly -SkipBuild
