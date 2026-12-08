@@ -268,6 +268,13 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed)
         Row->SetNumberField(TEXT("mounted_observed_at_s"),Part->MountedObservedAt);
         Row->SetBoolField(TEXT("mount_retained"),Part->IsRetainedOn(Vehicle.Get()));
         RecordPartMeasurements(*Row,*Part);
+        if(Job&&Job->WheelReplacementCount)
+        {
+            Row->SetNumberField(TEXT("wheel_replacements"),Job->WheelReplacementCount);
+            Row->SetNumberField(TEXT("wheel_recovery_seconds"),Job->WheelRecoverySeconds);
+            Row->SetStringField(TEXT("wheel_recovery_status"),Job->WheelRecoveryStatus);
+            Row->SetStringField(TEXT("installed_stock_instance"),Part->Rigid->PartId);
+        }
         if(Part->bMounted||Part->MountedObservedAt>=0||LineStage==ELineStage::Inspection)
         {
             const auto Datums=FFactorySeatDatumInspection::Measure(*Part,Vehicle.Get(),Clock,MaxSampleAge);

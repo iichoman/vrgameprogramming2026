@@ -247,10 +247,14 @@ void AFactoryRuntime::CreatePanel()
             if(bWheelCloseupVisible&&IsDoorCloseup()==Door){ToggleWheelCloseup();return;}
             bCloseupDoorMode=Door;bWheelCloseupVisible=false;ToggleWheelCloseup();
         };
-        if(!IsDoorCloseup())Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("휠 근접 보기"),[OpenCloseup](){OpenCloseup(false);})];
+        if(!bDoorOnlyPreview)Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("휠 근접 보기"),[OpenCloseup](){OpenCloseup(false);})];
         Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("문 근접 보기"),[OpenCloseup](){OpenCloseup(true);})];
     }
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("상세 정보"),[this](){Inspection().PanelOpen=!Inspection().PanelOpen;bNeedsPanel=true;})];
+    if(ChaosSimulation)Top->AddSlot().AutoWidth().Padding(3,0)
+        [SNew(SBox).Visibility_Lambda([this](){return ChaosSimulation->WheelRecoverySummary().IsEmpty()?EVisibility::Collapsed:EVisibility::Visible;})
+            [Button(TEXT("안전 확인·휠 재가동"),[this](){ChaosSimulation->ResumeWheelRecovery();},
+                TAttribute<bool>::CreateLambda([this](){return ChaosSimulation&&ChaosSimulation->CanResumeWheelRecovery();}))]];
 
     if(Model.Tab==EFactoryDetailTab::Selection)
     {
@@ -561,6 +565,9 @@ void AFactoryRuntime::CreatePanel()
         {const FString Id=D->TypeId.ToString();Cards->AddSlot().AutoWidth().Padding(0,6,8,0)[Button(Id==TEXT("assembly_wheel_left")?TEXT("＋ 휠 작업 로봇"):TEXT("＋ ")+D->NameKo,[this,Id](){BeginPlacement(Id);},Editing)];}
         Palette->AddSlot().AutoHeight()[SNew(SScrollBox).Orientation(Orient_Horizontal)+SScrollBox::Slot()[Cards]];}
     auto Chip=SNew(SVerticalBox);
+    if(ChaosSimulation)Chip->AddSlot().AutoHeight().Padding(0,3)
+        [SNew(STextBlock).Font(Small).ColorAndOpacity(FLinearColor(1.f,.7f,.2f)).AutoWrapText(true)
+            .Text_Lambda([this](){return FText::FromString(ChaosSimulation->WheelRecoverySummary());})];
     Chip->AddSlot().AutoHeight()[SNew(STextBlock).Font(Font).ColorAndOpacity(Blue).AutoWrapText(true).Text_Lambda([this](){return FText::FromString(CurrentObjectId().IsEmpty()?TEXT("오브젝트를 선택하세요"):TEXT("선택됨 · ")+ObjectName(CurrentObjectId()));})];
     Chip->AddSlot().AutoHeight().Padding(0,5)[SNew(STextBlock).Font(Small).ColorAndOpacity(Muted).Text(FText::FromString(TEXT("파랑: 선택  /  주황: 문제  /  빨강: 확인 중")))];
     Chip->AddSlot().AutoHeight()[SNew(SButton).IsFocusable(false).OnClicked_Lambda([this](){OpenDetails(EFactoryDetailTab::Problems);return FReply::Handled();})[

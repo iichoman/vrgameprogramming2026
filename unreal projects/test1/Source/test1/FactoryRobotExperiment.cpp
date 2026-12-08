@@ -80,7 +80,7 @@ bool UFactoryChaosSimulation::RobotTelemetry(const FString& Id,double& Command,d
     Stage=TEXT("작업 대기 / 완료");
     const TCHAR* Stages[]={TEXT("공급 접근"),TEXT("파지 접근"),TEXT("들어 올리기"),TEXT("운반"),TEXT("장착 접근"),TEXT("정렬·삽입"),TEXT("유지 검사"),TEXT("공구 해제"),TEXT("후퇴"),TEXT("진동 감쇠"),TEXT("복구 후퇴"),TEXT("도어 닫힘"),TEXT("래치 유지 검사")};
     for(const auto& Job:Jobs)if(Job.Task.RobotId==Id&&!Job.bComplete)
-    {Stage=Job.Task.Id+TEXT(" · ")+(Job.Stage>=0&&Job.Stage<UE_ARRAY_COUNT(Stages)?FString(Stages[Job.Stage]):TEXT("검사 / 복구"));break;}
+    {Stage=Job.Task.Id+TEXT(" · ")+(Job.WheelRecoveryPhase?Job.WheelRecoveryStatus:Job.Stage>=0&&Job.Stage<UE_ARRAY_COUNT(Stages)?FString(Stages[Job.Stage]):TEXT("검사 / 복구"));break;}
     if(!bRunning)Stage=TEXT("종료 · ")+Stage;
     return true;
 }
