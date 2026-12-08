@@ -308,6 +308,9 @@ void FRobotMotionScene::Capture(ARobotArm& Arm,USceneComponent* Part,bool Held,c
         TInlineComponentArray<UStaticMeshComponent*> Components(*It);
         for(auto* C:Components)if(Visible(C))
         {
+            // The empty gripper starts beside the dropped wheel. Ignore only
+            // that part while planning its outward escape; keep all other checks.
+            if(Part&&Arm.RecoveryEscapeContact.Get()==Part&&InPart(C,Part))continue;
             if(Held&&InPart(C,Part))
             {
                 const FTransform Local=TCPInPart?C->GetComponentTransform().GetRelativeTransform(Part->GetComponentTransform())*TCPInPart->Inverse():

@@ -103,11 +103,22 @@ bool AFactoryWheelRecovery::Setup(AFactoryPhysicsBody* Fallen,FVector Outward,FV
 }
 void AFactoryWheelRecovery::SetPhase(int32 Next)
 {
+    if(Next==8&&Tool)
+    {
+        // The machine has physically returned home. Stop driving its empty
+        // clamp here; the free world guide can accumulate solver energy after
+        // the load is detached and send the tool far above the safety zone.
+        auto* Joint=Guide.Get();AFactoryPhysicsBody::Release(Joint);Guide=nullptr;
+        Tool->Body->SetPhysicsLinearVelocity(FVector::ZeroVector);
+        Tool->Body->SetPhysicsAngularVelocityInRadians(FVector::ZeroVector);
+        Tool->Body->SetSimulatePhysics(false);
+    }
     Phase=Next;Elapsed=Stable=0;ToolPath.Reset();PlannedToolGoal=FVector(1.e9);BlockedSeconds=0;
     UE_LOG(LogTemp,Display,TEXT("WHEEL_RECOVERY phase=%d load=%s"),Phase,*Load->PartId);
 }
 void AFactoryWheelRecovery::Drive(FVector Target)
 {
+    if(Phase==8)return;
     const FVector Here=Tool->Body->GetComponentLocation();
     if(FVector::Dist2D(Target,Here)>2.)
     {

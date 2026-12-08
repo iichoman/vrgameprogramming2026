@@ -26,7 +26,7 @@ bool UFactoryChaosSimulation::BeginWheelRecovery(FFactoryChaosJob& Job)
     if(Job.Task.PartType!=TEXT("wheel"))return false;
     auto* P=Parts.Find(Job.Task.PartId);
     if(!P||!P->Rigid.IsValid()||P->bMounted||P->Mount||!Job.Robot.IsValid())return false;
-    Job.Robot->Halt();Job.Robot->bMotionBlocked=false;Job.Robot->ChaosPhysics->SetPayload(nullptr,0.);
+    Job.Robot->Halt();Job.Robot->bMotionBlocked=false;Job.Robot->RecoveryEscapeContact.Reset();Job.Robot->ChaosPhysics->SetPayload(nullptr,0.);
     AFactoryPhysicsBody::Release(P->Grip);AFactoryPhysicsBody::Release(P->Supply);
     Job.bCommanded=false;Job.ActiveLaserStep=INDEX_NONE;
     if(Job.WheelReplacementCount>=1)
@@ -109,7 +109,7 @@ bool UFactoryChaosSimulation::SupplyRecoveryWheel(FFactoryChaosJob& Job)
     for(auto& Pair:Parts)if(Pair.Value.SensorRobotId==Job.Task.RobotId)
     {Pair.Value.Settings.GripN=2000.;Pair.Value.Settings.Friction=.75;}
     ++Job.WheelReplacementCount;Job.AssemblyPath.Reset();Job.PathInput=FAssemblyPathInput();Job.AutoWheelPath.Reset();Job.CommandedAssemblyLegs=0;
-    Job.PathCache.Empty();Job.ForbiddenPair.Empty();Job.WithdrawalEndInVehicle.Reset();
+    Job.PathCache.Empty();Job.ForbiddenPair.Empty();Job.ForbiddenContacts=0;Job.WithdrawalEndInVehicle.Reset();
     Job.Stage=0;Job.bCommanded=false;Job.Elapsed=Job.Stable=0;
     for(auto& Reading:Job.Laser)Reading=FFactoryChaosLaserReading();
     Job.ActiveLaserStep=INDEX_NONE;LastSample=-1;Sample();BodyCount=Bodies.Num()+Robots.Num()*6;
@@ -133,7 +133,8 @@ void UFactoryChaosSimulation::AdvanceWheelRecovery(FFactoryChaosJob& Job,double 
             // physics steps. Let it settle before retrying the collision check.
             if(Job.WheelRecoverySeconds-Job.WheelRecoveryStable<.5)return;
             Job.WheelRecoveryStable=Job.WheelRecoverySeconds;
-            Job.Robot->SetMotionPart(nullptr,false,true);Job.Robot->FactoryRouteId.Empty();
+            Job.Robot->RecoveryEscapeContact=P->Rigid->Visual;
+            Job.Robot->SetMotionPart(P->Rigid->Visual.Get(),false,true);Job.Robot->FactoryRouteId.Empty();
             const bool Left=Job.Task.Id.EndsWith(TEXT("fl"))||Job.Task.Id.EndsWith(TEXT("rl"));
             Job.RecoveryTarget=Job.Robot->GetTCPWorld();Job.RecoveryTarget.RemoveScaling();
             // Park above the low cart/mast, rather than retracting into its floor aisle.
@@ -142,18 +143,28 @@ void UFactoryChaosSimulation::AdvanceWheelRecovery(FFactoryChaosJob& Job,double 
             // Use the normal collision-checked empty-arm planner from observed joints.
             if(!Job.Robot->CommandTCPWorld(Job.RecoveryTarget))
             {
+                const FString Reason=Job.Robot->LastStatus;
                 if(Job.WheelRecoverySeconds>15.)
-                {Job.WheelRecoveryPhase=4;Job.WheelRecoveryStatus=TEXT("빈팔 후퇴 경로 확보 실패 · 작업자 진입 금지 · ")+Job.Robot->LastStatus;}
-                else Job.WheelRecoveryStatus=TEXT("낙하 휠 이격 대기 · 빈팔 후퇴 경로 재확인");
+                {Job.Robot->RecoveryEscapeContact.Reset();Job.Robot->SetMotionPart(nullptr,false,true);Job.WheelRecoveryPhase=4;Job.WheelRecoveryStatus=TEXT("빈팔 후퇴 경로 확보 실패 · 작업자 진입 금지 · ")+Reason;}
+                else
+                {Job.Robot->Halt();Job.Robot->bMotionBlocked=false;Job.WheelRecoveryStatus=TEXT("낙하 휠 이격 대기 · 빈팔 후퇴 경로 재확인");}
                 return;
             }
             Job.bCommanded=true;
         }
         FRobotControlFeedback Feedback;
-        if(!Job.Robot->StepControlWithFeedback(Dt,Feedback)||Job.WheelRecoverySeconds>60.)
-        {Job.Robot->Halt();Job.WheelRecoveryPhase=4;Job.WheelRecoveryStatus=TEXT("빈팔 후퇴 실패 · 작업자 진입 금지 · ")+Job.Robot->LastStatus;return;}
+        if(!Job.Robot->StepControlWithFeedback(Dt,Feedback))
+        {
+            const FString Reason=Job.Robot->LastStatus;
+            if(Reason.StartsWith(TEXT("이동 경로 차단"))&&Job.WheelRecoverySeconds<=15.)
+            {Job.Robot->Halt();Job.Robot->bMotionBlocked=false;Job.bCommanded=false;Job.WheelRecoveryStable=Job.WheelRecoverySeconds;Job.WheelRecoveryStatus=TEXT("낙하 휠 이격 대기 · 빈팔 후퇴 경로 재확인");return;}
+            Job.Robot->Halt();Job.Robot->RecoveryEscapeContact.Reset();Job.Robot->SetMotionPart(nullptr,false,true);
+            Job.WheelRecoveryPhase=4;Job.WheelRecoveryStatus=TEXT("빈팔 후퇴 실패 · 작업자 진입 금지 · ")+Reason;return;
+        }
+        if(Job.WheelRecoverySeconds>60.)
+        {Job.Robot->Halt();Job.Robot->RecoveryEscapeContact.Reset();Job.Robot->SetMotionPart(nullptr,false,true);Job.WheelRecoveryPhase=4;Job.WheelRecoveryStatus=TEXT("빈팔 후퇴 시간 초과 · 작업자 진입 금지");return;}
         if(Job.Robot->IsAtJointTarget(.8))
-        {Job.Robot->Halt();Job.bCommanded=false;Job.WheelRecoveryPhase=6;Job.WheelRecoverySeconds=Job.WheelRecoveryStable=0.;}
+        {Job.Robot->Halt();Job.Robot->RecoveryEscapeContact.Reset();Job.Robot->SetMotionPart(nullptr,false,true);Job.bCommanded=false;Job.WheelRecoveryPhase=6;Job.WheelRecoverySeconds=Job.WheelRecoveryStable=0.;}
         return;
     }
     TArray<double> Q,V;Job.Robot->ChaosPhysics->ReadState(Q,V);
@@ -197,7 +208,10 @@ void UFactoryChaosSimulation::AdvanceWheelRecovery(FFactoryChaosJob& Job,double 
     else if(Job.WheelRecoveryPhase==2&&Rig->Phase==8&&Job.WheelRecoverySeconds>90.)
     {Job.WheelRecoveryPhase=4;Job.WheelRecoveryStatus=TEXT("격리 위치 또는 작업자 퇴장 미확인 · 수동 점검 대기");}
     if(Job.WheelRecoveryPhase==3)
-        Job.WheelRecoveryStatus=P->bFeedArrived?TEXT("회수·재공급 완료 · 정비 2000 N / 마찰 0.75 · 승인 대기"):TEXT("정비 2000 N / 마찰 0.75 · 새 휠 공급 중");
+    {
+        Job.WheelRecoveryStatus=P->bFeedArrived?TEXT("회수·재공급 완료 · 안전 구역 확인 후 자동 재가동 대기"):TEXT("정비 2000 N / 마찰 0.75 · 새 휠 공급 중");
+        if(CanResumeWheelRecovery())ResumeWheelRecovery();
+    }
     const bool Occupied=RecoveryZoneOccupied(Job.Robot.Get());
     const FVector Center=Job.Robot->GetActorLocation()+FVector(0,0,3.);
     DrawDebugCircle(GetWorld(),Center,RecoverySafetyRadiusCm,48,Occupied?FColor::Red:FColor::Yellow,false,0,0,2.,
@@ -222,7 +236,7 @@ void UFactoryChaosSimulation::ResumeWheelRecovery()
         if(const auto* P=Parts.Find(J.Task.PartId);P&&P->bFeedArrived&&P->SampleTime>=0&&Clock-P->SampleTime<=MaxSampleAge
             &&P->Settings.SensorsConnected&&!UFactoryPhysicsConstraint::Broken(P->Supply)
             &&P->Settings.GripN*P->Settings.Friction*(MechanicalGripCapacityN/1500.)>P->Rigid->MassKg*9.81*2.)
-        {J.WheelRecoveryPhase=0;J.Robot->bMotionBlocked=false;J.bCommanded=false;J.WheelRecoveryStatus=TEXT("승인 완료 · 정비 2000 N / 마찰 0.75 · 새 휠 재시도");
+        {J.WheelRecoveryPhase=0;J.Robot->bMotionBlocked=false;J.bCommanded=false;J.WheelRecoveryStatus=TEXT("안전 구역 비움 확인 · 자동 재가동 · 새 휠 재시도");
             UE_LOG(LogTemp,Display,TEXT("WHEEL_RECOVERY_RESUME task=%s"),*J.Task.Id);}
 }
 FString UFactoryChaosSimulation::WheelRecoverySummary() const

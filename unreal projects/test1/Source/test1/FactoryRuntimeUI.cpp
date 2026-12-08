@@ -251,10 +251,6 @@ void AFactoryRuntime::CreatePanel()
         Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("문 근접 보기"),[OpenCloseup](){OpenCloseup(true);})];
     }
     Top->AddSlot().AutoWidth().Padding(3,0)[Button(TEXT("상세 정보"),[this](){Inspection().PanelOpen=!Inspection().PanelOpen;bNeedsPanel=true;})];
-    if(ChaosSimulation)Top->AddSlot().AutoWidth().Padding(3,0)
-        [SNew(SBox).Visibility_Lambda([this](){return ChaosSimulation->WheelRecoverySummary().IsEmpty()?EVisibility::Collapsed:EVisibility::Visible;})
-            [Button(TEXT("안전 확인·휠 재가동"),[this](){ChaosSimulation->ResumeWheelRecovery();},
-                TAttribute<bool>::CreateLambda([this](){return ChaosSimulation&&ChaosSimulation->CanResumeWheelRecovery();}))]];
 
     if(Model.Tab==EFactoryDetailTab::Selection)
     {

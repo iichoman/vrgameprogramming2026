@@ -60,6 +60,7 @@ public:
     double MeasuredJointSpeedDegPerSec=0.;
     double PeakMeasuredJointSpeedDegPerSec=0.;
     bool bFollowingTaughtRoute=false;
+    TWeakObjectPtr<USceneComponent> RecoveryEscapeContact;
     int32 TaughtRouteHits=0, PlannedRouteCount=0;
     bool PrepareChaos();
     void ReleaseChaos();
