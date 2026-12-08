@@ -301,9 +301,11 @@ void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
     {
         int32 Index=INDEX_NONE,JobStage=0;FVector Door,Hinge;FQuat Rotation;FString Stage;
         if(!ChaosSimulation||!ChaosSimulation->DoorCloseupTarget(WheelCloseupIndex,Index,Door,Hinge,Rotation,Stage,JobStage))return;
-        const bool Aligning=JobStage>=4&&JobStage<=6;
+        const bool Scanning=ChaosSimulation->IsDoorLaserScanning(Index);
+        const bool Aligning=!Scanning&&JobStage>=4&&JobStage<=6;
         const FVector Desired=Aligning?Hinge:Door;
         WheelCloseupFocusLabel=Aligning?TEXT("문 힌지 · 정렬/삽입"):JobStage>=7?TEXT("장착된 문 · 해제/후퇴/닫힘"):TEXT("문 전체 · 파지/운반");
+        if(Scanning)WheelCloseupFocusLabel=TEXT("문 전체 · 레이저 표면 스캔");
         if(!bWheelCloseupFocusReady||WheelCloseupFocusIndex!=Index){WheelCloseupFocus=Desired;DoorCloseupViewSlot=0;}
         else WheelCloseupFocus=FMath::Lerp(WheelCloseupFocus,Desired,1.-FMath::Exp(-.8));
         bWheelCloseupFocusReady=true;WheelCloseupFocusIndex=Index;

@@ -186,6 +186,7 @@ void UFactoryChaosSimulation::Clear()
     TransferBeds.Reset();
     bRunning=false;
     ClearWheelLaserVisual();
+    ClearDoorLaserScan();
     ClearInstalledPairs();
     SeatHandler.Clear();GlassHandler.Clear();GroupStart.Reset();GroupEnd.Reset(); ModuleSequence.Reset(); ModuleIndex=0;ProductId.Invalidate();
     for(auto R:Robots)if(R.IsValid()){R->Halt();R->ReleaseChaos();}Robots.Reset();
@@ -554,7 +555,7 @@ bool UFactoryChaosSimulation::Start()
 void UFactoryChaosSimulation::Stop()
 {
     if(bRunning)FinishExperimentRun(TEXT("사용자 정지"));
-    bRunning=false;ClearWheelLaserVisual();for(auto R:Robots)if(R.IsValid())R->Halt();
+    bRunning=false;ClearWheelLaserVisual();ClearDoorLaserScan();for(auto R:Robots)if(R.IsValid())R->Halt();
     SeatHandler.Hold();GlassHandler.Hold();
     if(Carriage.IsValid())CarriageTarget=Carriage->Body->GetComponentLocation();
     if(auto* R=Runtime()){R->RunState=EFactoryRunState::Stopped;R->Status=TEXT("정지 · 모터 제동/자세 유지 · 중력과 접촉은 계속 계산");}
@@ -1094,6 +1095,7 @@ void UFactoryChaosSimulation::TickComponent(float Dt,ELevelTick Type,FActorCompo
     AdvanceFeeds(Dt);
     UpdateVacuumGrips(Dt);
     Sample();const bool Docked=DriveCarriage(Dt);
+    UpdateDoorLaserScan(Dt);
     if(bRunning&&FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosCycleTest"))
         &&FMath::FloorToInt(Clock/5.)!=FMath::FloorToInt((Clock-Dt)/5.))
         UE_LOG(LogTemp,Display,TEXT("PRODUCT_PROGRESS t=%.1f stage=%d complete=%d carriage_error_cm=%.2f velocity_cm_s=%.2f"),
@@ -1360,6 +1362,7 @@ bool UFactoryChaosSimulation::DoorCloseupTarget(int32 PreferredIndex,int32& Inde
     FQuat& VehicleRotation,FString& Stage,int32& JobStage) const
 {
     if(!Vehicle.IsValid())return false;
+    if(PreferredIndex==INDEX_NONE&&DoorLaser.Active)PreferredIndex=DoorLaser.Index;
     const FFactoryChaosJob* Selected=nullptr;int Best=-1;
     for(const auto& J:Jobs)
     {

@@ -610,9 +610,14 @@ void AFactoryRuntime::CreatePanel()
                 .IsChecked_Lambda([this](){return bDoorInspectionMarkers?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
                 .OnCheckStateChanged_Lambda([this](ECheckBoxState State){bDoorInspectionMarkers=State==ECheckBoxState::Checked;})
                 [SNew(STextBlock).Font(Small).Text(FText::FromString(TEXT("힌지 표시 · 청록: 목표 / 노랑: 관측")))]];
+            Closeup->AddSlot().AutoHeight().Padding(0,3)
+                [Button(TEXT("선택한 문 표면 다시 스캔"),[this](){if(ChaosSimulation)ChaosSimulation->StartDoorLaserScan(WheelCloseupIndex);})];
+            Closeup->AddSlot().AutoHeight()[SNew(STextBlock).Font(Small).AutoWrapText(true)
+                .Text_Lambda([this](){return FText::FromString(ChaosSimulation?ChaosSimulation->DoorLaserSummary():TEXT("문 스캔 연결 대기"));})];
             if(bWheelCloseupEvidence)Closeup->AddSlot().AutoHeight()[SNew(SBox).MaxDesiredHeight(110)
                 [SNew(SScrollBox)+SScrollBox::Slot()[SNew(STextBlock).Font(Font).AutoWrapText(true)
-                    .Text_Lambda([this](){return FText::FromString(ChaosSimulation?ChaosSimulation->DoorInspectionSummary(WheelCloseupIndex):TEXT("문 관측 대기"));})]]];
+                    .Text_Lambda([this](){return FText::FromString(ChaosSimulation?ChaosSimulation->DoorInspectionSummary(WheelCloseupIndex)
+                        +TEXT("\n")+ChaosSimulation->DoorLaserSummary(true):TEXT("문 관측 대기"));})]]];
         }
         auto Toggles=SNew(SHorizontalBox);
         Toggles->AddSlot().FillWidth(1)[Button(bWheelCloseupControls?TEXT("카메라 조절 접기"):TEXT("카메라 조절"),[this](){bWheelCloseupControls=!bWheelCloseupControls;bNeedsPanel=true;})];

@@ -158,6 +158,9 @@ public:
     FString DoorProgressSummary(int32 PreferredIndex) const;
     bool DoorInspectionFrame(int32 Index,FFactoryDoorInspectionView& View) const;
     FString DoorInspectionSummary(int32 Index) const;
+    void StartDoorLaserScan(int32 PreferredIndex=INDEX_NONE);
+    bool IsDoorLaserScanning(int32 Index) const;
+    FString DoorLaserSummary(bool Detailed=false) const;
     void SetSensorDemo(int32 Mode);
     FString SensorDemoSummary() const;
     void SetObservationProvider(TSharedPtr<IFactoryChaosObservationProvider> Provider)
@@ -219,6 +222,22 @@ private:
     UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> WheelLaserWhite;
     UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> WheelLaserTrail;
     double WheelLaserVisualSeconds=0;
+    UPROPERTY(Transient) TObjectPtr<UProceduralMeshComponent> DoorLaserSurface;
+    UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> DoorLaserGlow;
+    UPROPERTY(Transient) TObjectPtr<UMaterialInstanceDynamic> DoorLaserCore;
+    struct FDoorLaserState
+    {
+        int32 Index=INDEX_NONE,Rows=0,Hits=0,Rays=0,Occluded=0;
+        double Elapsed=0,Accumulator=0,SampleTime=-1,MinRangeCm=0,MaxRangeCm=0;
+        bool Active=false;
+        FString Status=TEXT("문 스캔 대기");
+        FTransform ScanFrame=FTransform::Identity;
+        FVector ScanExtent=FVector::ZeroVector;
+        TArray<FVector> Trail; // Target-body local points; remain attached when the door moves.
+    } DoorLaser;
+    TMap<FString,uint8> DoorLaserAutoStages;
+    void UpdateDoorLaserScan(float Dt);
+    void ClearDoorLaserScan();
     TArray<FFactoryChaosJob> Jobs;
     enum class ELineStage : uint8 { DockWheels, Wheels, DockCabin, Cabin, DockDoors, Doors, Inspection, Outfeed };
     ELineStage LineStage = ELineStage::DockWheels;
