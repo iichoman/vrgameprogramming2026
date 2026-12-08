@@ -10,6 +10,7 @@
 #include "FactoryFoldingBench.h"
 #include "FactoryAssemblyPathPlanner.h"
 #include "FactoryWristCamera.h"
+#include "FactoryCycleProgram.h"
 #include "FactoryChaosSimulation.generated.h"
 class AFactoryPhysicsBody;
 class AFactoryRuntime;
@@ -43,6 +44,13 @@ struct FFactoryChaosPart
     double SeatStationSeconds=0.,TimedCarrySeconds=0.,TimedEmptySeconds=0.,PeakTimedCarryCmS=0.;
     double SeatIngressSeconds=0.,SeatSearchSeconds=0.,SeatRouteEstimate=0.;
     int32 SeatPlannedPoses=0,SeatGripCandidates=0,SeatEdgeChecks=0;
+    // Chosen once per physical workpiece, including retries and recovery.
+    TOptional<bool> AutomaticPath;
+    FFactoryCycleProgram Candidate;
+    TSharedPtr<const FFactoryCycleProgram> Verified;
+    bool bHomeConfirmed=false,bInterrupted=false,bNeedsMountRepair=false;
+    int32 ReplayedLegs=0,Replacements=0,SkippedDuplicateChecks=0;
+    FTransform NominalGrip=FTransform::Identity;
     bool bUsedSeatRoute=false;
     TArray<FFactorySeatMountPoint> RowDatums;
     FVector FeedGoal=FVector::ZeroVector,FeedAxis=FVector::ForwardVector;
@@ -72,9 +80,9 @@ struct FFactoryChaosJob
     TOptional<FTransform> WithdrawalEndInVehicle;
     TOptional<FTransform> DoorPadClearanceInVehicle;
     TOptional<FVector> PadClearanceEndInVehicle;
+    FRobotMotionTrajectory HomePath;
     double VerifiedWithdrawalCm=0.;
     bool bHaltedAtWithdrawalEnd=false;
-    TOptional<bool> AutoWheelPath; // Latched after the feed sensor accepts this wheel.
     TSharedPtr<FAssemblyPath> AssemblyPath;
     FAssemblyPathInput PathInput;
     double WheelWithdrawalCm() const { return AssemblyPath ? PathInput.Withdrawal : 30.; }
@@ -94,6 +102,10 @@ public:
     UFactoryChaosSimulation();
     virtual ~UFactoryChaosSimulation() override;
     bool Start();
+    bool ResumeProduction(bool ReplacePart=false);
+    bool CanRecover() const;
+    bool CanReplaceFaultPart() const;
+    FString RecoveryTargetText() const;
     bool TryAdmitQueuedVehicle();
     FString LineWorkText() const;
     bool HasActiveLine() const;
@@ -147,6 +159,15 @@ private:
     void StepProduct(float Dt);
     void ReleaseProductBodies();
     void RetireProduct();
+    TWeakObjectPtr<UFactoryChaosSimulation> FaultProduct;
+    FString FaultPartId;
+    bool bResumeThisProduct=false;
+    FVector SuspendedCarriageTarget=FVector::ZeroVector;
+    struct FRecoveryEvent { double Time; FString Part,Robot,Action,Reason; };
+    TArray<FRecoveryEvent> RecoveryEvents;
+    void BeginProgram(FFactoryChaosPart& P,const FString& Port,const FTransform& Base,const FTransform& Target,const FTransform& Tool,const ARobotArm* JointArm=nullptr);
+    void FinishProgram(FFactoryChaosPart& P);
+    bool ReplaceFeedPart(FFactoryChaosPart& Part,FString& Reason);
     void HoldProduct();
     void BeginLineIfEnabled();
     FString SensorPrefix() const {return LineNumber>0?TEXT("product/")+ProductId.ToString(EGuidFormats::Digits)+TEXT("/"):FString();}
@@ -167,9 +188,7 @@ private:
     TArray<UPhysicsConstraintComponent*> Connections;
     TWeakObjectPtr<UPhysicsConstraintComponent> ChassisClamp;
     TArray<FFactoryChaosJob> Jobs;
-    TMap<TWeakObjectPtr<ARobotArm>,double> DoorReturnStarts;
     TSet<TWeakObjectPtr<ARobotArm>> ParkedDoorArms;
-    bool ReturnDoorArms(double Dt,const TSet<ARobotArm*>& Busy);
     enum class ELineStage : uint8 { DockWheels, Wheels, DockCabin, Cabin, DockDoors, Doors, Inspection, Outfeed };
     ELineStage LineStage = ELineStage::DockWheels;
     ELineStage WaitingStage = ELineStage::DockWheels;
@@ -221,7 +240,7 @@ private:
     AFactoryPhysicsBody* AddBody(USceneComponent* Root,const FString& Id,double Mass,FBox Bounds);
     void StepJob(FFactoryChaosJob& Job,double Dt);
     void ReuseLockedChassisView(FFactoryChaosPart& Part) const;
-    void Fault(const FString& Reason,const FFactoryChaosJob* Job=nullptr);
+    void Fault(const FString& Reason,const FFactoryChaosJob* Job=nullptr,const FString& PartId=FString());
     bool Move(FFactoryChaosJob& Job,const FTransform& Goal);
     FString SingleWheelCase;
     bool bStockWheelFixture=false;

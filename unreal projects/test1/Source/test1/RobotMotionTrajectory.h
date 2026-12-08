@@ -68,6 +68,7 @@ struct FRobotMotionRequest
     FRobotMotionTrajectory Trial;
     int SeedIndex=0,GoalIndex=0,Route=-1,Stop=0,Sample=1,Steps=0,Edge=0,EdgeSample=0,EdgeSteps=0,Scale=0;
     uint32 PlanningOperations=0;
+    bool bVerifiedReplay=false;
     bool bTriedTaughtRoute=false;
     bool bAssemblyPath=false;
     double AssemblyDuration=0.;

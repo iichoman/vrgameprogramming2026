@@ -42,6 +42,15 @@ void UFactoryChaosSimulation::RecordPhysicsSettings(FJsonObject& Report)
 
 void UFactoryChaosSimulation::RecordPartMeasurements(FJsonObject& Row,const FFactoryChaosPart& Part) const
 {
+    Row.SetBoolField(TEXT("home_confirmed"),Part.bHomeConfirmed);
+    Row.SetBoolField(TEXT("fast_mode_requested"),Part.Settings.FastParts.Contains(Part.Id));
+    Row.SetNumberField(TEXT("verified_motion_replays"),Part.ReplayedLegs);
+    Row.SetNumberField(TEXT("duplicate_link_checks_skipped"),Part.SkippedDuplicateChecks);
+    Row.SetNumberField(TEXT("replacement_count"),Part.Replacements);
+    Row.SetBoolField(TEXT("operator_recovered"),Part.bInterrupted);
+    Row.SetNumberField(TEXT("pickup_station_view"),Part.Vision.Pickup.StationView);
+    Row.SetNumberField(TEXT("chassis_station_view"),Part.Vision.Chassis.StationView);
+    if(Part.AutomaticPath.IsSet())Row.SetBoolField(TEXT("automatic_path_enabled"),Part.AutomaticPath.GetValue());
     auto RecordView=[&](const TCHAR* Name,const FFactoryWristReading& View)
     {
         if(View.Attempts==0)return;
@@ -119,6 +128,15 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
     Report->SetStringField(TEXT("recipe"),Runtime()->bAssembleRearSeatAsRow ? TEXT("Camry_front_pair_folding_bench") : TEXT("Camry_fixed_line_front_first_v4"));
     Report->SetBoolField(TEXT("passed"),Passed);
     Report->SetStringField(TEXT("failure"),Failure);
+    TArray<TSharedPtr<FJsonValue>> Events;
+    for(const auto& E:RecoveryEvents)
+    {
+        auto Entry=MakeShared<FJsonObject>();Entry->SetNumberField(TEXT("sim_s"),E.Time);
+        Entry->SetStringField(TEXT("part"),E.Part);Entry->SetStringField(TEXT("robot"),E.Robot);
+        Entry->SetStringField(TEXT("action"),E.Action);Entry->SetStringField(TEXT("reason"),E.Reason);
+        Events.Add(MakeShared<FJsonValueObject>(Entry));
+    }
+    Report->SetArrayField(TEXT("recovery_events"),Events);
     Report->SetNumberField(TEXT("duration_s"),Clock);
     Report->SetNumberField(TEXT("prepare_wall_s"),PreparationWallSeconds);
     Report->SetNumberField(TEXT("transport_s"),TransferSeconds);

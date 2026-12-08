@@ -37,6 +37,8 @@ public:
     void EnableDynamics(bool Enable);
     // Only edit/reset may teleport. Production operations use force/constraints.
     void ResetPose(const FTransform& Pose);
+    AFactoryPhysicsBody* MakeReplacement(const FTransform& Inlet);
+    void TransferVisualTo(AFactoryPhysicsBody& Replacement);
     bool HasFiniteState() const;
     // Plant-side capture gate. A false sensor pose must not attach a distant part.
     bool InCaptureRegion(const FTransform& ContactInPart,const FTransform& OtherWorld,double PositionCm,double AngleDegrees) const;

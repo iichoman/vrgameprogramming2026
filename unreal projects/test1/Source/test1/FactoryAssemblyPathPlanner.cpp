@@ -262,12 +262,24 @@ bool TimeLeg(const ARobotArm& Arm,const FAssemblyPathInput& In,const FTransform&
 
 namespace
 {
-constexpr uint32 AssemblyCacheVersion=0x41535005;
+bool ConnectHome(const ARobotArm& Arm,const FRobotMotionScene& Installed,const FJointPose& Start,FLeg& Leg,FString& Why)
+{
+    if(Arm.InitialAnglesDegrees.Num()!=6)return false;
+    FRobotMotionScene Scene=Installed;
+    Scene.Contact.Reset(); // After release and retreat, even fingertips must clear the installed part.
+    FJointPose Home=Arm.InitialAnglesDegrees;
+    for(double& Q:Home)Q=FMath::DegreesToRadians(Q);
+    FString Method;
+    if(!Connect(Arm,Scene,Start,Home,30.,Leg,Why,Method))return false;
+    Leg.SetDuration(Arm.GetDefinitions());
+    return true;
+}
+constexpr uint32 AssemblyCacheVersion=0x41535006;
 
 TArray<double> RecipeKey(const FAssemblyPathInput& I)
 {
     return {I.Outward.X,I.Outward.Y,I.Outward.Z,I.PartCentre.X,I.PartCentre.Y,I.PartCentre.Z,
-        I.PickupClearance,I.Lift,I.Entry,I.Insertion,I.Withdrawal,I.MassKg,I.CapacityN,I.MomentArmM,I.RadiusM,I.Gravity};
+        I.PickupClearance,I.Lift,I.Entry,I.Insertion,I.Withdrawal,I.MassKg,I.CapacityN,I.MomentArmM,I.RadiusM,I.Gravity,I.TravelRate,I.ApproachRate,I.ReturnRate};
 }
 
 bool ArchiveAssemblyPath(FArchive& Ar,FAssemblyPath& Path,FTransform& Base,FTransform& Pickup,FTransform& Mount,TArray<double>& Key)
@@ -295,7 +307,7 @@ bool ArchiveAssemblyPath(FArchive& Ar,FAssemblyPath& Path,FTransform& Base,FTran
 
 double AssemblyRate(const FAssemblyPathInput& In,int32 Leg)
 {
-    return FMath::Clamp(Leg==FAssemblyPath::Withdraw?In.ReturnRate:
+    return FMath::Clamp(Leg>=FAssemblyPath::Withdraw?In.ReturnRate:
         (Leg==FAssemblyPath::Pickup||Leg==FAssemblyPath::Insert||Leg==FAssemblyPath::Align)?In.ApproachRate:In.TravelRate,.1,1.);
 }
 
@@ -304,9 +316,10 @@ bool Evaluate(const ARobotArm& Arm,const FAssemblyPathInput& In,FAssemblyPath& P
 {
     Path.EstimatedSeconds=0.;
     Path.EstimatedFromGrip=0.;
+    FRobotMotionScene HomeScene=Installed;HomeScene.Contact.Reset();
     for(int32 I=0;I<Path.Legs.Num();++I)
     {
-        const auto& Scene=I<=FAssemblyPath::Pickup?Empty:I==FAssemblyPath::Withdraw?Installed:Loaded;
+        const auto& Scene=I==FAssemblyPath::Home?HomeScene:I<=FAssemblyPath::Pickup?Empty:I>=FAssemblyPath::Withdraw?Installed:Loaded;
         auto& L=Path.Legs[I];
         if(!ClearLeg(Arm,Scene,L,Why)||!TimeLeg(Arm,In,Path.GripInPart,I,L))
         {Why=FString::Printf(TEXT("leg=%d %s"),I,Why.IsEmpty()?TEXT("grip load/moment"):*Why);return false;}
@@ -316,6 +329,35 @@ bool Evaluate(const ARobotArm& Arm,const FAssemblyPathInput& In,FAssemblyPath& P
     }
     return true;
 }
+}
+
+bool FactoryAssemblyPathPlanner::PlanHomeAfterWithdrawal(ARobotArm& Arm,USceneComponent& Part,const FTransform& Installed,
+    const FTransform& Withdrawn,bool Wheel,FRobotMotionTrajectory& Leg,FString& Why,const FRobotMotionTrajectory* Prior)
+{
+    FRobotMotionScene Scene;
+    Scene.Capture(Arm,&Part,false,nullptr,&Installed);
+    if(Wheel)Scene.AddJawEnvelope(Arm,true);
+    if(!Scene.PrepareGeometry(true)){Why=TEXT("복귀 구간 충돌 형상 누락");return false;}
+    Scene.Contact.Reset();
+    if(Prior && Prior->Samples.Num()>1 && Prior->Samples.Last().Num()==6 && Arm.InitialAnglesDegrees.Num()==6 &&
+        FVector::Dist(Prior->StartTCP.GetLocation(),Withdrawn.GetLocation())<=1. &&
+        Prior->StartTCP.GetRotation().AngularDistance(Withdrawn.GetRotation())<=FMath::DegreesToRadians(1.))
+    {
+        bool AtHome=true;
+        for(int I=0;I<6;++I)AtHome &= FMath::Abs(FMath::RadiansToDegrees(Prior->Samples.Last()[I])-Arm.InitialAnglesDegrees[I])<.05;
+        if(AtHome && ClearLeg(Arm,Scene,*Prior,Why)){Leg=*Prior;return true;}
+    }
+    FJointPose Q;
+    if(!Solve(Arm,Withdrawn,Arm.GetAnglesRadians(),Q)){Why=TEXT("퇴피 끝점 역기구학 실패");return false;}
+    return ConnectHome(Arm,Scene,Q,Leg,Why);
+}
+
+bool FactoryAssemblyPathPlanner::PlanLiveHome(ARobotArm& Arm,bool Wheel,FRobotMotionTrajectory& Leg,FString& Why)
+{
+    FRobotMotionScene Scene;
+    Scene.Capture(Arm,nullptr,false);
+    if(Wheel)Scene.AddJawEnvelope(Arm,true);
+    return Scene.PrepareGeometry(true) && ConnectHome(Arm,Scene,Arm.GetAnglesRadians(),Leg,Why);
 }
 
 bool FAssemblyPath::Save(const FString& Filename,const FAssemblyPathInput& Input,const FTransform& Base) const
@@ -358,6 +400,10 @@ bool FactoryAssemblyPathPlanner::Plan(ARobotArm& Arm,USceneComponent& Visual,con
             for(int32 I=0;I<Actual.Num();++I)SameStart&=FMath::IsNearlyEqual(Actual[I],Expected[I],.0001);
             for(const auto& Leg:Cached.Legs)for(const auto& Q:Leg.Samples)for(int32 I=0;I<6;++I)
                 SameStart&=Q[I]>=Arm.GetDefinitions()[I].MinRadians && Q[I]<=Arm.GetDefinitions()[I].MaxRadians;
+            const auto& End=Cached.Legs[FAssemblyPath::Home].Samples.Last();
+            SameStart &= Arm.InitialAnglesDegrees.Num()==End.Num();
+            for(int32 Axis=0;SameStart && Axis<End.Num();++Axis)
+                SameStart=FMath::Abs(End[Axis]-FMath::DegreesToRadians(Arm.InitialAnglesDegrees[Axis]))<1.e-5;
             First.Samples[0]=Start;First.StartTCP=FK(Arm,Start);
             FRobotMotionScene Loaded;FString Why;
             if(SameStart&&CaptureLoad(Cached.GripInPart,Loaded)&&Evaluate(Arm,In,Cached,Empty,Loaded,Installed,Why))
@@ -397,6 +443,8 @@ bool FactoryAssemblyPathPlanner::Plan(ARobotArm& Arm,USceneComponent& Visual,con
                 // Both reverse probes start at exactly this installed joint configuration.
                 if(!Cartesian(Arm,Mounted,Offset(Mount,In.Outward*In.Withdrawal),true,L[P::Withdraw])
                     ||!ClearLeg(Arm,Installed,L[P::Withdraw],Why))return false;
+                Stage=P::Home;
+                if(!ConnectHome(Arm,Installed,L[P::Withdraw].Samples.Last(),L[P::Home],Why))return false;
                 Stage=P::Insert;
                 if(!Cartesian(Arm,Mounted,Offset(Mount,In.Outward*In.Insertion),true,L[P::Insert])
                     ||!ClearLeg(Arm,Loaded,L[P::Insert],Why))return false;

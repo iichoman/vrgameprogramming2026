@@ -1,6 +1,7 @@
 #include "RobotArm.h"
 #include "FactoryWristCamera.h"
 #include "RobotChaosPhysics.h"
+#include "FactoryPhysicsBody.h"
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/BoxComponent.h"
@@ -235,7 +236,8 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
     if(bMotionBlocked)return false;
     SceneAge+=Dt;
     if(SceneAge>=.1){MotionScene.Capture(*this,MotionPart.Get(),bMotionHolding);if(bWheelTool)MotionScene.AddJawEnvelope(*this,!bMotionHolding);SceneAge=0;}
-    MotionScene.RefreshTransforms();
+    const bool SceneChanged=MotionScene.RefreshTransforms() || SceneAge==0.;
+    SinceGeometry+=Dt;
     // Cold CAD acceleration structures are built off-thread before planning.
     // Hold the current pose until ready, rather than counting asset preparation
     // against the IK budget or accepting unchecked geometry. Headless tests wait.
@@ -293,7 +295,21 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
         if((bFollowingTaughtRoute || ActiveTrajectory.bMeasuredRetreat || ActiveTrajectory.bAssemblyPath) && ActiveTrajectory.Samples.Num()>1 && !PendingMotion)
         {
             FString Contact;
-            if(!MotionScene.Clear(*this,Reference,Contact)||(ActiveTrajectory.bAssemblyPath&&!MotionScene.Clear(*this,Angles,Contact)))
+            bool Reuse=bVerifiedTransit && !SceneChanged && SinceGeometry<1./30. &&
+                CheckedCommand.Num()==6 && CheckedActual.Num()==6;
+            for(int32 J=0;Reuse && J<6;++J)
+                Reuse=FMath::Abs(Reference[J]-CheckedCommand[J])<=FMath::DegreesToRadians(.015) &&
+                    FMath::Abs(Angles[J]-CheckedActual[J])<=FMath::DegreesToRadians(.015) &&
+                    FMath::Abs(Angles[J]-Reference[J])<=FMath::DegreesToRadians(.20);
+            if(Reuse)
+            {
+                const double Now=GetWorld()->GetTimeSeconds();
+                for(const auto& Link:ChaosPhysics->Links)
+                    if(!Link || (Link->LastContactTimeSeconds>=0. && Now-Link->LastContactTimeSeconds<.1)){Reuse=false;break;}
+            }
+            if(Reuse)++DuplicateChecksSkipped;
+            else {CheckedCommand=Reference;CheckedActual=Angles;SinceGeometry=0.;}
+            if(!Reuse && (!MotionScene.Clear(*this,Reference,Contact)||(ActiveTrajectory.bAssemblyPath&&!MotionScene.Clear(*this,Angles,Contact))))
             {
                 Halt();bMotionBlocked=true;LastStatus=TEXT("동작 중 경로 간섭 · ")+Contact;return false;
             }

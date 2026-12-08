@@ -93,9 +93,9 @@ bool AFactoryRuntime::RunUIChecks()
             CreatePanel();
             return true;
         };
-        const bool DefaultOff=!IsWheelPathPlanningEnabled();
-        const bool TurnedOn=Click(TEXT("휠 자동 경로 계산 · 꺼짐"))&&IsWheelPathPlanningEnabled();
-        const bool TurnedOff=Click(TEXT("휠 자동 경로 계산 · 켜짐"))&&!IsWheelPathPlanningEnabled();
+        const bool DefaultOff=!IsAutoPathPlanningEnabled();
+        const bool TurnedOn=Click(TEXT("조립 자동 경로 탐색 · 꺼짐"))&&IsAutoPathPlanningEnabled();
+        const bool TurnedOff=Click(TEXT("조립 자동 경로 탐색 · 켜짐"))&&!IsAutoPathPlanningEnabled();
         Check(TEXT("wheel_planning_toggle_defaults_off_and_switches_both_ways"),DefaultOff&&TurnedOn&&TurnedOff);
         const auto* Seat=Layout.Items.FindByPredicate([](const auto& I){return I.TypeId==TEXT("seat_robot");});
         const FString Id=Seat?Seat->Id:FString();

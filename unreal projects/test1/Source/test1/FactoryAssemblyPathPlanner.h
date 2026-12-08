@@ -18,7 +18,7 @@ struct FAssemblyPathInput
 
 struct FAssemblyPath
 {
-    enum ELeg { Approach, Pickup, Lift, Transfer, Align, Insert, Withdraw, Count };
+    enum ELeg { Approach, Pickup, Lift, Transfer, Align, Insert, Withdraw, Home, Count };
     TArray<FRobotMotionTrajectory> Legs;
     FTransform GripInPart;
     double EstimatedSeconds=0.,EstimatedFromGrip=0.;
@@ -26,7 +26,7 @@ struct FAssemblyPath
     bool bCacheHit=false;
     FString DirectBlocker,TransferMethod;
 
-    // The job commits a candidate only after real release, retention and retreat.
+    // Commit only after release, retention, withdrawal and measured return home.
     bool Save(const FString& Filename,const FAssemblyPathInput& Input,const FTransform& Base) const;
 };
 
@@ -37,6 +37,9 @@ namespace FactoryAssemblyPathPlanner
     // Cross returns a nonnegative cost >= Estimate, or a negative cost if blocked.
     bool ConnectLayers(const TArray<int32>& Layers,TFunctionRef<double(int32,int32)> Estimate,
         TFunctionRef<double(int32,int32)> Cross,int32 MaxChecks,TArray<int32>& Path,double& Seconds,int32& Checks);
+    bool PlanHomeAfterWithdrawal(ARobotArm& Arm,USceneComponent& Part,const FTransform& Installed,
+        const FTransform& Withdrawn,bool Wheel,FRobotMotionTrajectory& Leg,FString& Why,const FRobotMotionTrajectory* Prior=nullptr);
+    bool PlanLiveHome(ARobotArm& Arm,bool Wheel,FRobotMotionTrajectory& Leg,FString& Why);
     bool Plan(ARobotArm& Arm,USceneComponent& Visual,const FAssemblyPathInput& Input,
         const FString& CacheFile,FAssemblyPath& Result,FString& Failure);
 }

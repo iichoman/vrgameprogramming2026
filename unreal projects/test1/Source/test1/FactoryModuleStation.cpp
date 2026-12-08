@@ -635,7 +635,8 @@ bool SeatWristClears(const AFactoryPhysicsBody& Part,const AFactoryPhysicsBody& 
         for(int32 I=Unloaded;I<Poses.Num();++I)
             if(!CheckSegment(I,INDEX_NONE,false,Samples) || !CheckSegment(I,INDEX_NONE,true,Samples))return false;
         From=FTransform(FVector(0,0,1))*Poses.Last();
-        if(!Connect(Above(From),Mounted,false,4))return false;
+        if(!Connect(Above(From),Mounted,false,4) || !Connect(Above(Arm.Home()),Mounted,false,4) ||
+            !Connect(Arm.Home(),Mounted,false,4))return false;
         Samples=LoadedPlan;
         if(!SolveRange(LoadedSamples,Program.Num(),1))return false;
         ExitInVehicle.Reset();
@@ -1562,6 +1563,40 @@ bool ReadWriteSeatSetup(FArchive& Ar,const FFactoryChaosPart& Part,const FTransf
 }
 }
 
+bool FFactoryModuleStation::SaveCycleSeatRoute(const FFactoryChaosPart& Part,const FString& File) const
+{
+    return Phase==EPhase::Done && Part.bHomeConfirmed && Arm.IsValid() && PlanSeatLinks(Part.Id) && !ExitInVehicle.IsEmpty() && WriteRoute(Part,File);
+}
+
+bool FFactoryModuleStation::CanResumeCheckpoint(FString& Why) const
+{
+    if((bSetupCompleted && (!Tool.IsValid() || !Arm.IsValid())) ||
+        (Tool.IsValid() && (!Tool->HasFiniteState() || !Axes.IsValid() || UFactoryPhysicsConstraint::Broken(Axes.Get()))))
+    {Why=TEXT("손목 구동기 연결 또는 물리 계측을 확인하세요.");return false;}
+    return true;
+}
+
+bool FFactoryModuleStation::ResumeCheckpoint(bool Replacement,FString& Why)
+{
+    if(!CanResumeCheckpoint(Why))return false;
+    if(Replacement || (!bSetupCompleted && !PartId.IsEmpty()))
+    {
+        // Keep the actual wrist and drive when retrying at a new feed.
+        FFactoryModuleStation Fresh;
+        Fresh.Tool=Tool;Fresh.Axes=Axes;Fresh.Arm=Arm;Fresh.DriveBase=DriveBase;
+        Fresh.bReusingTool=Tool.IsValid() && Axes.IsValid();
+        *this=MoveTemp(Fresh);return true;
+    }
+    if(FaultPhase.IsSet())
+    {
+        const auto At=FaultPhase.GetValue();FaultPhase.Reset();Next(At);
+    }
+    bHoldingStop=false;Error.Reset();Stable=Elapsed=NoProgressSeconds=0.;
+    DampingAttempts=0;ContactRetries=0;LastLinkTime=-1.;
+    if(Tool.IsValid())Reference=Tool->Body->GetComponentTransform();
+    return true;
+}
+
 bool FFactoryModuleStation::SaveVerifiedRoute(const FFactoryChaosPart& Part) const
 {
     if(!Arm.IsValid() || !Part.bMounted || Part.Grip || ExitInVehicle.IsEmpty() ||
@@ -1681,6 +1716,8 @@ bool LoadSeatProgram(const FString& File,const FFactoryChaosPart& Part,const FTr
 }
 
 #include "FactoryFrontSeatPlanning.inl"
+#include "FactoryGlassPlanning.inl"
+#include "FactoryCabinReturn.inl"
 
 bool FFactoryModuleStation::PrimeRepeatSeatStart(AActor* Owner,const AFactoryPhysicsBody& Vehicle,
     const FFactoryChaosPart& Previous,FString& Reason)
@@ -1845,6 +1882,7 @@ bool FFactoryModuleStation::ReadRoute(const FFactoryChaosPart& Part,const AFacto
 
 bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehicle, FFactoryChaosPart& Part)
 {
+    bSetupCompleted=false;
     if (!IsValid(Owner) || !Handles(Part.Id) || !Part.Rigid.IsValid() || !IsValid(Part.Supply)
         || Part.bMounted || !Part.Rigid->Body->IsSimulatingPhysics()) return false;
     auto* Factory=Cast<AFactoryRuntime>(Owner);
@@ -1862,6 +1900,15 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
     PlanningVehicle=Car;
     PlanningStart=Tool.IsValid()?Tool->Body->GetComponentTransform():Arm->Home();
     const bool bStudy=FParse::Param(FCommandLine::Get(),TEXT("FactoryModuleStationTest"));
+    if(!Part.AutomaticPath.IsSet())
+    {
+        const bool CommissionSeat=!IsGlass(PartId) && bStudy && (CommissionFrontSeat() ||
+            FParse::Param(FCommandLine::Get(),TEXT("FactorySeatSurvey")));
+        Part.AutomaticPath=Factory->IsAutoPathPlanningEnabled() || CommissionSeat;
+        UE_LOG(LogTemp,Display,TEXT("CABIN_PATH_MODE part=%s mode=%s"),*PartId,
+            Part.AutomaticPath.GetValue()?TEXT("automatic"):TEXT("preset"));
+    }
+    const bool Automatic=Part.AutomaticPath.GetValue();
     FSeatSearch Search;
     auto FindContact=[&](const FVector& Direction,bool LowerFrame=false){
         Error.Reset();
@@ -1886,10 +1933,13 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
         Part.bUsedSeatRoute=false;
         const FString Legacy=SeatRouteFile(FPaths::ProjectContentDir()/TEXT("DigitalTwin/Routes"),Part.Id);
         const bool PlannedFront=Factory->bAssembleRearSeatAsRow && PartId==TEXT("module:Seat_Front_L");
-        bool Found=false;
-        if(PlannedFront)
+        bool Found=Part.Verified.IsValid() && !Part.Verified->SeatFile.IsEmpty() && RejectedSeatPads.IsEmpty() &&
+            ReadRoute(Part,Vehicle,Surface,Part.Verified->SeatFile,Search.PriorIngress,&Part.bUsedSeatRoute,PlannedFront);
+        bReusedPickup=Found && Part.bUsedSeatRoute;
+        if(Found)++Part.ReplayedLegs;
+        else if(PlannedFront)
         {
-            if(!CommissionFrontSeat() && RejectedSeatPads.IsEmpty())
+            if(!Automatic && RejectedSeatPads.IsEmpty())
             {
                 Found=ReadRoute(Part,Vehicle,Surface,P2FrontRoute(),Search.PriorIngress,&Part.bUsedSeatRoute,true);
                 // Older installations may only have the tipped-rack P2 program.
@@ -1898,7 +1948,7 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
                 if(!Found)
                     Found=ReadRoute(Part,Vehicle,Surface,Legacy,Search.PriorIngress,&Part.bUsedSeatRoute);
             }
-            if(!Found)
+            if(Automatic)
             {
                 FStoredSeatProgram Seed;
                 if(!LoadSeatProgram(Legacy,Part,Supply,PlanningVehicle,PlanningStart,Arm->GetActorTransform(),Seed))
@@ -1913,9 +1963,19 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
                 }
             }
         }
-        else Found=RejectedSeatPads.IsEmpty() && ReadRoute(Part,Vehicle,Surface,Legacy,Search.PriorIngress,&Part.bUsedSeatRoute);
-        bTimedSeatRoute=Factory->bAssembleRearSeatAsRow && TracksRigidSeat(PartId) && Found;
-        if(bTimedSeatRoute)UE_LOG(LogTemp,Display,TEXT("FACTORY_SEAT_TIMED_ROUTE %s loaded and empty paths validated"),*PartId);
+        else if(!Automatic)
+            Found=RejectedSeatPads.IsEmpty() && ReadRoute(Part,Vehicle,Surface,Legacy,Search.PriorIngress,&Part.bUsedSeatRoute);
+        else
+        {
+            FStoredSeatProgram Seed;
+            if(LoadSeatProgram(Legacy,Part,Supply,PlanningVehicle,PlanningStart,Arm->GetActorTransform(),Seed))
+                Search.PriorIngress=MoveTemp(Seed.Ingress);
+        }
+        if(!Automatic && !Found)
+        {
+            Error=PartId+TEXT(" · 저장 경로가 현재 랙·부품·로봇 조건을 통과하지 못함 · 자동 경로 탐색을 켜고 작업을 다시 시작하세요.");
+            return false;
+        }
         if(Part.bUsedSeatRoute)UE_LOG(LogTemp,Display,TEXT("FACTORY_SEAT_ROUTE_REUSED %s"),*Part.Id);
         const bool StudyCandidate=bStudy && FParse::Param(FCommandLine::Get(),TEXT("FactorySeatSurvey"));
         FString TrialName=TEXT("frame-grip-v2_")+FPaths::MakeValidFileName(Part.Id.RightChop(7));
@@ -1929,7 +1989,7 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
         if(FParse::Value(FCommandLine::Get(),TEXT("FactoryModuleTravelRatio="),ComparisonSpeed))
             TrialName+=FString::Printf(TEXT("_travel_%d"),FMath::RoundToInt(ComparisonSpeed*1000.));
         const FString Trial=FPaths::ProjectSavedDir()/TEXT("FactorySeatTrials")/(TrialName+TEXT(".trial"));
-        if(!Found && StudyCandidate && RejectedSeatPads.IsEmpty() && ReadRoute(Part,Vehicle,Surface,Trial,Search.PriorIngress))
+        if(!Found && Automatic && StudyCandidate && RejectedSeatPads.IsEmpty() && ReadRoute(Part,Vehicle,Surface,Trial,Search.PriorIngress))
         {
             Found=true;
             UE_LOG(LogTemp,Display,TEXT("SEAT_COMMISSIONING_REPLAY %s"),*Part.Id);
@@ -1961,6 +2021,8 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
                 *PartId,Scope,*FirstFailure,*Error);
             return false;
         }
+        bTimedSeatRoute=Factory->bAssembleRearSeatAsRow && TracksRigidSeat(PartId);
+        if(bTimedSeatRoute)UE_LOG(LogTemp,Display,TEXT("FACTORY_SEAT_TIMED_ROUTE %s loaded and empty paths validated"),*PartId);
         if(Search.CushionOffset.IsSet()){CushionOffsetInVehicle=Search.CushionOffset;CushionPitchDegrees=Search.Pitch;}
         if(SaveTrial)
         {
@@ -2039,6 +2101,14 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
         FMath::Max(Vehicle.Body->Bounds.GetBox().Max.Z,Part.Rigid->Body->Bounds.GetBox().Max.Z)+40.;
     AboveSupply = Translated(PickupStandoff,FVector::UpVector *
         FMath::Max(0.,TravelZ-PickupStandoff.GetLocation().Z));
+    const auto Out=Car.TransformVectorNoScale(ApproachInVehicle(PartId));
+    const auto Exit=ExitInVehicle.IsEmpty()?Translated(ToolInPart*Mounted,Out*(IsGlass(PartId)?35.:145.)):ExitInVehicle.Last()*Car;
+    if(!PlanCabinHome(*Arm.Get(),Tool.Get(),*Part.Rigid.Get(),Mounted,Exit,TravelZ,HomeWaypoints,Error,Part.Verified.Get(),bReusedHome))
+    {Error=PartId+TEXT(" · 장착 후 원위치 경로 간섭 · ")+Error;return false;}
+    if(bReusedHome)++Part.ReplayedLegs;
+    Part.Candidate.HomeInBase.Reset();
+    for(const auto& Pose:HomeWaypoints)Part.Candidate.HomeInBase.Add(Pose.GetRelativeTransform(Arm->GetActorTransform()));
+    HomeIndex=0;
     if (bReusingTool)
     {
         if (!Tool.IsValid() || !Axes.IsValid() || !Tool->HasFiniteState() ||
@@ -2050,7 +2120,7 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
         AboveSupply.AddToTranslation(FVector::UpVector*(CrossZ-AboveSupply.GetLocation().Z));
         ParkPose = Translated(Reference,FVector::UpVector*(CrossZ-Reference.GetLocation().Z));
         Next(EPhase::RaiseEmpty);
-        return true;
+        bSetupCompleted=true;return true;
     }
     // Initial condition for a freshly initialized shop: parked at the first rack.
     DriveBase=Arm->Home();
@@ -2131,7 +2201,7 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
     Axes->SetAngularVelocityDriveSLERP(true);
     Axes->SetAngularDriveParams(65000.*10000., 3000.*10000., 1000.*10000.);
     Next(EPhase::RaiseEmpty);
-    return true;
+    bSetupCompleted=true;return true;
 }
 
 void FFactoryModuleStation::Next(EPhase NewPhase)
@@ -2153,6 +2223,7 @@ void FFactoryModuleStation::Next(EPhase NewPhase)
 
 EFactoryModuleStep FFactoryModuleStation::Fail(const FString& Reason)
 {
+    if(Phase!=EPhase::Fault)FaultPhase=Phase;
     Error = Status.IsEmpty()?Reason:Status+TEXT(" · ")+Reason;
     Phase = EPhase::Fault;
     Hold();
@@ -2326,8 +2397,8 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     const bool Picking=Phase==EPhase::RackStandoff||Phase==EPhase::Approach||Phase==EPhase::Capture;
     if(!Vision.Chassis.Valid() && (!Picking||Vision.Pickup.Valid()))
     {
-        const bool Seen=Arm->WristCamera->Observe(Vehicle,Dock.TransformPosition(Vehicle.ShapeInVisual.GetLocation()),
-            CarrierEncoder,Arm->ItemId,Clock,Vision.Chassis);
+        const bool Seen=Arm->WristCamera->ObserveWithStation(Vehicle,Dock.TransformPosition(Vehicle.ShapeInVisual.GetLocation()),
+            CarrierEncoder,Arm->ItemId,Clock,Vision.Chassis,Dock);
         if(!Seen&&Phase>=EPhase::Entry)
         {
             Elapsed+=Dt;Status=TEXT("손목 카메라 차체 확인 · ")+Vision.Chassis.Reason;
@@ -2337,7 +2408,7 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     }
     if(!Vision.Pickup.Valid() && (Picking||Vision.Chassis.Valid()) && Phase<=EPhase::Capture)
     {
-        const bool Seen=Arm->WristCamera->Observe(*Part.Rigid.Get(),Part.FeedGoal,FTransform::Identity,Arm->ItemId,Clock,Vision.Pickup);
+        const bool Seen=Arm->WristCamera->ObserveWithStation(*Part.Rigid.Get(),Part.FeedGoal,FTransform::Identity,Arm->ItemId,Clock,Vision.Pickup,Dock);
         if(!Seen&&(Phase==EPhase::Approach||Phase==EPhase::Capture))
         {
             Elapsed+=Dt;Status=TEXT("손목 카메라 픽업 확인 · ")+Vision.Pickup.Reason;
@@ -2346,7 +2417,18 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
         }
     }
     FString Obstacle;
-    if(!Arm->LoadPathClear(MeasuredShoe,Tool.Get(),Obstacle))
+    const double WorldTime=Owner->GetWorld()->GetTimeSeconds();
+    const auto FreshHit=[&](const AFactoryPhysicsBody& B){return B.LastContactTimeSeconds>=0. && WorldTime-B.LastContactTimeSeconds<=.1;};
+    // Only eliminate nearly identical queries on previously completed open-air strokes.
+    // Keep close quarters, pickup, assembly and withdrawal fully sampled.
+    const bool OpenStroke=(Phase==EPhase::CrossAisle && bReusedPickup) || (Phase==EPhase::Park && bReusedHome) ||
+        (Phase==EPhase::Entry && IsGlass(PartId) && bReusedEntry);
+    const bool ReuseLink=Part.Verified.IsValid() && OpenStroke && LastLinkTime>=0. && Clock-LastLinkTime<1./30. &&
+        Vision.Chassis.Valid() && Close(MeasuredShoe,LastLinkCheck,.15,.08) && Close(MeasuredShoe,Reference,1.,.5) &&
+        !FreshHit(*Tool.Get()) && !FreshHit(*Part.Rigid.Get());
+    if(!ReuseLink){LastLinkCheck=MeasuredShoe;LastLinkTime=Clock;}
+    else ++Part.SkippedDuplicateChecks;
+    if(!ReuseLink && !Arm->LoadPathClear(MeasuredShoe,Tool.Get(),Obstacle))
         return Fail(FString::Printf(TEXT("로봇 링크 간섭 · %s · 경유점 %d · 손목 차체 좌표 cm %s"),
             *Obstacle,SeatWaypoint,*Vehicle.VisualPose().InverseTransformPosition(MeasuredShoe.GetLocation()).ToCompactString()));
     const auto ContactDetails = [&]()
@@ -2522,6 +2604,7 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     {
         if (DampingTime <= 0)
         {
+            Part.bInterrupted=true;Part.Verified.Reset();
             if (++DampingAttempts > 2 || Part.SpeedMps > 1.5) return Fail(TEXT("외란 복구 범위 초과"));
             Reference = Actual;
         }
@@ -2670,8 +2753,23 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
             break;
         case EPhase::Entry:
         {
-            const FTransform Entry = Glass ? Translated(Target,Out*65.)
-                : SeatTarget(0);
+            FTransform Entry = Glass ? Translated(Target,Out*65.) : SeatTarget(0);
+            if(Glass && Part.AutomaticPath.Get(false))
+            {
+                if(GlassTransferInVehicle.IsEmpty())
+                {
+                    const double Started=FPlatformTime::Seconds();
+                    FString Blocker;
+                    const int32 Before=Part.ReplayedLegs;
+                    const bool Found=PlanGlassTransfer(*Arm.Get(),*Tool.Get(),*Part.Rigid.Get(),Part.Measured,Entry,
+                        Target,ToolInPart,CameraVehicle,GlassTransferInVehicle,Blocker,Part.Verified.Get(),Part.ReplayedLegs);
+                    bReusedEntry=Part.ReplayedLegs>Before;
+                    Part.ContactPlanWallSeconds+=FPlatformTime::Seconds()-Started;
+                    if(!Found)return Fail(Part.Id+TEXT(" · 유리 이송 경로 탐색 실패 · ")+Blocker);
+                    Part.Candidate.GlassInVehicle=GlassTransferInVehicle;
+                }
+                Entry=GlassTransferInVehicle[GlassTransferIndex]*CameraVehicle;
+            }
             Goal = ToolInPart * (RearPiece?Translated(Entry,FVector(0,0,130)):Entry);
             break;
         }
@@ -2979,6 +3077,7 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
             const auto Reading=ProbeShoe(*Part.Rigid.Get(),Pad,false);
             UE_LOG(LogTemp,Display,TEXT("MODULE_GRIP_REPROBE %s contacts=%d sectors=%d gap_mm=%.2f"),
                 *PartId,Reading.Near,Reading.Quadrants,GoalDistance*10.);
+            Part.bInterrupted=true;Part.Verified.Reset();
             RejectedSeatPads.Add(GripInPart.GetLocation());
             bBackingAwayFromPad=true;
             Next(EPhase::RackStandoff);
@@ -2989,6 +3088,7 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
         // surface/fit checks. A remote blockage cannot create a connection.
         if (Phase==EPhase::Seat && bHasLeadIn && ContactRetries==0 && Part.ErrorMm<12. && Held)
         {
+            Part.bInterrupted=true;Part.Verified.Reset();
             ++ContactRetries;
             RetryStartPartInVehicle=Part.Rigid->VisualPose().GetRelativeTransform(Vehicle.VisualPose());
             const double BackoffCm=FVector::Distance(LeadInPartInVehicle.TransformPosition(PartCenter),
@@ -3385,8 +3485,24 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     {
         // Exit the aperture on the measured retreat first, then ascend in
         // place. Rail release requires an actually parked wrist on the last job.
-        ParkPose = Translated(Actual,FVector::UpVector *
-            FMath::Max(0.,AboveSupply.GetLocation().Z-Actual.GetLocation().Z));
+        if(HomeWaypoints.IsEmpty())return Fail(TEXT("계획된 빈팔 원위치 경로 누락"));
+        HomeIndex=0;ParkPose=HomeWaypoints[0];
+    }
+    if(Phase==EPhase::Park)
+    {
+        if(!Close(Actual,ParkPose,.55,.5) || !Stationary(*Tool.Get(),.5))return EFactoryModuleStep::Running;
+        if(HomeIndex+1<HomeWaypoints.Num())
+        {
+            ParkPose=HomeWaypoints[++HomeIndex];Next(EPhase::Park);return EFactoryModuleStep::Running;
+        }
+        Part.bHomeConfirmed=Close(Actual,Arm->Home(),.55,.5);
+        if(!Part.bHomeConfirmed)return Fail(TEXT("빈팔 원위치 측정 불일치"));
+    }
+    if(Phase==EPhase::Entry && GlassTransferIndex+1<GlassTransferInVehicle.Num())
+    {
+        ++GlassTransferIndex;
+        Next(EPhase::Entry);
+        return EFactoryModuleStep::Running;
     }
     if (!Glass && Phase==EPhase::Entry) SeatWaypoint=RearPiece?0:1;
     if (Phase==EPhase::Traverse && ((!Glass && SeatWaypoint+1<IngressCount) || (RearPane && SeatWaypoint+1<RearPaneApproach.Num())))

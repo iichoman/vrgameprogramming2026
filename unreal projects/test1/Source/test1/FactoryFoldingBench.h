@@ -31,6 +31,7 @@ public:
     EFactoryModuleStep Deploy(FFactoryChaosPart& Part,double Dt,FString& Status);
     bool IsLatched() const;
     void SampleGrip(bool Gripped);
+    void ReplaceUninstalledStock(){Pickups=0;bHeld=false;}
     void Record(FJsonObject& Report) const;
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 private:

@@ -83,8 +83,8 @@ void UFactoryChaosSimulation::WheelContact(AFactoryPhysicsBody& Body,AActor* Oth
     auto* Counterpart=Cast<AFactoryPhysicsBody>(Other);
     for(auto& J:Jobs)
     {
-        if(!J.AutoWheelPath.IsSet()||J.bComplete||!J.Robot.IsValid())continue;
-        auto* P=Parts.Find(J.Task.PartId);if(!P||!P->Rigid.IsValid())continue;
+        if(J.Task.PartType!=TEXT("wheel")||J.bComplete||!J.Robot.IsValid())continue;
+        auto* P=Parts.Find(J.Task.PartId);if(!P||!P->Rigid.IsValid()||!P->AutomaticPath.IsSet())continue;
         const auto& Robot=*J.Robot->ChaosPhysics;
         const int32 Link=Robot.Links.IndexOfByKey(&Body);
         const bool Wheel=P->Rigid.Get()==&Body;
@@ -110,8 +110,8 @@ bool UFactoryChaosSimulation::RecordWheelCase(FJsonObject& O) const
     if(Jobs.Num()!=1)return false;
     const auto& J=Jobs[0];const auto* P=Parts.Find(J.Task.PartId);
     if(!P||!P->Rigid.IsValid()||!J.Robot.IsValid())return false;
-    const bool Auto=J.AutoWheelPath.Get(false);
-    O.SetStringField(TEXT("planner"),!J.AutoWheelPath.IsSet()?TEXT("pending"):Auto?TEXT("reverse_assembly"):TEXT("preset"));
+    const bool Auto=P->AutomaticPath.Get(false);
+    O.SetStringField(TEXT("planner"),!P->AutomaticPath.IsSet()?TEXT("pending"):Auto?TEXT("reverse_assembly"):TEXT("preset"));
     O.SetBoolField(TEXT("assembly_planner_called"),J.PlanStartWall>=0.);
     O.SetStringField(TEXT("fixture"),bStockWheelFixture?TEXT("stock"):TEXT("shifted_with_jig"));
     O.SetStringField(TEXT("default_supply_centre_cm"),DefaultSupplyCentre.ToString());
@@ -151,9 +151,9 @@ bool UFactoryChaosSimulation::RecordWheelCase(FJsonObject& O) const
         FVector::Dist(DefaultSupplyCentre,ShiftedSupplyCentre)>1.;
     if(!Auto)
     {
-        const bool UsedPreset=bStockWheelFixture?J.Robot->TaughtRouteHits==FAssemblyPath::Count&&LegacyPlans==0:LegacyPlans>0;
-        return Mounted&&FixtureMatches&&UsedPreset&&J.AutoWheelPath.IsSet()&&J.PlanStartWall<0.&&!J.AssemblyPath
-            &&J.CommandedAssemblyLegs==0&&J.PathCache.IsEmpty()&&J.Robot->TaughtRouteHits+LegacyPlans>=FAssemblyPath::Count;
+        const bool UsedPreset=bStockWheelFixture?J.Robot->TaughtRouteHits==FAssemblyPath::Withdraw+1 && P->bHomeConfirmed:LegacyPlans>0;
+        return Mounted&&FixtureMatches&&UsedPreset&&P->AutomaticPath.IsSet()&&J.PlanStartWall<0.&&!J.AssemblyPath
+            &&J.CommandedAssemblyLegs==0&&J.PathCache.IsEmpty()&&J.Robot->TaughtRouteHits+LegacyPlans>=FAssemblyPath::Withdraw+1;
     }
     if(!J.AssemblyPath)return false;
     const auto& Path=*J.AssemblyPath;
@@ -163,10 +163,13 @@ bool UFactoryChaosSimulation::RecordWheelCase(FJsonObject& O) const
     O.SetNumberField(TEXT("physical_candidate_rank"),J.PathInput.CandidateRank+1);
     O.SetNumberField(TEXT("selected_grasp"),Path.Selected);O.SetStringField(TEXT("transfer_method"),Path.TransferMethod);
     O.SetStringField(TEXT("direct_blocker"),Path.DirectBlocker);
-    O.SetNumberField(TEXT("estimated_approach_through_retreat_s"),Path.EstimatedSeconds);
-    O.SetNumberField(TEXT("estimated_grip_through_retreat_motion_s"),Path.EstimatedFromGrip);
+    const double HomeSeconds=Path.Legs[FAssemblyPath::Home].Duration/FMath::Clamp(J.PathInput.ReturnRate,.1,1.);
+    O.SetNumberField(TEXT("estimated_approach_through_retreat_s"),Path.EstimatedSeconds-HomeSeconds);
+    O.SetNumberField(TEXT("estimated_grip_through_retreat_motion_s"),Path.EstimatedFromGrip-HomeSeconds);
+    O.SetNumberField(TEXT("estimated_approach_through_home_s"),Path.EstimatedSeconds);
+    O.SetNumberField(TEXT("estimated_home_motion_s"),HomeSeconds);
     TArray<TSharedPtr<FJsonValue>> Executed;
-    const TCHAR* Names[]={TEXT("approach"),TEXT("pickup"),TEXT("lift"),TEXT("transfer"),TEXT("align"),TEXT("insert"),TEXT("withdraw")};
+    const TCHAR* Names[]={TEXT("approach"),TEXT("pickup"),TEXT("lift"),TEXT("transfer"),TEXT("align"),TEXT("insert"),TEXT("withdraw"),TEXT("home")};
     for(int32 I=0;I<FAssemblyPath::Count;++I)
         if(J.CommandedAssemblyLegs&(1u<<I))Executed.Add(MakeShared<FJsonValueString>(Names[I]));
     O.SetArrayField(TEXT("commanded_planner_legs"),Executed);

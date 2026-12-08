@@ -39,7 +39,7 @@ struct TEST1_API FRobotMotionScene
         const FTransform* TCPInPart=nullptr,const FTransform* InstalledPart=nullptr);
     void AddJawEnvelope(const ARobotArm& Arm,bool Open);
     bool Clear(const ARobotArm& Arm,const TArray<double>& Q,FString& Reason) const;
-    void RefreshTransforms();
+    bool RefreshTransforms();
     bool IsGeometryReady() const;
     bool PrepareGeometry(bool Wait=false) const;
     struct FObstacle
@@ -49,6 +49,7 @@ struct TEST1_API FRobotMotionScene
         FBox Bounds;
     };
     TArray<FRobotMotionShape> Shapes;
+    TArray<FIntPoint> SelfPairs;
     TArray<FObstacle> Obstacles;
     TWeakObjectPtr<USceneComponent> Contact;
     FTransform ContactInTCP;

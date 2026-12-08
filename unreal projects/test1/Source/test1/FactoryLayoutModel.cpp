@@ -291,6 +291,11 @@ FString FFactoryLayout::ToJson() const
             Settings->SetNumberField(TEXT("GripN"),Item.Robot.GripN);
             Settings->SetNumberField(TEXT("VacuumPa"),Item.Robot.VacuumPa);
             Settings->SetBoolField(TEXT("sensors"),Item.Robot.SensorsConnected);
+            TArray<FString> FastParts=Item.Robot.FastParts.Array();
+            FastParts.Sort();
+            TArray<TSharedPtr<FJsonValue>> FastValues;
+            for(const FString& Part:FastParts)FastValues.Add(MakeShared<FJsonValueString>(Part));
+            Settings->SetArrayField(TEXT("fast_parts"),FastValues);
             if(Item.Robot.CabinPorts.IsSet())
             {
                 TArray<TSharedPtr<FJsonValue>> Ports;
@@ -362,6 +367,19 @@ bool FFactoryLayout::FromJson(const FString& Json, FFactoryLayout& Out, FString&
             const TSharedPtr<FJsonObject>* Settings=nullptr;
             if(!Object->TryGetObjectField(TEXT("robot_settings"),Settings)||!Settings||!Settings->IsValid())
             {Error=TEXT("로봇 설정 형식 오류");return false;}
+            if((*Settings)->HasField(TEXT("fast_parts")))
+            {
+                const TArray<TSharedPtr<FJsonValue>>* Values=nullptr;
+                if(!(*Settings)->TryGetArrayField(TEXT("fast_parts"),Values) || Values->Num()>128)
+                {Error=TEXT("로봇 고속 부품 목록 오류");return false;}
+                for(const auto& V:*Values)
+                {
+                    FString Part;
+                    if(!V.IsValid() || !V->TryGetString(Part) || Part.IsEmpty() || Part.Len()>128)
+                    {Error=TEXT("고속 부품 ID 오류");return false;}
+                    Item.Robot.FastParts.Add(Part);
+                }
+            }
             if((*Settings)->HasField(TEXT("cabin_ports")))
             {
                 const TArray<TSharedPtr<FJsonValue>>* Values=nullptr;

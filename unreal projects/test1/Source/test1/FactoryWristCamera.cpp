@@ -3,6 +3,9 @@
 #include "Components/BoxComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
 #include "UObject/ConstructorHelpers.h"
 
 // Commission a repeatable layout of individually identifiable surface landmarks in body
@@ -123,6 +126,43 @@ bool UFactoryWristCamera::Observe(AFactoryPhysicsBody& Target,const FVector& Nom
         Base.TransformPositionNoScale(WindowOffsetInWristCm);
     const FTransform Cam(Q,Pupil);
     SetWorldRotation(Q);
+    return Expose(Target,NominalAim,Encoder,Id,Clock,R,Cam);
+}
+
+// Eight calibrated virtual viewpoints around the fixed dock. Use at most one
+// auxiliary exposure per sampling interval. Occluded rays yield no measurement.
+bool UFactoryWristCamera::ObserveWithStation(AFactoryPhysicsBody& Target,const FVector& Aim,const FTransform& Encoder,
+    const FString& Robot,double Clock,FFactoryWristReading& R,const FTransform& Station)
+{
+    if(Observe(Target,Aim,Encoder,Robot,Clock,R))return true;
+    if(R.Attempts<2 || (R.LastStationAttempt>=0. && Clock-R.LastStationAttempt<.10))return false;
+    R.LastStationAttempt=Clock;
+    const int32 Index=R.NextView++ % 8;
+    const double Angle=Index*PI/4.;
+    const FVector Eye=Station.TransformPosition(FVector(340.*FMath::Cos(Angle),340.*FMath::Sin(Angle),240.));
+    FTransform Camera((Aim-Eye).Rotation(),Eye);
+    if(!bFoundStationCameras)
+    {
+        for(TActorIterator<ACameraActor> It(GetWorld());It;++It)StationCameras.Add(*It);
+        bFoundStationCameras=true;
+    }
+    const FName ViewTag(*FString::Printf(TEXT("FactoryDepthView%d"),Index));
+    double Nearest=FMath::Square(MaxRangeCm);
+    for(const auto& Placed:StationCameras)if(Placed.IsValid() && Placed->ActorHasTag(ViewTag))
+    {
+        const auto* Lens=Placed->GetCameraComponent();
+        const double Distance=FVector::DistSquared(Lens->GetComponentLocation(),Station.GetLocation());
+        if(Distance<Nearest){Nearest=Distance;Camera=Lens->GetComponentTransform();}
+    }
+    if(!Expose(Target,Aim,Encoder,Robot,Clock,R,Camera))return false;
+    R.StationView=Index;
+    return true;
+}
+
+bool UFactoryWristCamera::Expose(AFactoryPhysicsBody& Target,const FVector& NominalAim,const FTransform& Encoder,
+    const FString& Id,double Clock,FFactoryWristReading& R,const FTransform& Cam)
+{
+    const FQuat Q=Cam.GetRotation();
     R.AttemptAt=Clock;++R.Attempts;R.CameraId=Id;R.CameraWorld=Cam;R.Visible=0;
     if(FVector::DotProduct(Q.GetAxisX(),(NominalAim-Cam.GetLocation()).GetSafeNormal())<FMath::Cos(FMath::DegreesToRadians(16.)))
     {

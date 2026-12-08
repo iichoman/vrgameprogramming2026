@@ -5,7 +5,7 @@ bool ARobotArm::QueueTCPMotion(const FTransform& World,bool bLinear)
     if(!bInitialized||!World.IsValid()||!World.GetScale3D().Equals(FVector::OneVector,1.e-6))
     {LastStatus=TEXT("유효하지 않은 TCP 이동 요청");return false;}
     FTransform From=GetTCPWorld();
-    bFollowingTaughtRoute=false;
+    bFollowingTaughtRoute=false;bVerifiedTransit=false;CheckedCommand.Reset();CheckedActual.Reset();
     if(ChaosPhysics&&ChaosPhysics->Active())
     {
         TArray<double> Velocity;ChaosPhysics->ReadState(Angles,Velocity);
@@ -101,6 +101,34 @@ bool ARobotArm::CommandAssemblyTrajectory(const FRobotMotionTrajectory& Leg,cons
     R.Phase=FRobotMotionRequest::EPhase::Check;
     return true;
 }
+bool ARobotArm::TryKnownMotion(const FRobotMotionTrajectory& Motion,const FTransform& Goal,bool Rehearsed,bool ExactJointGoal)
+{
+    if(Motion.bLinear || Motion.Samples.Num()<2 || !Motion.GoalTCP.Equals(Goal,.02) || !FMath::IsFinite(Motion.Duration) || Motion.Duration<=0.)return false;
+    TArray<double> Actual=Angles,V;
+    if(ChaosPhysics && ChaosPhysics->Active())ChaosPhysics->ReadState(Actual,V);
+    if(Actual.Num()!=6 || Motion.Samples[0].Num()!=6)return false;
+    for(int32 J=0;J<6;++J)
+        if(FMath::Abs(Motion.Samples[0][J]-Actual[J])>FMath::DegreesToRadians(Rehearsed?.25:3.))return false;
+    if(!QueueTCPMotion(Goal,false))return false;
+    auto& R=*PendingMotion;
+    R.bAssemblyPath=true;R.bTriedTaughtRoute=true;R.bVerifiedReplay=Rehearsed;
+    if(ExactJointGoal){R.bJointOnly=true;R.bPreferStraight=false;R.Goals={Motion.Samples.Last()};}
+    R.AssemblyDuration=Motion.Duration;R.Trial=Motion;R.Trial.bAssemblyPath=true;
+    R.Trial.Samples[0]=R.Start;R.Trial.StartTCP=R.From;R.Phase=FRobotMotionRequest::EPhase::Check;
+    return true;
+}
+
+bool ARobotArm::AtFactoryHome() const
+{
+    if(!IsAtJointTarget(.5) || InitialAnglesDegrees.Num()!=6 || !ChaosPhysics || !ChaosPhysics->Active())return false;
+    TArray<double> Q,V;
+    ChaosPhysics->ReadState(Q,V);
+    if(Q.Num()!=6 || V.Num()!=6)return false;
+    for(int32 I=0;I<6;++I)
+        if(FMath::Abs(FMath::RadiansToDegrees(Q[I])-InitialAnglesDegrees[I])>.5 || FMath::Abs(FMath::RadiansToDegrees(V[I]))>.3)return false;
+    return true;
+}
+
 bool ARobotArm::PlanJointMove(const TArray<double>& Goal)
 {
     FTransform TCP;
@@ -124,6 +152,7 @@ bool ARobotArm::AdvanceMotionPlanning()
     auto& R=*PendingMotion;
     auto Install=[&]()
     {
+        bVerifiedTransit=R.bVerifiedReplay;
         ActiveTrajectory=MoveTemp(R.Trial);
         if(R.MeasuredGoal.IsSet())
         {
@@ -168,7 +197,16 @@ bool ARobotArm::AdvanceMotionPlanning()
             FRobotMotionPlanner::ClosestEquivalent(Definitions[J],Near[J],Q[J]);
         }
     };
-    auto NextCandidate=[&](){UE_LOG(LogTemp,Verbose,TEXT("MOTION_CANDIDATE %s route=%d sample=%d/%d %s"),*GetName(),R.Route,R.Sample,R.Steps,*R.Failure);R.Trial=FRobotMotionTrajectory();R.Phase=FRobotMotionRequest::EPhase::Build;};
+    auto NextCandidate=[&](){
+        if(R.bVerifiedReplay || (R.bAssemblyPath && R.bJointOnly))
+        {
+            // Changed obstacle: discard the repeated leg and solve from the live start.
+            R.bVerifiedReplay=false;R.bAssemblyPath=false;R.bTriedTaughtRoute=true;
+            R.AssemblyDuration=0.;R.Route=-1;R.SeedIndex=0;R.GoalIndex=0;
+            if(!R.bJointOnly)R.Goals.Reset();
+            R.Trial=FRobotMotionTrajectory();R.Phase=R.bJointOnly?FRobotMotionRequest::EPhase::Build:FRobotMotionRequest::EPhase::Seeds;return;
+        }
+        UE_LOG(LogTemp,Verbose,TEXT("MOTION_CANDIDATE %s route=%d sample=%d/%d %s"),*GetName(),R.Route,R.Sample,R.Steps,*R.Failure);R.Trial=FRobotMotionTrajectory();R.Phase=FRobotMotionRequest::EPhase::Build;};
     auto StartPreview=[&]()
     {
         R.PreviewState=Controllers;R.PreviewTime=0;
@@ -278,6 +316,13 @@ bool ARobotArm::AdvanceMotionPlanning()
                 // peak TCP speed. Slower physical motion, unchanged tolerances.
                 if(R.bLinear&&ChaosPhysics&&ChaosPhysics->Active())
                     R.Trial.Duration=FMath::Max(R.Trial.Duration,1.875*FVector::Distance(R.From.GetLocation(),R.Goal.GetLocation())/R.LinearPeakSpeedCmPerSecond);
+                if(R.bVerifiedReplay)
+                {
+                    // All edges have cleared the current CAD scene. Keep the proven
+                    // duration; only the duplicate offline PID rehearsal is skipped.
+                    R.Trial.Duration=FMath::Max(R.Trial.Duration,R.AssemblyDuration);
+                    Install();PendingMotion.Reset();LastStatus=TEXT("왕복 검증 구간 재사용");return true;
+                }
                 R.NominalDuration=FMath::Max(R.Trial.Duration,R.AssemblyDuration);R.Scale=0;StartPreview();continue;
             }
             const auto& A=R.Trial.Samples[R.Edge];const auto& B=R.Trial.Samples[R.Edge+1];

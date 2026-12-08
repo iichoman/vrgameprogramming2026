@@ -57,6 +57,9 @@ struct FFactoryModuleStation
     // Drop only the completed job. The mounted part belongs to the product,
     // while the same physical wrist and world drive continue to the next rack.
     void FinishJob();
+    bool SaveCycleSeatRoute(const FFactoryChaosPart& Part,const FString& File) const;
+    bool CanResumeCheckpoint(FString& Why) const;
+    bool ResumeCheckpoint(bool Replacement,FString& Why);
     bool SaveVerifiedRoute(const FFactoryChaosPart& Part) const;
     static bool ProbeIngressWaypoint(AActor* Owner,const AFactoryPhysicsBody& Vehicle,const FFactoryChaosPart& Part,
         int32 Waypoint,const FString& Offsets,FJsonObject& Report,FString& Error);
@@ -87,6 +90,14 @@ private:
     TArray<FVector> RejectedSeatPads;
     TArray<FTransform> ExitInVehicle;
     TArray<FTransform> IngressInVehicle;
+    TArray<FTransform> GlassTransferInVehicle;
+    int32 GlassTransferIndex=0,HomeIndex=0;
+    bool bSetupCompleted=false;
+    TArray<FTransform> HomeWaypoints;
+    bool bReusedPickup=false,bReusedEntry=false,bReusedHome=false;
+    TOptional<EPhase> FaultPhase;
+    FTransform LastLinkCheck=FTransform::Identity;
+    double LastLinkTime=-1.;
     TOptional<FVector> CushionOffsetInVehicle;
     double CushionPitchDegrees=0.;
     TArray<double> TransitGapsCm;

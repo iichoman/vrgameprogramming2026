@@ -27,6 +27,7 @@ public:
     UPROPERTY(EditAnywhere,Category="Chaos|Servo") double PositionGain=400;
     UPROPERTY(EditAnywhere,Category="Chaos|Servo") double VelocityGain=40;
     UPROPERTY(EditAnywhere,Category="Chaos|Servo") double IntegralGain=400;
+    bool IsCalibratedPair(int32 A,int32 B) const {return CalibratedPairs.Contains(FMath::Min(A,B)*6+FMath::Max(A,B));}
     UPROPERTY(Transient) TArray<TObjectPtr<AFactoryPhysicsBody>> Links;
     UPROPERTY(Transient) TObjectPtr<AFactoryPhysicsBody> Base;
     virtual void TickComponent(float Dt,ELevelTick Type,FActorComponentTickFunction* ThisTick) override;
@@ -34,6 +35,7 @@ public:
 private:
     TWeakObjectPtr<ARobotArm> Arm;
     UPROPERTY(Transient) TArray<TObjectPtr<UPhysicsConstraintComponent>> Joints;
+    TSet<int32> CalibratedPairs;
     TArray<double> Reference, Feed, Integral;
     bool bActive=false;
     TWeakObjectPtr<class UPrimitiveComponent> Payload;

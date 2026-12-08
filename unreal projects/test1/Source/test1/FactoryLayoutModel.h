@@ -17,6 +17,7 @@ struct FFactoryRobotSettings
     double VacuumPa=60000.0;
     // Unset imports the stock cabin recipe. An explicit empty list is unassigned.
     TOptional<TArray<FString>> CabinPorts;
+    TSet<FString> FastParts; // Per robot and source part. Empty in older layouts.
     bool SensorsConnected=true;
 };
 

@@ -54,6 +54,9 @@ public:
     UPROPERTY(VisibleAnywhere, Category="Robot|Chaos") TObjectPtr<URobotChaosPhysics> ChaosPhysics;
     FString FactoryRouteId;
     double FactorySpeedFraction=1.;
+    bool TryKnownMotion(const FRobotMotionTrajectory& Motion,const FTransform& Goal,bool Rehearsed,bool ExactJointGoal=false);
+    bool AtFactoryHome() const;
+    const FRobotMotionTrajectory& CurrentMotion() const {return ActiveTrajectory;}
     bool bFollowingTaughtRoute=false;
     int32 TaughtRouteHits=0, PlannedRouteCount=0;
     bool PrepareChaos();
@@ -132,6 +135,13 @@ private:
 	TArray<double> MotionDurations;
 	int32 MotionIndex=0;
 	double SceneAge=0;
+    bool bVerifiedTransit=false;
+    double SinceGeometry=0.;
+    TArray<double> CheckedCommand,CheckedActual;
+    int32 DuplicateChecksSkipped=0;
+public:
+    int32 SkippedTransitChecks() const {return DuplicateChecksSkipped;}
+private:
 	TSharedPtr<FRobotMotionRequest> PendingMotion;
 	FRobotMotionTrajectory ActiveTrajectory;
 	bool QueueTCPMotion(const FTransform& World,bool bLinear);

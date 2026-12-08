@@ -13,7 +13,7 @@ URobotChaosPhysics::URobotChaosPhysics()
 {PrimaryComponentTick.bCanEverTick=true;PrimaryComponentTick.TickGroup=TG_PrePhysics;}
 void URobotChaosPhysics::Clear()
 {
-    bActive=false;Payload.Reset();PayloadMassKg=0;
+    bActive=false;Payload.Reset();PayloadMassKg=0;CalibratedPairs.Reset();
     for(auto J:Joints)if(IsValid(J)){J->BreakConstraint();J->DestroyComponent();}Joints.Reset();
     for(auto B:Links)if(IsValid(B))B->Destroy();Links.Reset();
     if(IsValid(Base))Base->Destroy();Base=nullptr;
@@ -106,6 +106,7 @@ bool URobotChaosPhysics::Build(ARobotArm* Robot,const TArray<TObjectPtr<USceneCo
         const auto* BodyA=Links[A]->Body.Get();
         if(!BodyA->BodyInstance.OverlapTestForBody(BodyA->GetComponentLocation(),BodyA->GetComponentQuat(),
             &Links[B]->Body->BodyInstance))continue;
+        CalibratedPairs.Add(A*6+B);
         auto* J=AFactoryPhysicsBody::Connect(Robot,Links[A]->Body,Links[B]->Body,FTransform::Identity);
         J->SetLinearXLimit(LCM_Free,0);J->SetLinearYLimit(LCM_Free,0);J->SetLinearZLimit(LCM_Free,0);
         J->SetAngularTwistLimit(ACM_Free,0);J->SetAngularSwing1Limit(ACM_Free,0);J->SetAngularSwing2Limit(ACM_Free,0);Joints.Add(J);

@@ -172,6 +172,28 @@ void AFactoryPhysicsBody::SyncVisual()
 }
 void AFactoryPhysicsBody::EnableDynamics(bool Enable)
 {Body->SetSimulatePhysics(Enable);if(Enable){Body->WakeAllRigidBodies();Body->SetEnableGravity(true);}}
+AFactoryPhysicsBody* AFactoryPhysicsBody::MakeReplacement(const FTransform& Inlet)
+{
+    auto* Geometry=Body->GetBodySetup();
+    if(!Geometry || !Visual.IsValid())return nullptr;
+    FActorSpawnParameters Spawn;Spawn.Owner=GetOwner();Spawn.ObjectFlags|=RF_Transient;
+    Spawn.SpawnCollisionHandlingOverride=ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    auto* Next=GetWorld()->SpawnActor<AFactoryPhysicsBody>(Spawn);
+    if(!Next)return nullptr;
+    Next->PartId=PartId;Next->ShapeInVisual=ShapeInVisual;
+    Next->ConfigureBox(ShapeInVisual*Inlet,Body->GetUnscaledBoxExtent(),MassKg,false);
+    CastChecked<UFactoryCollisionShape>(Next->Body)->UseCookedProductShape(Geometry);
+    Next->Body->SetUseCCD(Body->BodyInstance.bUseCCD);
+    Next->Body->SetMassOverrideInKg(NAME_None,MassKg,true);Next->EnableDynamics(true);
+    return Next;
+}
+void AFactoryPhysicsBody::TransferVisualTo(AFactoryPhysicsBody& Replacement)
+{
+    Replacement.OriginalCollision=MoveTemp(OriginalCollision);
+    Replacement.Visual=Visual;Visual.Reset();
+    Replacement.SyncVisual();
+}
+
 void AFactoryPhysicsBody::ResetPose(const FTransform& Pose)
 {
     Body->SetWorldTransform(ShapeInVisual*Pose,false,nullptr,ETeleportType::TeleportPhysics);

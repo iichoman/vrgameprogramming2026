@@ -6,6 +6,7 @@
 #include "FactoryEditHistory.h"
 #include "FactoryInspection.h"
 #include "FactoryRobotCalibration.h"
+#include "FactoryCycleProgram.h"
 #include "FactoryRuntime.generated.h"
 class UFactoryChaosSimulation;
 class AFactoryEquipment;
@@ -130,8 +131,8 @@ public:
     int32 PendingVehicles=0,ExitedVehicles=0;
     TArray<FString> RecentOutfeeds;
     bool SupplyEnabled=false;
-    bool IsWheelPathPlanningEnabled() const { return bAutoPlanWheelPaths; }
-    void SetWheelPathPlanningEnabled(bool Enabled) { bAutoPlanWheelPaths=Enabled; bNeedsPanel=true; }
+    bool IsAutoPathPlanningEnabled() const { return bAutoPlanAssemblyPaths; }
+    void SetAutoPathPlanningEnabled(bool Enabled) { bAutoPlanAssemblyPaths=Enabled; bNeedsPanel=true; }
     void RequestVehicle(int32 Count=1);
     void StartTwoVehicleBatch();
     void TickSupply(double Dt);
@@ -221,7 +222,8 @@ public:
 
 
 private:
-    bool bAutoPlanWheelPaths=false;
+    bool bAutoPlanAssemblyPaths=false;
+    TMap<FString,TSharedPtr<const FFactoryCycleProgram>> VerifiedCycles;
     friend class UFactoryWheelProcessRunner;
     friend class UFactoryAssemblyProcessRunner;
     UPROPERTY() TObjectPtr<UFactoryAssemblyProcessRunner> AssemblyProcess;

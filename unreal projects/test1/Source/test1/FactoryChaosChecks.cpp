@@ -27,7 +27,7 @@ bool UFactoryChaosSimulation::TickCycleCheck()
         if(!SingleWheelCase.IsEmpty())
         {
             bStockWheelFixture=FParse::Param(FCommandLine::Get(),TEXT("FactoryStockWheelSupply"));
-            R->SetWheelPathPlanningEnabled(!FParse::Param(FCommandLine::Get(),TEXT("FactoryPresetWheelPaths")));
+            R->SetAutoPathPlanningEnabled(!FParse::Param(FCommandLine::Get(),TEXT("FactoryPresetWheelPaths")));
         }
         double Rate=1.;
         if(FParse::Value(FCommandLine::Get(),TEXT("FactoryWheelSpeed="),Rate))
@@ -57,7 +57,7 @@ bool UFactoryChaosSimulation::TickCycleCheck()
     const bool SwitchAfterGrip=!SingleWheelCase.IsEmpty()&&FParse::Param(FCommandLine::Get(),TEXT("FactorySwitchWheelModeAfterGrip"));
     if(SwitchAfterGrip&&Jobs.Num()==1&&Jobs[0].Stage==2&&!TestValues.Contains(TEXT("mode_switched")))
     {
-        R->SetWheelPathPlanningEnabled(!R->IsWheelPathPlanningEnabled());
+        R->SetAutoPathPlanningEnabled(!R->IsAutoPathPlanningEnabled());
         TestValues.Add(TEXT("mode_switched"),1.);
     }
     const bool WheelsOnly=FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosWheelsOnly"));
@@ -183,8 +183,8 @@ bool UFactoryChaosSimulation::TickCycleCheck()
             const bool ExpectedAuto=!FParse::Param(FCommandLine::Get(),TEXT("FactoryPresetWheelPaths"));
             const bool Switched=TestValues.Contains(TEXT("mode_switched"));
             Evidence->SetBoolField(TEXT("switched_after_grip"),Switched);
-            OK=OK&&Verified&&Jobs.Num()==1&&Jobs[0].AutoWheelPath.IsSet()&&Jobs[0].AutoWheelPath.GetValue()==ExpectedAuto
-                &&(!SwitchAfterGrip||(Switched&&R->IsWheelPathPlanningEnabled()!=ExpectedAuto));
+            OK=OK&&Verified&&Jobs.Num()==1&&Parts.FindChecked(Jobs[0].Task.PartId).AutomaticPath.IsSet()&&Parts.FindChecked(Jobs[0].Task.PartId).AutomaticPath.GetValue()==ExpectedAuto
+                &&(!SwitchAfterGrip||(Switched&&R->IsAutoPathPlanningEnabled()!=ExpectedAuto));
             Report->SetObjectField(TEXT("assembly"),Evidence);
             Report->SetBoolField(TEXT("success"),OK);Report->SetStringField(TEXT("test_case"),SingleWheelCase);
         }

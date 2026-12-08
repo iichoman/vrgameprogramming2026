@@ -588,6 +588,7 @@ void AFactoryRuntime::StartTwoVehicleBatch()
 }
 void AFactoryRuntime::TickSupply(double Dt)
 {
+    if(FixedProduction() && (RunState==EFactoryRunState::Fault||RunState==EFactoryRunState::Stopped))return;
     // Timestamp admissions and exits on the same physics clock as each carrier.
     SupplyClock+=bAssembleRearSeatAsRow?FMath::Min(Dt,double(UPhysicsSettings::Get()->MaxPhysicsDeltaTime)):Dt;
     if(!SupplyEnabled)return;
@@ -609,7 +610,7 @@ void AFactoryRuntime::TickSupply(double Dt)
     if(PendingVehicles>0)--PendingVehicles;bNeedsPanel=true;
 }
 bool AFactoryRuntime::StartCycle(){Inspection().StartError.Empty();const bool OK=bUseAssemblyIntegration?AssemblyProcess->Start():(WheelProcess&&WheelProcess->Start());if(!OK)Inspection().StartError=Status;return OK;}
-void AFactoryRuntime::StopCycle(){SupplyEnabled=false;PendingVehicles=0;if(bUseAssemblyIntegration)AssemblyProcess->Stop();else if(WheelProcess)WheelProcess->Stop();}
+void AFactoryRuntime::StopCycle(){if(!FixedProduction()){SupplyEnabled=false;PendingVehicles=0;}if(bUseAssemblyIntegration)AssemblyProcess->Stop();else if(WheelProcess)WheelProcess->Stop();}
 bool AFactoryRuntime::SkipToNextProcess()
 {
     return bUseAssemblyIntegration&&AssemblyProcess&&AssemblyProcess->SkipToNextProcess();

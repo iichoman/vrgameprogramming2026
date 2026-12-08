@@ -151,10 +151,10 @@ void AFactoryRuntime::CreatePanel()
     TSharedRef<SVerticalBox> Rows=SNew(SVerticalBox);
     auto Label=[&](const FString& Value,bool Heading=false){Rows->AddSlot().AutoHeight().Padding(0,Heading?9:4)[SNew(STextBlock).Font(Heading?HeadingFont:Font).ColorAndOpacity(Heading?Blue:Text).Text(FText::FromString(Value)).AutoWrapText(true)];};
     auto Dynamic=[&](TFunction<FString()> Get){Rows->AddSlot().AutoHeight().Padding(0,5)[SNew(STextBlock).Font(Font).ColorAndOpacity(Text).AutoWrapText(true).Text_Lambda([Get](){return FText::FromString(Get());})];};
-    auto Number=[&](const FString& Caption,TFunction<double()> Get,TFunction<void(double)> Set,double Min,double Max)
+    auto Number=[&](const FString& Caption,TFunction<double()> Get,TFunction<void(double)> Set,double Min,double Max,bool RobotSetting=false)
     {Rows->AddSlot().AutoHeight().Padding(0,4)[SNew(SHorizontalBox)+SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)[SNew(STextBlock).Font(Font).Text(FText::FromString(Caption))]
-        +SHorizontalBox::Slot().FillWidth(1)[SNew(SNumericEntryBox<double>).Font(Font).IsEnabled(Editing).AllowSpin(false).MinValue(Min).MaxValue(Max).MaxFractionalDigits(3)
-            .Value_Lambda([Get]()->TOptional<double>{return Get();}).OnValueCommitted_Lambda([this,Generation,Get,Set](double V,ETextCommit::Type Commit){if(Generation==PanelGeneration&&CanEdit()&&Commit!=ETextCommit::OnCleared&&!FMath::IsNearlyEqual(V,Get(),.00001))Set(V);})]];};
+        +SHorizontalBox::Slot().FillWidth(1)[SNew(SNumericEntryBox<double>).Font(Font).IsEnabled_Lambda([this,RobotSetting](){return CanEdit() || (RobotSetting && FixedProduction() && ChaosSimulation->CanRecover());}).AllowSpin(false).MinValue(Min).MaxValue(Max).MaxFractionalDigits(3)
+            .Value_Lambda([Get]()->TOptional<double>{return Get();}).OnValueCommitted_Lambda([this,Generation,Get,Set,RobotSetting](double V,ETextCommit::Type Commit){if(Generation==PanelGeneration&&(CanEdit() || (RobotSetting && FixedProduction() && ChaosSimulation->CanRecover()))&&Commit!=ETextCommit::OnCleared&&!FMath::IsNearlyEqual(V,Get(),.00001))Set(V);})]];};
     auto Pair=[&](TSharedRef<SWidget> A,TSharedRef<SWidget> B){Rows->AddSlot().AutoHeight().Padding(0,4)[SNew(SHorizontalBox)+SHorizontalBox::Slot().FillWidth(1).Padding(0,0,3,0)[A]+SHorizontalBox::Slot().FillWidth(1).Padding(3,0,0,0)[B]];};
 
     // Top-level actions stay visible; property controls appear only for the active context.
@@ -226,14 +226,39 @@ void AFactoryRuntime::CreatePanel()
                 }
                 if(FixedProduction()&&Item->Kind==EFactoryItemKind::ArticulatedRobot)
                 {
+                    Label(TEXT("부품별 고속 모드"),true);
+                    TArray<FString> Sources;
+                    if(Item->TypeId==TEXT("glazing_robot") || Item->TypeId==TEXT("seat_robot"))
+                        Sources=Item->Robot.CabinPorts.IsSet()?Item->Robot.CabinPorts.GetValue():
+                            FFactoryModuleStation::DefaultPorts(Item->TypeId==TEXT("glazing_robot"),bAssembleRearSeatAsRow);
+                    else for(const auto& T:Layout.Tasks)if(T.RobotId==Id)Sources.AddUnique(T.PartId.IsEmpty()?TEXT("part_")+T.Id:T.PartId);
+                    for(const FString& Source:Sources)
+                    {
+                        const bool Fast=Item->Robot.FastParts.Contains(Source);
+                        Rows->AddSlot().AutoHeight().Padding(0,2)[Button(ObjectName(Source)+(Fast?TEXT(" · 고속 켜짐"):TEXT(" · 고속 꺼짐")),
+                            [this,Id,Source](){
+                                if(auto* I=Layout.Find(Id))
+                                {
+                                    if(CanEdit())BeginEdit();
+                                    if(!I->Robot.FastParts.Remove(Source))I->Robot.FastParts.Add(Source);
+                                    if(CanEdit())FinishDiscreteEdit();else RefreshDirty();
+                                    bNeedsPanel=true;
+                                }
+                            })];
+                    }
+                    Label(TEXT("왕복 기록이 있으면 다음 부품부터 재사용합니다. 기록은 에디터를 다시 열어도 유지됩니다."));
                     Label(TEXT("로봇 설정"),true);
                     auto Setting=[&](const TCHAR* Text,double FFactoryRobotSettings::*Member,double Min,double Max)
                     {
                         Number(Text,[this,Id,Member](){const auto* I=Layout.Find(Id);return I?(I->Robot.*Member):0.;},
                             [this,Id,Member,Min,Max](double Value){
-                                if(auto* I=Layout.Find(Id);I&&CanEdit()&&FMath::IsFinite(Value))
-                                {BeginEdit();I->Robot.*Member=FMath::Clamp(Value,Min,Max);FinishDiscreteEdit();}
-                            },Min,Max);
+                                if(auto* I=Layout.Find(Id);I && (CanEdit() || ChaosSimulation->CanRecover()) && FMath::IsFinite(Value))
+                                {
+                                    if(CanEdit())BeginEdit();
+                                    I->Robot.*Member=FMath::Clamp(Value,Min,Max);
+                                    if(CanEdit())FinishDiscreteEdit();else RefreshDirty();
+                                }
+                            },Min,Max,true);
                     };
                     Setting(TEXT("운반 속도 비율"),&FFactoryRobotSettings::Travel,0.1,1.0);
                     Setting(TEXT("접근 속도 비율"),&FFactoryRobotSettings::Approach,0.1,1.0);
@@ -248,7 +273,9 @@ void AFactoryRuntime::CreatePanel()
                         Setting(TEXT("그리퍼 법선 파지력 (N)"),&FFactoryRobotSettings::GripN,0.,10000.);
                     }
                     Rows->AddSlot().AutoHeight()[Button(Item->Robot.SensorsConnected?TEXT("센서 연결됨 · 분리"):TEXT("센서 분리됨 · 연결"),
-                        [this,Id](){if(auto* I=Layout.Find(Id)){BeginEdit();I->Robot.SensorsConnected=!I->Robot.SensorsConnected;FinishDiscreteEdit();bNeedsPanel=true;}},Editing)];
+                        [this,Id](){if(auto* I=Layout.Find(Id)){if(CanEdit())BeginEdit();I->Robot.SensorsConnected=!I->Robot.SensorsConnected;
+                            if(CanEdit())FinishDiscreteEdit();else RefreshDirty();bNeedsPanel=true;}},
+                        TAttribute<bool>::CreateLambda([this](){return CanEdit()||ChaosSimulation->CanRecover();}))];
                     if(Item->TypeId==TEXT("seat_robot")||Item->TypeId==TEXT("glazing_robot"))
                     {
                         const auto Required=FFactoryModuleStation::DefaultPorts(Item->TypeId==TEXT("glazing_robot"),bAssembleRearSeatAsRow);
@@ -304,7 +331,7 @@ void AFactoryRuntime::CreatePanel()
             const FString Id=Item.Id;
             Rows->AddSlot().AutoHeight().Padding(0,3)[Button(ObjectName(Id),[this,Id](){SelectObject(Id);FocusSelected();})];
         }
-        if(!CanEdit())Label(TEXT("현재 설정을 조회할 수 있습니다. 값 변경은 편집 복귀 후 가능합니다."));
+        if(!CanEdit())Label(FixedProduction() && ChaosSimulation->CanRecover()?TEXT("정지 중에는 담당 로봇의 공정 설정을 수정할 수 있습니다."):TEXT("생산 운전 중 · 고속 설정은 다음 부품에 적용됩니다."));
         Pair(Button(TEXT("로봇 설정 저장"),[this](){SaveLayout(TEXT("A"));},Editing),
             Button(TEXT("설정 불러오기"),[this](){LoadLayout(TEXT("A"));},Editing));
     }
@@ -479,10 +506,23 @@ void AFactoryRuntime::CreatePanel()
             FString Lines=FString::Join(RecentOutfeeds,TEXT("\n"));
             if(CompletionInterval>=0.)Lines+=FString::Printf(TEXT("\n반출 간격 %.1f초"),CompletionInterval);
             return FText::FromString(Lines);})];
-        auto WheelPlanning=Button(IsWheelPathPlanningEnabled()?TEXT("휠 자동 경로 계산 · 켜짐"):TEXT("휠 자동 경로 계산 · 꺼짐"),
-            [this](){SetWheelPathPlanningEnabled(!IsWheelPathPlanningEnabled());});
-        WheelPlanning->SetToolTipText(FText::FromString(TEXT("다음 휠부터 적용합니다. 켜면 파지부터 퇴피까지 계획하고, 끄면 저장 경로를 우선 사용합니다.")));
-        Chip->AddSlot().AutoHeight().Padding(0,5,0,0)[WheelPlanning];
+        if(ChaosSimulation->CanRecover())
+        {
+            Chip->AddSlot().AutoHeight().Padding(0,4)[SNew(STextBlock).Font(Font).AutoWrapText(true).ColorAndOpacity(Orange)
+                .Text_Lambda([this](){return FText::FromString(ChaosSimulation->RecoveryTargetText());})];
+            if(Inspection().InteractionIssue.IsSet() && !Inspection().InteractionIssue->RobotId.IsEmpty())
+            {
+                const FString RobotId=Inspection().InteractionIssue->RobotId;
+                Chip->AddSlot().AutoHeight()[Button(TEXT("담당 로봇 설정 · ")+ObjectName(RobotId),[this,RobotId](){SelectObject(RobotId);})];
+            }
+            Chip->AddSlot().AutoHeight()[Button(TEXT("작업 재개 · 설정 반영"),[this](){ChaosSimulation->ResumeProduction();})];
+            Chip->AddSlot().AutoHeight()[Button(TEXT("이 부품 교체·재공급 후 재개"),[this](){ChaosSimulation->ResumeProduction(true);},
+                TAttribute<bool>::CreateLambda([this](){return ChaosSimulation->CanReplaceFaultPart();}))];
+        }
+        auto PathPlanning=Button(IsAutoPathPlanningEnabled()?TEXT("조립 자동 경로 탐색 · 켜짐"):TEXT("조립 자동 경로 탐색 · 꺼짐"),
+            [this](){SetAutoPathPlanningEnabled(!IsAutoPathPlanningEnabled());});
+        PathPlanning->SetToolTipText(FText::FromString(TEXT("휠·도어·시트·유리의 다음 작업부터 적용합니다. 켜면 담당 로봇이 경로를 탐색하고, 끄면 공정별 기준 경로를 우선 사용합니다.")));
+        Chip->AddSlot().AutoHeight().Padding(0,5,0,0)[PathPlanning];
         Chip->AddSlot().AutoHeight().Padding(0,5)[Button(TEXT("공정 상세"),[this](){OpenDetails(EFactoryDetailTab::Process);})];
     }
     else if(bUseAssemblyIntegration)

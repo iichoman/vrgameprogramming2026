@@ -126,7 +126,7 @@ bool FFactoryPipeline::MakePart(UFactoryChaosSimulation& P,const FStockBody& S)
     auto* Body=MakeBody(P,S);
     if(!Body)return false;
     auto& Part=P.Parts.Add(S.Id);
-    Part.Id=S.Id;Part.Type=S.Type;Part.Rigid=Body;Part.MountInVehicle=S.Mount;Part.TCPInPart=S.Grip;
+    Part.Id=S.Id;Part.Type=S.Type;Part.Rigid=Body;Part.MountInVehicle=S.Mount;Part.TCPInPart=S.Grip;Part.NominalGrip=S.Grip;
     Part.DoorHingeInPart=S.Hinge;Part.WheelRadiusM=S.Radius;Part.WheelWidthM=S.Width;
     Part.SensorRobotId=S.Sensor;Part.Settings=S.Settings;Part.RowDatums=S.Datums;
     if(S.Id==AFactoryFoldingBench::PartId)Part.FoldingSeat=P.FoldingBench;
