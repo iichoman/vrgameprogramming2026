@@ -7,18 +7,62 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 
-bool UFactoryChaosSimulation::PrepareDoorTestInput()
+bool UFactoryChaosSimulation::InstallStationTestFixture(const TArray<FString>& Modules)
 {
     // This is the initial condition of the isolated downstream station test.
     // Use the existing physical parts. Do not credit upstream production jobs.
-    TArray<FString> Incoming=ModuleSequence;
+    TArray<FString> Incoming=Modules;
     for(const auto& Job:Jobs)if(Job.Task.PartType==TEXT("wheel"))Incoming.AddUnique(Job.Task.PartId);
+    TMap<FString,FTransform> MeasuredOffsets;
+    FString File;
+    if(FParse::Value(FCommandLine::Get(),TEXT("FactoryUpstreamReport="),File))
+    {
+        FString Json;
+        TSharedPtr<FJsonObject> Report;
+        FGuid Product;
+        const bool FromLine=FGuid::ParseExact(File,EGuidFormats::Digits,Product);
+        const FString Directory=FromLine?FPaths::ProjectSavedDir()/TEXT("FactoryProducts"):FPaths::ProjectSavedDir();
+        if(File!=FPaths::GetCleanFilename(File)||(!FromLine && !File.StartsWith(TEXT("FactoryModuleStationReport_")))||
+            !FFileHelper::LoadFileToString(Json,*(Directory/(File+TEXT(".json"))))||
+            !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json),Report)||!Report.IsValid())
+        {Fault(TEXT("선행 장착 실측 기록 읽기 실패"));return false;}
+        const TArray<TSharedPtr<FJsonValue>>* Rows=nullptr;
+        if(!Report->TryGetArrayField(FromLine?TEXT("operations"):TEXT("cases"),Rows)){Fault(TEXT("선행 장착 측정 목록 누락"));return false;}
+        for(const auto& Value:*Rows)
+        {
+            const auto Row=Value->AsObject();
+            FString Id;bool Completed=false;
+            if(!Row || !Row->TryGetStringField(FromLine?TEXT("part"):TEXT("module"),Id)||!Incoming.Contains(Id) ||
+                !Row->TryGetBoolField(FromLine?TEXT("mount_retained"):TEXT("passed"),Completed)||!Completed)continue;
+            const TSharedPtr<FJsonObject>* Pose=nullptr;
+            double X,Y,Z,Roll,Pitch,Yaw;
+            bool Retained=false;
+            if(!Row->TryGetBoolField(FromLine?TEXT("mount_retained"):TEXT("mount_intact_at_end"),Retained)||!Retained||MeasuredOffsets.Contains(Id)||
+                !Row->TryGetObjectField(TEXT("retained_deviation_vehicle_frame"),Pose)||!Pose||!Pose->IsValid()||
+                !(*Pose)->TryGetNumberField(TEXT("x_mm"),X)||!(*Pose)->TryGetNumberField(TEXT("y_mm"),Y)||
+                !(*Pose)->TryGetNumberField(TEXT("z_mm"),Z)||!(*Pose)->TryGetNumberField(TEXT("roll_deg"),Roll)||
+                !(*Pose)->TryGetNumberField(TEXT("pitch_deg"),Pitch)||!(*Pose)->TryGetNumberField(TEXT("yaw_deg"),Yaw))
+            {Fault(TEXT("선행 장착 측정값 누락 · ")+Id);return false;}
+            MeasuredOffsets.Add(Id,FTransform(FRotator(Pitch,Yaw,Roll),.1*FVector(X,Y,Z)));
+        }
+        if(MeasuredOffsets.IsEmpty()){Fault(TEXT("재현할 선행 장착 측정값이 없습니다"));return false;}
+    }
     for(const FString& Id:Incoming)
     {
         auto* Part=Parts.Find(Id);
         if(!Part||!Part->Rigid.IsValid()||!IsValid(Part->Supply)||Part->bMounted)
-        {Fault(TEXT("도어 시험 투입 부품 상태 오류 · ")+Id);return false;}
-        const FTransform Pose=Part->MountInVehicle*Vehicle->VisualPose();
+        {Fault(TEXT("공정 시험 투입 부품 상태 오류 · ")+Id);return false;}
+        FTransform InCar=Part->MountInVehicle;
+        if(const auto* Delta=MeasuredOffsets.Find(Id))
+        {
+            if(!Delta->IsValid() || Delta->GetLocation().Size()>.1*Part->Settings.PositionMm ||
+                Delta->GetRotation().AngularDistance(FQuat::Identity)>FMath::DegreesToRadians(Part->Settings.AngleDeg))
+            {Fault(TEXT("선행 장착 측정값이 작업 허용오차를 벗어났습니다 · ")+Id);return false;}
+            InCar.AddToTranslation(Delta->GetLocation());
+            InCar.SetRotation((Delta->GetRotation()*InCar.GetRotation()).GetNormalized());
+            UE_LOG(LogTemp,Display,TEXT("FACTORY_FIXTURE_REPLAY %s source=%s"),*Id,*File);
+        }
+        const FTransform Pose=InCar*Vehicle->VisualPose();
         AFactoryPhysicsBody::Release(Part->Supply);
         Part->Rigid->ResetPose(Pose);
         Part->Mount=Part->CreateAssemblyMount(GetOwner(),*Vehicle.Get(),Pose);
@@ -26,9 +70,9 @@ bool UFactoryChaosSimulation::PrepareDoorTestInput()
         Part->bFeedArrived=true;Part->FeedIntegral=0.;
         if(!Part->IsRetainedOn(Vehicle.Get())||
             !Part->Rigid->InCaptureRegion(FTransform::Identity,Pose,.05,.1))
-        {Fault(TEXT("도어 시험 투입 부품 장착 위치·연결 오류 · ")+Id);return false;}
+        {Fault(TEXT("공정 시험 투입 부품 장착 위치·연결 오류 · ")+Id);return false;}
         RegisterInstalledBody(Part->Rigid.Get());
-        TestValues.Add(TEXT("door_input.")+Id,1.);
+        TestValues.Add(TEXT("fixture_input.")+Id,1.);
     }
     LastSample=-1.;
     return true;
@@ -44,7 +88,7 @@ void UFactoryChaosSimulation::TickDoorCheck(double)
         Factory->TestAssemblyLine->ConfigureIncidentDemo(0);
         Factory->ResetCycle();
         TestPhase=1;
-        if(Start()&&PrepareDoorTestInput())
+        if(Start()&&InstallStationTestFixture(ModuleSequence))
         {
             Sample();
             TransferTo(DoorStation,ELineStage::DockDoors);
@@ -139,7 +183,9 @@ void UFactoryChaosSimulation::TickDoorCheck(double)
             const double ExpectedOpening=FMath::RadiansToDegrees(FactoryDoorHinge::OpenRadians(false,Rear));
             const bool ReleasedAtPresentation=FMath::Abs(OpenDegrees-ExpectedOpening)<=1.;
             const bool ToolCleared=FMath::Abs(Job.VerifiedWithdrawalCm-FMath::Sqrt(25.*25.+17.5*17.5))<=.5;
-            Passed+=Job.bComplete&&SawGrip&&Peak>25&&ReleasedAtPresentation&&ToolCleared&&Swung&&TestedLatch&&Retained;
+            Passed+=Job.bComplete&&SawGrip&&Peak>25&&ReleasedAtPresentation&&ToolCleared&&Swung&&TestedLatch&&Retained
+                &&Part->Vision.Pickup.Valid()&&Part->Vision.Chassis.Valid();
+            if(Job.bComplete||!bRunning)RecordPartMeasurements(*Row,*Part);
             Row->SetBoolField(TEXT("observed_grip"),SawGrip);
             Row->SetBoolField(TEXT("retained"),Retained);
             Row->SetNumberField(TEXT("released_open_angle_deg"),OpenDegrees);
@@ -155,7 +201,7 @@ void UFactoryChaosSimulation::TickDoorCheck(double)
     const bool End=LineStage==ELineStage::Inspection||!bRunning||Clock>650;
     if(!End)return;
     TArray<FString> InputIds;
-    for(const auto& Pair:Parts)if(TestValues.Contains(TEXT("door_input.")+Pair.Key))InputIds.Add(Pair.Key);
+    for(const auto& Pair:Parts)if(TestValues.Contains(TEXT("fixture_input.")+Pair.Key))InputIds.Add(Pair.Key);
     InputIds.Sort();
     TArray<TSharedPtr<FJsonValue>> Input;
     bool InputRetained=InputIds.Num()==OperationCount()-4;

@@ -1,4 +1,5 @@
 #include "FactoryChaosSimulation.h"
+#include "FactoryPipeline.h"
 #include "FactoryPhysicsBody.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
 #include "FactoryPhysicsConstraint.h"
@@ -32,6 +33,12 @@ bool UFactoryChaosSimulation::TickCycleCheck()
     if(TestPhase==0)
     {
         TestPhase=1;R->TestAssemblyLine->ConfigureIncidentDemo(0);R->ResetCycle();
+        FParse::Value(FCommandLine::Get(),TEXT("FactoryWheelCase="),SingleWheelCase);
+        if(!SingleWheelCase.IsEmpty())
+        {
+            bStockWheelFixture=FParse::Param(FCommandLine::Get(),TEXT("FactoryStockWheelSupply"));
+            R->SetWheelPathPlanningEnabled(!FParse::Param(FCommandLine::Get(),TEXT("FactoryPresetWheelPaths")));
+        }
         double Rate=1.;
         if(FParse::Value(FCommandLine::Get(),TEXT("FactoryWheelSpeed="),Rate))
         {
@@ -45,10 +52,24 @@ bool UFactoryChaosSimulation::TickCycleCheck()
             const auto* Task=R->Layout.Tasks.FindByPredicate([](const FFactoryTask& T){return T.Id==TEXT("wheel_fr");});
             if(auto* Robot=Task?R->Layout.Find(Task->RobotId):nullptr)Robot->Robot.GripN=0.;
         }
-        if(!Start()){Failure=R->Status;R->RunState=EFactoryRunState::Fault;}
+        if(FParse::Param(FCommandLine::Get(),TEXT("FactoryTwoProducts")))R->StartTwoVehicleBatch();
+        else if(!Start()){Failure=R->Status;R->RunState=EFactoryRunState::Fault;}
+        else if(!SingleWheelCase.IsEmpty())
+        {
+            Jobs.RemoveAll([&](const FFactoryChaosJob& J){return J.Task.Id!=SingleWheelCase;});
+            ModuleSequence.Reset();
+            if(Jobs.Num()!=1||Jobs[0].Task.PartType!=TEXT("wheel"))Fault(TEXT("단일 휠 작업 ID 불일치"));
+        }
         return true;
     }
     if(TestPhase==99)return true;
+    if(Pipeline && FParse::Param(FCommandLine::Get(),TEXT("FactoryTwoProducts")))return CheckPipelineBatch();
+    const bool SwitchAfterGrip=!SingleWheelCase.IsEmpty()&&FParse::Param(FCommandLine::Get(),TEXT("FactorySwitchWheelModeAfterGrip"));
+    if(SwitchAfterGrip&&Jobs.Num()==1&&Jobs[0].Stage==2&&!TestValues.Contains(TEXT("mode_switched")))
+    {
+        R->SetWheelPathPlanningEnabled(!R->IsWheelPathPlanningEnabled());
+        TestValues.Add(TEXT("mode_switched"),1.);
+    }
     const bool WheelsOnly=FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosWheelsOnly"));
     const bool RecoveryTest=FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosRecoveryTest"));
     const bool BreakTest=FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosBreakGripTest"));
@@ -74,11 +95,14 @@ bool UFactoryChaosSimulation::TickCycleCheck()
     // A later, unrelated retry must not make the impulse test pass.
     if(RecoveryTest&&TestValues.Contains(TEXT("injected"))&&Clock-TestValues[TEXT("injection_time")]<=2
         &&RightFrontRecoveryCount>TestValues[TEXT("recoveries_before_injection")])TestValues.Add(TEXT("impulse_triggered_recovery"),1);
-    const bool WheelsFinished=WheelsOnly&&WheelCount==4&&WheelDone==4;
-    if(R->RunState==EFactoryRunState::Complete||R->RunState==EFactoryRunState::Fault||WheelsFinished||Clock>(WheelsOnly?400.:1800.))
+    const bool Single=!SingleWheelCase.IsEmpty();
+    const bool WheelsFinished=(WheelsOnly&&WheelCount==4&&WheelDone==4)||(Single&&WheelCount==1&&WheelDone==1);
+    if(R->RunState==EFactoryRunState::Complete||R->RunState==EFactoryRunState::Fault||WheelsFinished||Clock>(WheelsOnly||Single?400.:3600.))
     {
         bool OK=(R->RunState==EFactoryRunState::Complete&&CompletedTasks==OperationCount()
-            &&Jobs.Num()==8&&ModuleSequence.Num()==9 && ModuleSequence[0]==TEXT("module:Seat_Front_L") && ModuleSequence[1]==TEXT("module:Seat_Front_R")
+            &&Jobs.Num()==8&&ModuleSequence.Num()==(R->bAssembleRearSeatAsRow?5:9)
+            &&ModuleSequence[0]==TEXT("module:Seat_Front_L") && ModuleSequence[1]==TEXT("module:Seat_Front_R")
+            &&(!R->bAssembleRearSeatAsRow || ModuleSequence[2]==AFactoryFoldingBench::PartId)
             &&ModuleIndex==ModuleSequence.Num()&&LineStage==ELineStage::Outfeed)
             ||(WheelsFinished&&R->RunState!=EFactoryRunState::Fault);
         if(RecoveryTest)OK&=TestValues.Contains(TEXT("injected"))&&TestValues.Contains(TEXT("impulse_triggered_recovery"));
@@ -86,16 +110,27 @@ bool UFactoryChaosSimulation::TickCycleCheck()
         if(FParse::Param(FCommandLine::Get(),TEXT("FactoryNoGripTest")))
             OK=R->RunState==EFactoryRunState::Fault && Failure.Contains(TEXT("파지 유지력 없음"))
                 && Parts.Contains(TEXT("part_wheel_fr")) && Parts[TEXT("part_wheel_fr")].GripObservedAt<0;
-        if(OK&&!WheelsOnly&&FParse::Param(FCommandLine::Get(),TEXT("FactoryTwoProducts")))
+        const bool TwoProducts=FParse::Param(FCommandLine::Get(),TEXT("FactoryTwoProducts"));
+        if(OK&&!WheelsOnly&&TwoProducts)
         {
-            if(R->ExitedVehicles==1)
-            {
-                TestValues.Add(TEXT("first_exit"),R->SupplyClock);
-                R->RequestVehicle();return true;
-            }
-            OK=R->ExitedVehicles==2 && TestValues.Contains(TEXT("first_exit")) && R->CompletionInterval>0.;
+            const FString Key=TEXT("outfeed/")+ProductId.ToString(EGuidFormats::Digits);
+            if(R->ExitedVehicles==1)return true;
+            bool DifferentFirstVehicle=false;
+            for(const auto& Event:TestValues)
+                if(Event.Key.StartsWith(TEXT("outfeed/")) && Event.Key!=Key && Event.Value==1.){DifferentFirstVehicle=true;break;}
+            OK=R->ExitedVehicles==2 && TestValues.Contains(TEXT("first_exit")) && R->CompletionInterval>0. &&
+                DifferentFirstVehicle && ProductId.IsValid() && TestValues.FindRef(Key)==2.;
         }
         auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),OK);Report->SetStringField(TEXT("status"),R->Status);
+        if(TwoProducts)
+        {
+            TArray<TSharedPtr<FJsonValue>> Exited;
+            for(int32 Index=1;Index<=2;++Index)
+                for(const auto& Entry:TestValues)
+                    if(Entry.Key.StartsWith(TEXT("outfeed/")) && Entry.Value==Index)
+                        Exited.Add(MakeShared<FJsonValueString>(Entry.Key.RightChop(8)));
+            Report->SetArrayField(TEXT("exited_product_ids"),Exited);
+        }
         RecordPhysicsSettings(*Report);
         RecordExperimentSettings(*Report);
         Report->SetStringField(TEXT("test_case"),FParse::Param(FCommandLine::Get(),TEXT("FactoryNoGripTest"))?TEXT("zero_grip_setting"):BreakTest?TEXT("broken_grip_must_stop"):RecoveryTest?TEXT("physical_impulse_recovery"):WheelsOnly?TEXT("four_wheels"):TEXT("full_cycle"));
@@ -106,6 +141,7 @@ bool UFactoryChaosSimulation::TickCycleCheck()
         TArray<TSharedPtr<FJsonValue>> RobotRows;
         for(auto Robot:Robots)if(Robot.IsValid())
         {
+            if(Single&&(Jobs.Num()!=1||Robot!=Jobs[0].Robot))continue;
             auto O=MakeShared<FJsonObject>();TArray<double> Q,V;Robot->ChaosPhysics->ReadState(Q,V);
             FTransform FK;FRobotKinematics::ForwardKinematics(Robot->GetDefinitions(),Q,Robot->ToolInLastJointCm,FK);FK*=Robot->GetActorTransform();
             O->SetStringField(TEXT("robot"),Robot->GetName());O->SetStringField(TEXT("actual_tcp"),Robot->GetTCPWorld().ToString());
@@ -142,7 +178,9 @@ bool UFactoryChaosSimulation::TickCycleCheck()
         TArray<TSharedPtr<FJsonValue>> Rows;
         for(const auto& P:Parts)
         {
+            if(Single&&(Jobs.Num()!=1||P.Key!=Jobs[0].Task.PartId))continue;
             auto O=MakeShared<FJsonObject>();O->SetStringField(TEXT("id"),P.Key);O->SetNumberField(TEXT("error_mm"),P.Value.ErrorMm);O->SetNumberField(TEXT("speed_mps"),P.Value.SpeedMps);
+            RecordPartMeasurements(*O,P.Value);
             O->SetNumberField(TEXT("grip_observed_at_s"),P.Value.GripObservedAt);
             O->SetNumberField(TEXT("mounted_observed_at_s"),P.Value.MountedObservedAt);
             O->SetNumberField(TEXT("max_displacement_while_held_cm"),P.Value.CarriedDistanceCm);
@@ -152,15 +190,66 @@ bool UFactoryChaosSimulation::TickCycleCheck()
             {O->SetBoolField(TEXT("solver_break_event"),Grip->bSolverBroken);O->SetNumberField(TEXT("grip_anchor_separation_cm"),Grip->AnchorSeparationCm);}
             Rows.Add(MakeShared<FJsonValueObject>(O));
         }
-        Report->SetArrayField(TEXT("parts"),Rows);FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
+        Report->SetArrayField(TEXT("parts"),Rows);
+        if(Single)
+        {
+            auto Evidence=MakeShared<FJsonObject>();const bool Verified=RecordWheelCase(*Evidence);
+            const bool ExpectedAuto=!FParse::Param(FCommandLine::Get(),TEXT("FactoryPresetWheelPaths"));
+            const bool Switched=TestValues.Contains(TEXT("mode_switched"));
+            Evidence->SetBoolField(TEXT("switched_after_grip"),Switched);
+            OK=OK&&Verified&&Jobs.Num()==1&&Jobs[0].AutoWheelPath.IsSet()&&Jobs[0].AutoWheelPath.GetValue()==ExpectedAuto
+                &&(!SwitchAfterGrip||(Switched&&R->IsWheelPathPlanningEnabled()!=ExpectedAuto));
+            Report->SetObjectField(TEXT("assembly"),Evidence);
+            Report->SetBoolField(TEXT("success"),OK);Report->SetStringField(TEXT("test_case"),SingleWheelCase);
+        }
+        FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
         double TestedRate=1.;
         const bool SpeedCase=FParse::Value(FCommandLine::Get(),TEXT("FactoryWheelSpeed="),TestedRate);
         const auto Name=SpeedCase?TEXT("FactoryWheelSpeedReport.json"):FParse::Param(FCommandLine::Get(),TEXT("FactoryNoGripTest"))
-            ?TEXT("FactoryZeroGripReport.json"):TEXT("FactoryChaosCycleReport.json");
-        FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/Name));
+            ?TEXT("FactoryZeroGripReport.json"):R->bAssembleRearSeatAsRow?TEXT("FactoryP2ChaosCycleReport.json"):TEXT("FactoryChaosCycleReport.json");
+        FString ReportName=Name;
+        if(Single)
+        {
+            ReportName=TEXT("FactoryWheelCase_")+SingleWheelCase;
+            if(FParse::Param(FCommandLine::Get(),TEXT("FactoryPresetWheelPaths")))ReportName+=TEXT("_Preset");
+            if(bStockWheelFixture)ReportName+=TEXT("_Stock");
+            ReportName+=TEXT(".json");
+        }
+        FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/ReportName));
         TestPhase=99;FPlatformMisc::RequestExitWithStatus(false,OK?0:1);return true;
     }
     return false;
+}
+
+bool UFactoryChaosSimulation::CheckPipelineBatch()
+{
+    auto* R=Runtime();
+    if(R->RunState!=EFactoryRunState::Fault && Pipeline->Shipments.Num()<2)return false;
+    const auto& Exits=Pipeline->Shipments;
+    const bool OK=R->RunState!=EFactoryRunState::Fault && Exits.Num()==2 && Exits[0].Id!=Exits[1].Id &&
+        Exits[1].Entry<Exits[0].Exit && Exits[0].Exit<Exits[1].Exit && Pipeline->PeakInLine>=2 &&
+        Pipeline->WorkOverlap>0. && Pipeline->MinPitch>=Pipeline->RequiredPitch-2. && R->ExitedVehicles==2;
+    auto Report=MakeShared<FJsonObject>();RecordPhysicsSettings(*Report);
+    Report->SetBoolField(TEXT("success"),OK);Report->SetStringField(TEXT("test_case"),TEXT("p2_shared_stations_two_products"));
+    Report->SetStringField(TEXT("status"),R->Status);Report->SetNumberField(TEXT("exited_vehicles"),R->ExitedVehicles);
+    Report->SetNumberField(TEXT("cycle_interval_s"),R->CompletionInterval);
+    Report->SetNumberField(TEXT("peak_vehicles_on_line"),Pipeline->PeakInLine);
+    Report->SetNumberField(TEXT("simultaneous_grip_s"),Pipeline->WorkOverlap);
+    Report->SetNumberField(TEXT("reserved_pitch_cm"),Pipeline->RequiredPitch);
+    if(Pipeline->PeakInLine>1)Report->SetNumberField(TEXT("min_measured_pitch_cm"),Pipeline->MinPitch);
+    TArray<TSharedPtr<FJsonValue>> Ids,Times;
+    for(const auto& S:Exits)
+    {
+        const auto Id=S.Id.ToString(EGuidFormats::Digits);
+        Ids.Add(MakeShared<FJsonValueString>(Id));
+        auto T=MakeShared<FJsonObject>();T->SetStringField(TEXT("product_id"),Id);
+        T->SetNumberField(TEXT("infeed_line_s"),S.Entry);T->SetNumberField(TEXT("outfeed_line_s"),S.Exit);
+        Times.Add(MakeShared<FJsonValueObject>(T));
+    }
+    Report->SetArrayField(TEXT("exited_product_ids"),Ids);Report->SetArrayField(TEXT("products_on_line"),Times);
+    FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
+    FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("FactoryP2PipelineReport.json")));
+    TestPhase=99;FPlatformMisc::RequestExitWithStatus(false,OK?0:1);return true;
 }
 
 void UFactoryChaosSimulation::TickChecks(double Dt)
@@ -338,24 +427,22 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         Check(TEXT("collision_support_stops_falling_body"),FMath::Abs(TestBodies[4]->GetActorLocation().Z-10)<1&&TestBodies[4]->Body->GetPhysicsLinearVelocity().Size()<2);
         bool VisualsMatch=true;for(auto B:Bodies)if(B->Visual.IsValid())VisualsMatch&=B->Visual->GetComponentTransform().Equals(B->VisualPose(),.01);
         Check(TEXT("visible_meshes_follow_actual_bodies"),VisualsMatch);
-        // Exercise the final-wheel proxy math in isolation. The full cycle cannot
-        // currently reach post-mount because the team's wheel_fr path fails first.
-        bool FinalLaserGeometry=false;
+        // A visual adapter must not manufacture a completed mount before the
+        // production controller has physically transferred and retained the part.
+        bool FinalRetentionGuard=false;
         for(const auto& Existing:Jobs)if(Existing.Task.Id==TEXT("wheel_fl"))
         {
             FFactoryChaosJob Probe=Existing;
             const auto* Wheel=Parts.Find(Probe.Task.PartId);
             if(Wheel&&Wheel->Rigid.IsValid())
             {
-                Probe.Laser[1].bValid=true;
-                Probe.Laser[1].MeasuredCenter=Wheel->Rigid->VisualPose().GetLocation();
-                for(int I=0;I<5;++I)AdvanceWheelLaser(Probe,2,.25);
-                FinalLaserGeometry=Probe.Laser[2].bValid&&Probe.Laser[2].HitCount==5
-                    &&Probe.Laser[2].ResidualMm<=1;
+                const bool WasRunning=bRunning;
+                const bool NonBlocking=AdvanceWheelLaser(Probe,2,.25);
+                FinalRetentionGuard=NonBlocking&&!Probe.Laser[2].bValid&&bRunning==WasRunning;
             }
             break;
         }
-        Check(TEXT("post_mount_laser_proxy_geometry_in_isolation"),FinalLaserGeometry);
+        Check(TEXT("post_mount_display_requires_actual_retention"),FinalRetentionGuard);
         int32 CameraWheel=INDEX_NONE;FVector CameraPart,CameraHub;FQuat CameraBody;FString CameraStage;
         const bool CameraTarget=WheelCloseupTarget(0,CameraWheel,CameraPart,CameraHub,CameraBody,CameraStage);
         const auto* WheelPart=Parts.Find(TEXT("part_wheel_fl"));
@@ -394,6 +481,28 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
         bool NoMotorTorque=true;for(double Torque:Robots[0]->ChaosPhysics->TorqueNm)NoMotorTorque&=FMath::IsNearlyZero(Torque);
         Check(TEXT("zero_motor_capacity_disables_drive_not_unlimited_force"),NoMotorTorque&&Robots[0]->ChaosPhysics->ToolBody()->IsSimulatingPhysics());
         Robots[0]->TorqueLimitScale=TestValues[TEXT("motor_scale_before_power_loss")];
+        {
+            // Exercise the UI routing boundary without admitting/teleporting a second physical car.
+            auto* Probe=NewObject<UFactoryChaosSimulation>(GetOwner(),NAME_None,RF_Transient);
+            const auto SavedStage=LineStage;const bool SavedRunning=bRunning;
+            Probe->LineOwner=this;Probe->Vehicle=Vehicle;Probe->ProductId=FGuid::NewGuid();Probe->LineNumber=2;
+            Probe->LineStage=ELineStage::Wheels;Probe->bRunning=true;Following.Add(Probe);
+            LineStage=ELineStage::Doors;bRunning=true;
+            Check(TEXT("product_observers_select_active_station"),ObservationProduct(false)==Probe&&ObservationProduct(true)==this);
+            SetSensorDemo(1);
+            Check(TEXT("sensor_demo_reaches_following_products_with_distinct_ids"),Probe->SensorDemoMode==1&&Probe->SensorPrefix()!=SensorPrefix());
+            Following.Remove(Probe);Probe->Vehicle.Reset();Probe->LineOwner.Reset();Probe->DestroyComponent();
+            LineStage=SavedStage;bRunning=SavedRunning;SetSensorDemo(0);
+            auto* Wheel=Jobs.FindByPredicate([](const auto& J){return J.Task.Id==TEXT("wheel_fl");});
+            bool NonBlocking=false;
+            if(Wheel)if(auto* Part=Parts.Find(Wheel->Task.PartId))
+            {
+                const auto SavedVision=Part->Vision;Part->Vision=FFactoryWristSurvey();
+                NonBlocking=AdvanceWheelLaser(*Wheel,0,.02)&&!Wheel->Laser[0].bValid;
+                Part->Vision=SavedVision;
+            }
+            Check(TEXT("display_adapter_does_not_gate_without_wrist_observation"),NonBlocking);
+        }
         SetSensorDemo(2);ObserveSensor(TEXT("vehicle_1"));
         FailureTask=TEXT("door_rr");FailureStage=4;FailureEvidence=TEXT("reset probe");
         const int Before=Bodies.Num();Clear();

@@ -1,4 +1,6 @@
 #include "FactoryPhysicsBody.h"
+#include "FactoryWristCamera.h"
+#include "FactoryFoldingBench.h"
 #include "FactoryPhysicsConstraint.h"
 #include "FactoryCollisionShape.h"
 #include "Components/BoxComponent.h"
@@ -32,6 +34,7 @@ void AFactoryPhysicsBody::Contact(UPrimitiveComponent*,AActor* Other,UPrimitiveC
     LastContactWorldCm=Hit.ImpactPoint;
     LastContactNormalWorld=Hit.ImpactNormal;
     LastContactTimeSeconds=GetWorld()->GetTimeSeconds();
+    BlockingContact.Broadcast(*this,Other,OtherComponent);
 }
 FBox AFactoryPhysicsBody::VisibleBounds(USceneComponent* Root)
 {
@@ -44,6 +47,7 @@ FBox AFactoryPhysicsBody::VisibleBounds(USceneComponent* Root)
 }
 void AFactoryPhysicsBody::ConfigureBox(const FTransform& Pose,FVector Extent,double Mass,bool Simulate)
 {
+    SurveyedLandmarks.Reset();
     // The station reads blocking contacts via OnComponentHit and explicitly
     // probes each sensor. No logic subscribes to trigger-overlap events on
     // this body. Updating trigger lists per convex hull dominated frame time.
@@ -64,8 +68,18 @@ bool AFactoryPhysicsBody::Configure(USceneComponent* Root,const FString& Id,doub
     Visual=Root;PartId=Id;ShapeInVisual=FTransform(Bounds.GetCenter());
     TArray<USceneComponent*> Descendants;Root->GetChildrenComponents(true,Descendants);Descendants.Add(Root);
     for(auto* C:Descendants)if(auto* P=Cast<UPrimitiveComponent>(C))
-    {OriginalCollision.Add(P,P->GetCollisionEnabled());P->SetSimulatePhysics(false);P->SetCollisionEnabled(ECollisionEnabled::QueryOnly);}
+    {
+        OriginalCollision.Add(P,{P->GetCollisionEnabled(),P->GetCollisionResponseToChannel(FactoryOptics::TraceChannel)});
+        P->SetSimulatePhysics(false);P->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+        P->SetCollisionResponseToChannel(FactoryOptics::TraceChannel,ECR_Ignore);
+    }
     ConfigureBox(ShapeInVisual*Root->GetComponentTransform(),Bounds.GetExtent(),Mass,false);
+    if(Id==AFactoryFoldingBench::PartId)
+    {
+        // End plates bound the complete cassette, including the locked backrest.
+        if(!CastChecked<UFactoryCollisionShape>(Body)->UseCarrierEnvelope(Bounds.GetExtent()))return false;
+        Body->SetMassOverrideInKg(NAME_None,Mass,true);return true;
+    }
     const bool Shell=Id.StartsWith(TEXT("vehicle_"));
     const bool Part=Id.StartsWith(TEXT("part_"));
     const bool Module=Id.StartsWith(TEXT("module:"));
@@ -123,7 +137,26 @@ bool AFactoryPhysicsBody::Configure(USceneComponent* Root,const FString& Id,doub
         if(Module&&!Seat&&!Glass)Body->SetUseCCD(false);
         auto* Shape=CastChecked<UFactoryCollisionShape>(Body);
         const double SkinCm=Wheel||Door||Glass||Axle||Id.Contains(TEXT("ExhaustSystem"))?.01:.02;
-        if(!Shape->UseSurfaceSections(Root,Bounds,CellCm,true,SkinCm,Shell?&ShellRoots:nullptr,Profile,ReferenceRoots.IsEmpty()?nullptr:&ReferenceRoots))
+        FBox CushionInterface(ForceInit);
+        if(Id==TEXT("module:Seat_Rear_Cushion"))CushionInterface=Bounds;
+        else if(Shell||Bolster||Id==TEXT("module:FuelSystem"))
+        {
+            const auto* OwnerModule=Cast<AVehicleProcessModule>(Root->GetOwner());
+            const AActor* Frame=Shell?Root->GetOwner():(OwnerModule?OwnerModule->VehicleFrame.Get():nullptr);
+            const FTransform PeerMount=Frame && OwnerModule && OwnerModule->bHasReferencePose?
+                OwnerModule->ReferencePoseInVehicle*Frame->GetActorTransform():Root->GetComponentTransform();
+            for(TActorIterator<AVehicleProcessModule> It(GetWorld());Frame&&It;++It)
+            {
+                if(It->VehicleFrame!=Frame||It->ModuleId!=TEXT("Seat_Rear_Cushion"))continue;
+                const FTransform Installed=It->bHasReferencePose?It->ReferencePoseInVehicle*Frame->GetActorTransform():It->GetActorTransform();
+                const FBox SeatBounds=VisibleBounds(It->GetRootComponent());
+                if(SeatBounds.IsValid)
+                    CushionInterface=SeatBounds.TransformBy(Installed.ToMatrixWithScale()*PeerMount.ToInverseMatrixWithScale()).ExpandBy(2.);
+                break;
+            }
+        }
+        if(!Shape->UseSurfaceSections(Root,Bounds,CellCm,true,SkinCm,Shell?&ShellRoots:nullptr,Profile,
+            ReferenceRoots.IsEmpty()?nullptr:&ReferenceRoots,CushionInterface))
         {
             UE_LOG(LogTemp,Error,TEXT("CHAOS_MESH_PROXY_FAILED part=%s"),*Id);
             return false;
@@ -156,7 +189,11 @@ bool AFactoryPhysicsBody::InCaptureRegion(const FTransform& ContactInPart,const 
 void AFactoryPhysicsBody::Tick(float Dt){Super::Tick(Dt);SyncVisual();}
 void AFactoryPhysicsBody::EndPlay(const EEndPlayReason::Type Reason)
 {
-    for(auto& Pair:OriginalCollision)if(Pair.Key.IsValid())Pair.Key->SetCollisionEnabled(Pair.Value);
+    for(auto& Pair:OriginalCollision)if(Pair.Key.IsValid())
+    {
+        Pair.Key->SetCollisionEnabled(Pair.Value.Enabled);
+        Pair.Key->SetCollisionResponseToChannel(FactoryOptics::TraceChannel,Pair.Value.Optical);
+    }
     Super::EndPlay(Reason);
 }
 UPhysicsConstraintComponent* AFactoryPhysicsBody::Connect(AActor* Owner,UPrimitiveComponent* A,UPrimitiveComponent* B,const FTransform& Anchor,double Force,double Torque)

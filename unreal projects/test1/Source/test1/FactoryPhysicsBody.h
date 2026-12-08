@@ -23,9 +23,13 @@ public:
     UPROPERTY(VisibleInstanceOnly) FVector LastContactWorldCm=FVector::ZeroVector;
     UPROPERTY(VisibleInstanceOnly) FVector LastContactNormalWorld=FVector::ZeroVector;
     UPROPERTY(VisibleInstanceOnly) double LastContactTimeSeconds=-1.;
+    DECLARE_MULTICAST_DELEGATE_ThreeParams(FBlockingContact,AFactoryPhysicsBody&,AActor*,UPrimitiveComponent*);
+    FBlockingContact BlockingContact;
     UPROPERTY(VisibleAnywhere) FString ParameterSource=TEXT("가정값 · 실측 보정 필요");
     TWeakObjectPtr<USceneComponent> Visual;
     FTransform ShapeInVisual=FTransform::Identity;
+    struct FOpticalLandmark {FVector Point,Normal;};
+    const TArray<FOpticalLandmark>& OpticalLandmarks();
     bool Configure(USceneComponent* Root,const FString& Id,double Mass,const FBox& LocalBounds);
     void ConfigureBox(const FTransform& Pose,FVector Extent,double Mass,bool Simulate);
     FTransform VisualPose() const;
@@ -43,6 +47,8 @@ public:
         UPrimitiveComponent* B,const FTransform& Anchor,double BreakForceN=0,double BreakTorqueNm=0);
     static void Release(UPhysicsConstraintComponent*& Joint);
 private:
+    TOptional<TArray<FOpticalLandmark>> SurveyedLandmarks;
     UFUNCTION() void Contact(UPrimitiveComponent* HitComponent,AActor* OtherActor,UPrimitiveComponent* OtherComponent,FVector Impulse,const FHitResult& Hit);
-    TMap<TWeakObjectPtr<UPrimitiveComponent>,ECollisionEnabled::Type> OriginalCollision;
+    struct FVisualCollision {ECollisionEnabled::Type Enabled; ECollisionResponse Optical;};
+    TMap<TWeakObjectPtr<UPrimitiveComponent>,FVisualCollision> OriginalCollision;
 };

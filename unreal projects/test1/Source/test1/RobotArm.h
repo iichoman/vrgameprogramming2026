@@ -50,6 +50,7 @@ class TEST1_API ARobotArm : public AActor
 	GENERATED_BODY()
 public:
 	ARobotArm();
+    UPROPERTY(VisibleAnywhere,Category="Robot|Sensors") TObjectPtr<class UFactoryWristCamera> WristCamera;
     UPROPERTY(VisibleAnywhere, Category="Robot|Chaos") TObjectPtr<URobotChaosPhysics> ChaosPhysics;
     FString FactoryRouteId;
     double FactorySpeedFraction=1.;
@@ -80,10 +81,12 @@ public:
     /** Accepts a queued fixed-orientation straight move; no tilt/detour fallback. */
     bool CommandLinearTCPWorld(const FTransform& TargetWorld);
     bool CommandLinearTCPWorld(const FTransform& TargetWorld,double PeakSpeedCmPerSecond);
+    bool CommandUnloadedRetreat(const FTransform& TargetWorld,double PeakSpeedCmPerSecond);
+    bool CommandAssemblyTrajectory(const FRobotMotionTrajectory& Leg,const FTransform& Goal,bool UnloadedRetreat);
     bool IsMotionPlanning() const { return PendingMotion.IsValid()||(SegmentDuration>0&&!bMotionBlocked&&!MotionScene.IsGeometryReady()); }
     virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	/** Geometry context supplied by the task; touching a part is not a quality verdict. */
-	void SetMotionPart(USceneComponent* Part,bool Held);
+	void SetMotionPart(USceneComponent* Part,bool Held,bool WheelTool=false);
 	TArray<double> PreferredIKSeedDegrees;
 	UPROPERTY(VisibleAnywhere, Transient, Category="Robot|Motion") double PlannedMotionSeconds=0;
 	UPROPERTY(VisibleAnywhere, Transient, Category="Robot|Motion") int32 PlannedWaypoints=0;
@@ -129,6 +132,7 @@ private:
 	FRobotMotionScene MotionScene;
 	TWeakObjectPtr<USceneComponent> MotionPart;
 	bool bMotionHolding=false;
+    bool bWheelTool=false;
 	TArray<TArray<double>> MotionPath;
 	TArray<double> MotionDurations;
 	int32 MotionIndex=0;

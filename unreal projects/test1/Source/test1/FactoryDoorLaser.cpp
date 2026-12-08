@@ -15,6 +15,8 @@ void UFactoryChaosSimulation::ClearDoorLaserScan()
 
 void UFactoryChaosSimulation::StartDoorLaserScan(int32 PreferredIndex)
 {
+    if(auto* Product=const_cast<UFactoryChaosSimulation*>(ObservationProduct(true));Product!=this)
+    {Product->StartDoorLaserScan(PreferredIndex);return;}
     if(DoorLaser.Active)return;
     int32 Index=INDEX_NONE,StageIndex=0;FVector Door,Hinge;FQuat Rotation;FString Stage;
     if(!DoorCloseupTarget(PreferredIndex,Index,Door,Hinge,Rotation,Stage,StageIndex))
@@ -26,11 +28,13 @@ void UFactoryChaosSimulation::StartDoorLaserScan(int32 PreferredIndex)
 
 bool UFactoryChaosSimulation::IsDoorLaserScanning(int32 Index) const
 {
+    if(const auto* Product=ObservationProduct(true);Product!=this)return Product->IsDoorLaserScanning(Index);
     return DoorLaser.Active&&DoorLaser.Index==Index;
 }
 
 FString UFactoryChaosSimulation::DoorLaserSummary(bool Detailed) const
 {
+    if(const auto* Product=ObservationProduct(true);Product!=this)return Product->DoorLaserSummary(Detailed);
     static const TCHAR* Names[]={TEXT("왼쪽 앞문"),TEXT("왼쪽 뒷문"),TEXT("오른쪽 앞문"),TEXT("오른쪽 뒷문")};
     if(DoorLaser.Index==INDEX_NONE)return DoorLaser.Status+TEXT(" · 힌지 정렬/닫힘 단계에서 자동 실행");
     FString Out=FString::Printf(TEXT("%s · %s · %.0f%%\n표면 적중 %d/%d · 다른 강체 차폐 %d"),
@@ -44,7 +48,7 @@ FString UFactoryChaosSimulation::DoorLaserSummary(bool Detailed) const
 void UFactoryChaosSimulation::UpdateDoorLaserScan(float Dt)
 {
     // Observe only: no collision response, assembly timing or constraint is changed.
-    if(!DoorLaser.Active&&Runtime()&&Runtime()->bDoorOnlyPreview
+    if(!DoorLaser.Active&&Runtime()&&(LineStage==ELineStage::Doors||LineStage==ELineStage::Inspection)
         &&(bRunning||Runtime()->RunState==EFactoryRunState::Complete))
         for(const auto& Job:Jobs)
         {
@@ -86,15 +90,13 @@ void UFactoryChaosSimulation::UpdateDoorLaserScan(float Dt)
         bool Found=Body->LineTraceComponent(Hit,Origin,End,Params);
         bool Blocked=false;
         if(Found)
-            for(auto Other:Bodies)
-            {
-                if(!Other.IsValid()||Other.Get()==Target)continue;
-                UBoxComponent* Obstacle=Other->Body;
-                if(!FMath::LineBoxIntersection(Obstacle->Bounds.GetBox(),Origin,Hit.ImpactPoint,Hit.ImpactPoint-Origin))continue;
-                FHitResult Occlusion;
-                if(Obstacle->LineTraceComponent(Occlusion,Origin,Hit.ImpactPoint,Params)&&Occlusion.Distance+.2<Hit.Distance)
-                {Blocked=true;break;}
-            }
+        {
+            FHitResult Occlusion;
+            const FVector BeforeSurface=Hit.ImpactPoint-(Hit.ImpactPoint-Origin).GetSafeNormal()*.12;
+            // Use the same optical scene as the wrist cameras, including other products.
+            Blocked=GetWorld()->LineTraceSingleByChannel(Occlusion,Origin,BeforeSurface,FactoryOptics::TraceChannel,Params)
+                &&Occlusion.Distance+.2<Hit.Distance;
+        }
         ++DoorLaser.Rays;
         if(Blocked)++DoorLaser.Occluded;
         Found&=!Blocked;Hits.Add(Found);
@@ -111,7 +113,7 @@ void UFactoryChaosSimulation::UpdateDoorLaserScan(float Dt)
     if(!DoorLaserSurface)
     {
         AActor* Owner=GetOwner();
-        DoorLaserSurface=NewObject<UProceduralMeshComponent>(Owner,TEXT("ChaosDoorLaserSurface"),RF_Transient);
+        DoorLaserSurface=NewObject<UProceduralMeshComponent>(Owner,NAME_None,RF_Transient);
         Owner->AddInstanceComponent(DoorLaserSurface);DoorLaserSurface->SetupAttachment(Owner->GetRootComponent());
         DoorLaserSurface->SetCollisionEnabled(ECollisionEnabled::NoCollision);DoorLaserSurface->SetCastShadow(false);
         DoorLaserSurface->RegisterComponent();

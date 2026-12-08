@@ -348,17 +348,14 @@ void AFactoryRuntime::Tick(float Dt)
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryInspectionAutoTest"))&&!bUIProbeDone&&GetWorld()->GetTimeSeconds()>.8)
     {bUIProbeDone=true;const bool Ok=RunInspectionChecks();FPlatformMisc::RequestExitWithStatus(false,Ok?0:1);return;}
     if(FixedProduction())TickSupply(Dt);
-    EditorTick();
-    if(bDoorOnlyPreview&&!bDoorPreviewStarted)
-    {
-        bDoorPreviewStarted=true;
-        FocusObject(TEXT("vehicle_1"));
-        OpenDetails(EFactoryDetailTab::Process);
-    }
-    if(bUseAssemblyIntegration && IsValid(TestAssemblyLine)){if(!ChaosSimulation||!ChaosSimulation->IsPrepared())TestAssemblyLine->DrawSensorVisualization();}
-    else if(WheelProcess)WheelProcess->DrawFeatureVisualization();
     if(GetWorld()->GetTimeSeconds()>=Inspection().NextRefresh){RefreshInspection();Inspection().NextRefresh=GetWorld()->GetTimeSeconds()+.1;}
-    UpdateObjectHighlights();
+    if(FApp::CanEverRender())
+    {
+        EditorTick();
+        if(bUseAssemblyIntegration && IsValid(TestAssemblyLine)){if(!ChaosSimulation||!ChaosSimulation->IsPrepared())TestAssemblyLine->DrawSensorVisualization();}
+        else if(WheelProcess)WheelProcess->DrawFeatureVisualization();
+        UpdateObjectHighlights();
+    }
     /* Legacy input replaced by the Slate viewport surface.
     if(bDragging && CanEdit())
     {
@@ -377,6 +374,12 @@ void AFactoryRuntime::Tick(float Dt)
         int32 Budget=8;
         while(SimRemainder>=FixedStep && Budget-->0 && (Active(RunState)||bUseAssemblyIntegration))
         {SimRemainder-=FixedStep;StepSimulation(FixedStep);}
+    }
+    if(bDoorOnlyPreview&&!bDoorPreviewStarted)
+    {
+        bDoorPreviewStarted=true;
+        FocusObject(TEXT("vehicle_1"));
+        OpenDetails(EFactoryDetailTab::Process);
     }
     UpdateWheelCloseup(Dt);
     if(bNeedsPanel && bInputConfigured && !bDragging && !bDraggingPart){CreatePanel();bNeedsPanel=false;}
@@ -469,6 +472,7 @@ FString AFactoryRuntime::SlotPath(const FString& Slot) const
     if(Slot!=TEXT("A") && Slot!=TEXT("B"))return FString();
     FString Dir=FPaths::ProjectSavedDir()/TEXT("FactoryLayouts");
     if(bUseAssemblyIntegration)Dir/=TEXT("AssemblyIntegration");
+    if(bAssembleRearSeatAsRow)Dir/=TEXT("RearSeatRow");
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryRuntimeAutoTest")))Dir/=TEXT("AutomatedTests");
     return Dir/(TEXT("layout_")+Slot+TEXT(".json"));
 }
@@ -490,7 +494,7 @@ bool AFactoryRuntime::SaveLayout(const FString& Slot)
         if(HadPrevious)IFileManager::Get().Copy(*Path,*Backup,true,true);
         Status=TEXT("배치 교체에 실패했습니다. 이전 배치는 .bak 파일에 보존됩니다.");return false;
     }
-    SavedSnapshot=Layout.ToJson();RefreshDirty();Status=TEXT("배치 ")+Slot+TEXT(" 저장 완료 · Saved/FactoryLayouts/layout_")+Slot+TEXT(".json");return true;
+    SavedSnapshot=Layout.ToJson();RefreshDirty();Status=TEXT("배치 ")+Slot+TEXT(" 저장 완료 · ")+FPaths::GetCleanFilename(Path);return true;
 }
 bool AFactoryRuntime::LoadLayout(const FString& Slot)
 {
@@ -583,29 +587,42 @@ bool AFactoryRuntime::ValidateRun(FString& Error) const
         {Error=TEXT("설비 바닥 영역 겹침: ")+Layout.Items[A].DisplayName()+TEXT(" / ")+Layout.Items[B].DisplayName();return false;}
     return WheelProcess&&WheelProcess->Validate(Error);
 }
-void AFactoryRuntime::RequestVehicle()
+void AFactoryRuntime::RequestVehicle(int32 Count)
 {
     if(bDoorOnlyPreview)return;
-    if(!FixedProduction()||RunState==EFactoryRunState::Fault||RunState==EFactoryRunState::Stopped)return;
+    if(!FixedProduction()||Count<=0||RunState==EFactoryRunState::Fault||RunState==EFactoryRunState::Stopped)return;
     if(!SupplyEnabled){SupplyEnabled=true;NextSupply=SupplyClock+SupplyPeriod;}
-    if(PendingVehicles<1024)++PendingVehicles;
+    PendingVehicles+=FMath::Min(Count,1024-PendingVehicles);
     bNeedsPanel=true;
+}
+void AFactoryRuntime::StartTwoVehicleBatch()
+{
+    if(!FixedProduction() || PendingVehicles || (!CanEdit() && RunState!=EFactoryRunState::Complete))return;
+    SupplyMode=ESupplyMode::Manual;
+    RequestVehicle(2);
 }
 void AFactoryRuntime::TickSupply(double Dt)
 {
     if(bDoorOnlyPreview)return;
-    SupplyClock+=Dt;
+    // Timestamp admissions and exits on the same physics clock as each carrier.
+    SupplyClock+=bAssembleRearSeatAsRow?FMath::Min(Dt,double(UPhysicsSettings::Get()->MaxPhysicsDeltaTime)):Dt;
     if(!SupplyEnabled)return;
     if(RunState==EFactoryRunState::Fault||RunState==EFactoryRunState::Stopped){SupplyEnabled=false;PendingVehicles=0;return;}
+    const bool DemandFromFreeDock=bAssembleRearSeatAsRow && SupplyMode==ESupplyMode::WhenWheelFree;
     if(SupplyMode==ESupplyMode::Periodic && SupplyClock>=NextSupply)
     {
         const int32 Due=1+FMath::FloorToInt((SupplyClock-NextSupply)/SupplyPeriod);
         PendingVehicles=FMath::Min(PendingVehicles+Due,1024);NextSupply+=Due*SupplyPeriod;
     }
-    if(PendingVehicles==0 || (!CanEdit()&&RunState!=EFactoryRunState::Complete))return;
+    if(PendingVehicles==0 && !DemandFromFreeDock)return;
+    if(!CanEdit()&&RunState!=EFactoryRunState::Complete)
+    {
+        if(bAssembleRearSeatAsRow && ChaosSimulation->TryAdmitQueuedVehicle()){if(PendingVehicles>0)--PendingVehicles;bNeedsPanel=true;}
+        return;
+    }
     if(RunState==EFactoryRunState::Complete){AssemblyProcess->Reset();Inspection().Sensors.Empty();Inspection().InteractionIssue.Reset();}
     if(!CanEdit()||!StartCycle()){SupplyEnabled=false;PendingVehicles=0;bNeedsPanel=true;return;}
-    --PendingVehicles;bNeedsPanel=true;
+    if(PendingVehicles>0)--PendingVehicles;bNeedsPanel=true;
 }
 bool AFactoryRuntime::StartCycle(){Inspection().StartError.Empty();const bool OK=bUseAssemblyIntegration?AssemblyProcess->Start():(WheelProcess&&WheelProcess->Start());if(!OK)Inspection().StartError=Status;return OK;}
 void AFactoryRuntime::StopCycle(){SupplyEnabled=false;PendingVehicles=0;if(bUseAssemblyIntegration)AssemblyProcess->Stop();else if(WheelProcess)WheelProcess->Stop();}
@@ -613,7 +630,7 @@ bool AFactoryRuntime::SkipToNextProcess()
 {
     return bUseAssemblyIntegration&&AssemblyProcess&&AssemblyProcess->SkipToNextProcess();
 }
-void AFactoryRuntime::ResetCycle(){SupplyEnabled=false;PendingVehicles=0;ExitedVehicles=0;SupplyClock=0.;NextSupply=SupplyPeriod;PreviousExit=CompletionInterval=-1.;if(bUseAssemblyIntegration)AssemblyProcess->Reset();else if(WheelProcess)WheelProcess->Reset();if(InspectionState){InspectionState->Sensors.Empty();InspectionState->NextRefresh=0;InspectionState->StartError.Empty();InspectionState->InteractionIssue.Reset();}bNeedsPanel=true;}
+void AFactoryRuntime::ResetCycle(){SupplyEnabled=false;PendingVehicles=0;ExitedVehicles=0;RecentOutfeeds.Reset();SupplyClock=0.;NextSupply=SupplyPeriod;PreviousExit=CompletionInterval=-1.;if(bUseAssemblyIntegration)AssemblyProcess->Reset();else if(WheelProcess)WheelProcess->Reset();if(InspectionState){InspectionState->Sensors.Empty();InspectionState->NextRefresh=0;InspectionState->StartError.Empty();InspectionState->InteractionIssue.Reset();}bNeedsPanel=true;}
 void AFactoryRuntime::StepSimulation(double Dt){if(bUseAssemblyIntegration){Status=TEXT("Chaos 시간은 월드 물리 틱에서 진행합니다. 동기 StepSimulation 반복은 지원하지 않습니다.");return;}if(WheelProcess)WheelProcess->Step(Dt);}
 FString AFactoryRuntime::StateText() const
 {
@@ -627,7 +644,8 @@ FString AFactoryRuntime::StateText() const
 }
 FString AFactoryRuntime::BindingText() const
 {
-    if(bUseAssemblyIntegration){FString Text=TEXT("차체 반입 → 휠 4개 → 후석 조립 → 전석 조립 → 고정 유리 → 도어 4개 → 최종 검사\n");
+    if(bUseAssemblyIntegration){FString Text=FString::Printf(TEXT("차체 반입 → 휠 4개 → 앞좌석 2개 → %s → 고정 유리 2개 → 도어 4개 → 최종 검사·반출\n"),
+            bAssembleRearSeatAsRow?TEXT("후석 전체 세트 1개"):TEXT("후석 부품 5개"));
         for(const auto& T:Layout.Tasks){const auto* S=FactoryTasks::Find(T.Id);const auto* I=Layout.Find(T.RobotId);
             Text+=(S?S->Label:T.Id)+TEXT(": ")+(I?I->NameKo:TEXT("미할당"))+TEXT("\n");}return Text;}
     auto Name=[&](const FString& Id){auto* I=Layout.Find(Id);return I?I->NameKo:TEXT("미지정");};

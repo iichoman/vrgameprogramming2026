@@ -57,6 +57,9 @@ public:
     UPROPERTY(EditAnywhere, Category="Factory|Integration") bool bUseAssemblyIntegration = false;
     UPROPERTY(EditAnywhere, Category="Factory|Integration") bool bDoorOnlyPreview = false;
     bool bDoorPreviewStarted=false;
+    bool bCloseupDoorMode=false;
+    bool IsDoorCloseup() const {return bDoorOnlyPreview||bCloseupDoorMode;}
+    UPROPERTY(EditInstanceOnly, Category="Factory|Production") bool bAssembleRearSeatAsRow = false;
     UPROPERTY(EditInstanceOnly, Category="Factory|Integration") TObjectPtr<AAutonomousAssemblyLine> TestAssemblyLine;
     UFUNCTION() bool RunAssemblyIntegrationChecks();
     FString AssemblyMetrics() const;
@@ -136,12 +139,16 @@ public:
     bool SaveLayout(const FString& Slot = TEXT("A"));
     bool LoadLayout(const FString& Slot = TEXT("A"));
     void RestoreDefault();
-    enum class ESupplyMode : uint8 { Manual, Periodic, OnCompletion };
+    enum class ESupplyMode : uint8 { Manual, Periodic, OnCompletion, WhenWheelFree };
     ESupplyMode SupplyMode=ESupplyMode::Manual;
     double SupplyPeriod=120.,SupplyClock=0,NextSupply=0,PreviousExit=-1,CompletionInterval=-1;
     int32 PendingVehicles=0,ExitedVehicles=0;
+    TArray<FString> RecentOutfeeds;
     bool SupplyEnabled=false;
-    void RequestVehicle();
+    bool IsWheelPathPlanningEnabled() const { return bAutoPlanWheelPaths; }
+    void SetWheelPathPlanningEnabled(bool Enabled) { bAutoPlanWheelPaths=Enabled; bNeedsPanel=true; }
+    void RequestVehicle(int32 Count=1);
+    void StartTwoVehicleBatch();
     void TickSupply(double Dt);
     bool StartCycle();
     bool SkipToNextProcess();
@@ -249,6 +256,7 @@ public:
 
 
 private:
+    bool bAutoPlanWheelPaths=false;
     friend class UFactoryWheelProcessRunner;
     friend class UFactoryAssemblyProcessRunner;
     UPROPERTY() TObjectPtr<UFactoryAssemblyProcessRunner> AssemblyProcess;

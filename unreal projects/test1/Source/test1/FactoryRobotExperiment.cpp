@@ -66,9 +66,11 @@ bool UFactoryChaosSimulation::RobotTelemetry(const FString& Id,double& Command,d
     const auto* R=Runtime();const auto* Item=R?R->Layout.Find(Id):nullptr;if(!Item)return false;
     Linear=Item->TypeId==TEXT("seat_robot")||Item->TypeId==TEXT("glazing_robot");
     if(!IsPrepared())return false;
+    if(!Linear)if(const auto* Product=ObservationProduct(Item->TypeId.Contains(TEXT("door")));Product!=this)
+        return Product->RobotTelemetry(Id,Command,Observed,Fraction,Stage,Linear);
     if(Linear)
     {
-        const auto& Station=Item->TypeId==TEXT("glazing_robot")?GlassHandler:SeatHandler;
+        const auto& Station=Item->TypeId==TEXT("glazing_robot")?LineRoot()->GlassHandler:LineRoot()->SeatHandler;
         Stage=Station.Status;Fraction=Station.ActiveSpeedFraction;
         return Station.SpeedTelemetry(Command,Observed);
     }
@@ -85,8 +87,8 @@ bool UFactoryChaosSimulation::RobotTelemetry(const FString& Id,double& Command,d
 
 void AFactoryRuntime::SampleRobotSpeeds()
 {
-    if(!ChaosSimulation||!ChaosSimulation->bRunning)return;
-    const double Time=ChaosSimulation->Clock;
+    if(!ChaosSimulation||!ChaosSimulation->HasActiveLine())return;
+    const double Time=bAssembleRearSeatAsRow?SupplyClock:ChaosSimulation->Clock;
     for(const auto& Item:Layout.Items)if(Item.Kind==EFactoryItemKind::ArticulatedRobot)
     {
         auto& HistoryPoints=RobotSpeedHistory.FindOrAdd(Item.Id);

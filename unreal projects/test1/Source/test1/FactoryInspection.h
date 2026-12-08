@@ -4,7 +4,7 @@
 #include "Materials/MaterialInterface.h"
 #include "Components/StaticMeshComponent.h"
 
-enum class EFactoryDetailTab : uint8 { Selection, Problems, Process, Sensors, Results, Demo, Layout };
+enum class EFactoryDetailTab : uint8 { Selection, Problems, Process, Sensors, Results, Demo, Layout, Robots };
 enum class EFactoryIssueLevel : uint8 { Warning, Error };
 enum class EFactorySampleState : uint8 { Disconnected, Valid, Invalid, Stale };
 
@@ -20,7 +20,7 @@ struct FFactorySensorValue
 {
     FString Id, Label, ObjectId, TaskId, Unit, Source;
     double Value=0, SampleTime=-1, ClockTime=0, MaxAge=.25;
-    bool Connected=false, Valid=false;
+    bool Connected=false, Valid=false, ExposureRecord=false;
     EFactorySampleState State() const
     {
         if(!Connected)return EFactorySampleState::Disconnected;

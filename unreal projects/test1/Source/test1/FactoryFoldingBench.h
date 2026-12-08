@@ -1,0 +1,50 @@
+#pragma once
+
+#include "VehicleProcessTest.h"
+#include "FactoryFoldingBench.generated.h"
+
+class AFactoryPhysicsBody;
+class FJsonObject;
+class UPhysicsConstraintComponent;
+struct FFactoryChaosPart;
+struct FFactorySeatMountPoint;
+enum class EFactoryModuleStep : uint8;
+
+/** P2's rear-seat cassette travels with the backrest mechanically locked flat.
+ * The docking jig unfolds it on a transverse hinge after the empty wrist clears. */
+UCLASS(NotBlueprintable)
+class TEST1_API AFactoryFoldingBench : public AVehicleProcessModule
+{
+    GENERATED_BODY()
+public:
+    static constexpr const TCHAR* PartId=TEXT("module:Seat_Folding_Bench");
+    static constexpr const TCHAR* JigId=TEXT("RearSeat_InstallJig");
+    // P2 design estimate: 13 kg cushion/carrier and 9 kg paired backs/hinge.
+    static constexpr double TransportMassKg=22.;
+    static AFactoryFoldingBench* Build(AActor* Car,FString& Error);
+    static AFactoryFoldingBench* BuildAt(AActor* Car,const FTransform& InCar,FString& Error);
+    AVehicleProcessModule* Receiver() const { return Jig; }
+    static void AppendDatums(TArray<FFactorySeatMountPoint>& Out);
+    void BindJig(AFactoryPhysicsBody* Body,UPhysicsConstraintComponent* CarMount);
+    AFactoryPhysicsBody* DockSupport(const AFactoryPhysicsBody* Car) const;
+    bool AlignedToJig(const FFactoryChaosPart& Part) const;
+    EFactoryModuleStep Deploy(FFactoryChaosPart& Part,double Dt,FString& Status);
+    bool IsLatched() const;
+    void SampleGrip(bool Gripped);
+    void Record(FJsonObject& Report) const;
+    virtual void EndPlay(const EEndPlayReason::Type Reason) override;
+private:
+    UPROPERTY(Transient) TObjectPtr<USceneComponent> BackVisual;
+    UPROPERTY(Transient) TObjectPtr<AVehicleProcessModule> Jig;
+    UPROPERTY(Transient) TObjectPtr<AFactoryPhysicsBody> JigBody;
+    UPROPERTY(Transient) TObjectPtr<UPhysicsConstraintComponent> JigMount;
+    UPROPERTY(Transient) TObjectPtr<AFactoryPhysicsBody> BackBody;
+    UPROPERTY(Transient) TObjectPtr<AFactoryPhysicsBody> BaseBody;
+    UPROPERTY(Transient) TObjectPtr<UPhysicsConstraintComponent> Hinge;
+    UPROPERTY(Transient) TObjectPtr<UPhysicsConstraintComponent> Latch;
+    bool StartHinge(FFactoryChaosPart& Part);
+    double AngleDegrees() const;
+    double Elapsed=0.,Settled=0.,Hold=0.;
+    int32 Pickups=0;
+    bool bHeld=false;
+};

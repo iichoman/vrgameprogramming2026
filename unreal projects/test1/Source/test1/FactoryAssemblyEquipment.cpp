@@ -1,6 +1,7 @@
 #include "FactoryAssemblyEquipment.h"
 #include "FactoryRuntime.h"
 #include "RobotArm.h"
+#include "FactoryWristCamera.h"
 #include "WheelGripperGeometry.h"
 #include "DoorGripperGeometry.h"
 #include "Engine/World.h"
@@ -35,6 +36,9 @@ void AFactoryAssemblyEquipment::Configure(const FFactoryLayoutItem& Item,UStatic
     Arm->Halt();Data->Apply(*Arm);
     if(Item.EffectiveTypeId()==TEXT("assembly_wheel_left")||Item.EffectiveTypeId()==TEXT("assembly_wheel_right"))WheelGripperGeometry::Configure(*Arm);
     if(Item.EffectiveTypeId()==TEXT("assembly_door"))DoorGripperGeometry::Configure(*Arm);
+    // Recess the dome between pads, on the part-facing edge of each 44 cm tool plate.
+    Arm->WristCamera->LensInWristCm=Arm->ToolInLastJointCm.TransformPositionNoScale(FVector(0,19.5,4.5));
+    Arm->WristCamera->SetRelativeLocation(Arm->WristCamera->LensInWristCm);
     Arm->AttachToActor(this,FAttachmentTransformRules::KeepWorldTransform);
     Arm->SetActorTransform(Item.Transform());Arm->SetActorHiddenInGame(false);
 #if WITH_EDITOR

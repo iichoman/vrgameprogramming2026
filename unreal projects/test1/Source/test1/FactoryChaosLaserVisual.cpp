@@ -8,6 +8,15 @@
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 
+void UFactoryChaosSimulation::ReleaseObservationVisuals()
+{
+    ClearWheelLaserVisual();ClearDoorLaserScan();
+    for(UActorComponent* C:TArray<UActorComponent*>{WheelLaserSheet.Get(),WheelLaserContour.Get(),WheelLaserContact.Get(),DoorLaserSurface.Get()})
+        if(IsValid(C))C->DestroyComponent();
+    WheelLaserSheet=nullptr;WheelLaserContour=nullptr;WheelLaserContact=nullptr;DoorLaserSurface=nullptr;
+    WheelLaserRed=nullptr;WheelLaserWhite=nullptr;WheelLaserTrail=nullptr;DoorLaserGlow=nullptr;DoorLaserCore=nullptr;
+}
+
 void UFactoryChaosSimulation::ClearWheelLaserVisual()
 {
     if(WheelLaserSheet)WheelLaserSheet->ClearAllMeshSections();
@@ -17,6 +26,8 @@ void UFactoryChaosSimulation::ClearWheelLaserVisual()
 
 void UFactoryChaosSimulation::UpdateWheelLaserVisual()
 {
+    // Each product renders only its own evidence. UI lookup may delegate, rendering must not.
+    if(ObservationProduct(false)!=this){ClearWheelLaserVisual();return;}
     FVector Origin,Center;FQuat Rotation;float Progress=0;
     const bool Sweeping=ActiveWheelLaserVisual(Origin,Center,Rotation,Progress);
     const FFactoryChaosLaserReading* Evidence=nullptr;
@@ -38,9 +49,9 @@ void UFactoryChaosSimulation::UpdateWheelLaserVisual()
     if(!IsValid(Owner)||!Owner->GetRootComponent())return;
     if(!WheelLaserSheet)
     {
-        WheelLaserSheet=NewObject<UProceduralMeshComponent>(Owner,TEXT("ChaosWheelLaserSheet"),RF_Transient);
-        WheelLaserContour=NewObject<UProceduralMeshComponent>(Owner,TEXT("ChaosWheelLaserContour"),RF_Transient);
-        WheelLaserContact=NewObject<UStaticMeshComponent>(Owner,TEXT("ChaosWheelLaserContact"),RF_Transient);
+        WheelLaserSheet=NewObject<UProceduralMeshComponent>(Owner,NAME_None,RF_Transient);
+        WheelLaserContour=NewObject<UProceduralMeshComponent>(Owner,NAME_None,RF_Transient);
+        WheelLaserContact=NewObject<UStaticMeshComponent>(Owner,NAME_None,RF_Transient);
         for(UProceduralMeshComponent* Mesh:{WheelLaserSheet.Get(),WheelLaserContour.Get()})
         {
             Owner->AddInstanceComponent(Mesh);Mesh->SetupAttachment(Owner->GetRootComponent());
@@ -89,8 +100,8 @@ void UFactoryChaosSimulation::UpdateWheelLaserVisual()
     const FVector Across=Rotation.RotateVector(FVector(1,0,0));
     const FVector Up=Rotation.RotateVector(FVector(0,0,1));
     const FVector Out=Rotation.RotateVector(FVector(0,-1,0));
-    // This 33 cm sweep is a coverage illustration. The five central 8 cm
-    // proxy rays, not these render vertices, decide the inspection result.
+    // This is a coverage illustration linked to an accepted wrist observation or
+    // retained-mount measurement. Render vertices never decide production acceptance.
     const double X=-30.+60.*Progress;
     const double HalfHeight=FMath::Sqrt(33.*33.-X*X);
     const FVector LineCenter=Center+Across*X+Out*8.;

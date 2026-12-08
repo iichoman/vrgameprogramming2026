@@ -5,6 +5,7 @@
 
 class UStaticMeshComponent;
 class AFactoryPhysicsBody;
+class FFactorySeatClearance;
 
 /** Overhead transfer robot. Two bridge axes and two fixed-length articulated
  * links position the physics wrist. The endpoint drive represents the motors. */
@@ -13,26 +14,55 @@ class TEST1_API AFactoryCabinArm : public AFactoryEquipment
 {
     GENERATED_BODY()
 public:
+    AFactoryCabinArm();
+    UPROPERTY(VisibleAnywhere,Category="Factory|Sensors") TObjectPtr<class UFactoryWristCamera> WristCamera;
     virtual void Configure(const FFactoryLayoutItem& Item,UStaticMesh* Replacement=nullptr) override;
     static bool IsHandler(const FString& Type){return Type==TEXT("seat_robot")||Type==TEXT("glazing_robot");}
     FTransform Home() const;
+    void SetInitialParkForTest(const FTransform& Pose){InitialParkInBase=Pose.GetRelativeTransform(GetActorTransform());}
     bool Tracks(const FTransform& Shoe) const;
     bool LoadPathClear(const FTransform& Shoe,const AActor* Wrist,FString& Blocker,
         const AFactoryPhysicsBody* ProjectedPart=nullptr,const FTransform* ProjectedPose=nullptr) const;
     void DisplayPose(const FTransform& Shoe);
-    void GuideForearmThrough(const FVector& WorldCentre,double Side);
-    void ClearAperture(){ApertureSide=0.;}
+    void GuideForearmThrough(const FVector& WorldCentre,double Side,bool RaisedShoulder=false);
+    void ClearAperture(){ApertureSide=0.;ElbowRoute.Reset();}
+    struct FElbowSample
+    {
+        FTransform Shoe;
+        FVector Direction=FVector::ZeroVector;
+        FTransform Payload;
+        int32 Leg=0;
+        FVector Distal=FVector::ZeroVector;
+    };
+    bool PlanElbow(const FTransform& Shoe,const AActor* Wrist,const AFactoryPhysicsBody& Payload,
+        const FTransform& PayloadPose,TArray<FElbowSample>& Samples,FString& Blocker,const FFactorySeatClearance& Scene,int32 Leg,
+        const FElbowSample* Hint=nullptr,bool Limited=false) const;
+    void SetTrackingLeg(int32 Leg){TrackingLeg=Leg;}
+    void UseElbowRoute(TArray<FElbowSample> Samples){ElbowRoute=MoveTemp(Samples);}
+    const TArray<FElbowSample>& GetElbowRoute() const {return ElbowRoute;}
+    bool ValidateRoute(const TArray<FElbowSample>& Samples,const FFactorySeatClearance& Scene,FString& Obstacle) const;
 private:
+    TOptional<FTransform> InitialParkInBase;
     bool bGlass=false;
+    bool bRaisedShoulder=false;
     FVector ApertureLocal=FVector::ZeroVector;
     double ApertureSide=0.;
+    TArray<FElbowSample> ElbowRoute;
+    int32 TrackingLeg=0;
+    bool CheckTransition(const FElbowSample& From,const FElbowSample& To,const FFactorySeatClearance& Scene,FString& Blocker) const;
+    bool PlaceLinks(const FVector& C,const FVector& Direction,FVector& A,FVector& B) const;
+    bool CheckLinks(const FVector& A,const FVector& B,const FVector& C,const AActor* Wrist,FString& Blocker,
+        const AFactoryPhysicsBody* ProjectedPart,const FTransform* ProjectedPose,const FFactorySeatClearance* Scene=nullptr,
+        const FVector* Hand=nullptr) const;
     UPROPERTY() TObjectPtr<UStaticMeshComponent> Bridge;
     UPROPERTY() TObjectPtr<UStaticMeshComponent> Carriage;
+    UPROPERTY() TObjectPtr<UStaticMeshComponent> VerticalSlide;
     UPROPERTY() TObjectPtr<UStaticMeshComponent> Upper;
     UPROPERTY() TObjectPtr<UStaticMeshComponent> Forearm;
+    UPROPERTY() TObjectPtr<UStaticMeshComponent> DistalLink;
     UPROPERTY() TObjectPtr<UStaticMeshComponent> Elbow;
     UPROPERTY() TObjectPtr<UStaticMeshComponent> Flange;
     UStaticMeshComponent* Block(FVector Position,FVector Size,FLinearColor Color);
-    bool Solve(const FTransform& Shoe,FVector& A,FVector& B,FVector& C) const;
+    bool Solve(const FTransform& Shoe,FVector& A,FVector& B,FVector& C,FVector* Hand=nullptr) const;
 };
 

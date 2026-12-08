@@ -16,8 +16,10 @@ public:
     static TRefCountPtr<const FStaticMeshLODResources> ReadableLOD0(const UStaticMesh* Mesh);
     bool UseSurfaceSections(USceneComponent* Visual,const FBox& LocalBounds,double CellCm=8,bool SplitX=true,double HalfSkinCm=.02,
         const TArray<USceneComponent*>* SourceRoots=nullptr,EFactorySurfaceProfile Profile=EFactorySurfaceProfile::Uniform,
-        const TArray<USceneComponent*>* ReferenceRoots=nullptr);
+        const TArray<USceneComponent*>* ReferenceRoots=nullptr,const FBox& CushionInterface=FBox(ForceInit));
     bool UseComponentHulls(USceneComponent* Visual,const FBox& LocalBounds);
+    bool UseCarrierEnvelope(FVector Extent);
+    void UseCookedProductShape(UBodySetup* Setup);
     virtual void UpdateBodySetup() override;
 private:
     bool RestoreGeometry(const FString& Key);

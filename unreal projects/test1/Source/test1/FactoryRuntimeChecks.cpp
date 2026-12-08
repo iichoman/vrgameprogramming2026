@@ -230,6 +230,14 @@ void AFactoryRuntime::CaptureRuntime(float Dt)
             StopCycle();FPlatformMisc::RequestExitWithStatus(false,Valid?0:1);
         }
         if(CaptureClock>240)FPlatformMisc::RequestExitWithStatus(false,1);
+    }
+    if(FParse::Param(FCommandLine::Get(),TEXT("FactoryUIOnly")))
+    {
+        if(!bUIProbeDone && CaptureClock>2.)
+        {
+            bUIProbeDone=true;bUIProbePassed=RunUIChecks();
+            FPlatformMisc::RequestExitWithStatus(false,bUIProbePassed?0:1);
+        }
         return;
     }
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryInspectionCapture")))

@@ -47,7 +47,7 @@ bool InWheelWork(EWheelStage Stage)
 int32 AFactoryRuntime::WheelCloseupActiveIndex() const
 {
     if(WheelCloseupIndex>=0&&WheelCloseupIndex<4)return WheelCloseupIndex;
-    if(bDoorOnlyPreview)
+    if(IsDoorCloseup())
     {
         int32 Index=INDEX_NONE,JobStage=0;FVector Door,Hinge;FQuat Rotation;FString Stage;
         return ChaosSimulation&&ChaosSimulation->DoorCloseupTarget(INDEX_NONE,Index,Door,Hinge,Rotation,Stage,JobStage)?Index:INDEX_NONE;
@@ -85,12 +85,12 @@ int32 AFactoryRuntime::WheelCloseupActiveIndex() const
 
 FString AFactoryRuntime::WheelCloseupStatus() const
 {
-    if(bDoorOnlyPreview)
+    if(IsDoorCloseup())
     {
         int32 Index=INDEX_NONE,JobStage=0;FVector Door,Hinge;FQuat Rotation;FString Stage;
         if(!ChaosSimulation||!ChaosSimulation->DoorCloseupTarget(WheelCloseupIndex,Index,Door,Hinge,Rotation,Stage,JobStage))
             return TEXT("문 근접 카메라 · 실행 후 문 조립을 추적합니다.");
-        return (CloseupQuality==2?FString(TEXT("영상 일시정지 · 물리/센서는 계속 동작\n")):FString())+FString::Printf(TEXT("%s · %s문 · %s\n초점: %s"),
+        return ChaosSimulation->ObservationProductLabel(true)+TEXT("\n")+(CloseupQuality==2?FString(TEXT("영상 일시정지 · 물리/센서는 계속 동작\n")):FString())+FString::Printf(TEXT("%s · %s문 · %s\n초점: %s"),
             WheelCloseupIndex==INDEX_NONE?TEXT("자동 추적"):TEXT("선택한 문 고정"),WheelName(Index),*Stage,*WheelCloseupFocusLabel);
     }
     if(IsValid(ChaosSimulation)&&ChaosSimulation->IsPrepared())
@@ -101,7 +101,7 @@ FString AFactoryRuntime::WheelCloseupStatus() const
         FString Result=FString::Printf(TEXT("%s · %s 휠 · %s"),
             WheelCloseupIndex==INDEX_NONE?TEXT("자동 추적"):TEXT("고정 보기"),WheelName(Index),*Stage);
         if(!WheelCloseupFocusLabel.IsEmpty())Result+=TEXT("\n초점: ")+WheelCloseupFocusLabel;
-        return Result;
+        return ChaosSimulation->ObservationProductLabel(false)+TEXT("\n")+Result;
     }
     const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr;
     if(!IsValid(Cell))return TEXT("휠 공정 연결 대기");
@@ -141,10 +141,21 @@ FFactoryWheelScanView AFactoryRuntime::WheelCloseupInspection(int32 Step) const
     if(Chaos)
     {
         FFactoryChaosLaserReading Reading;
-        Enabled=ChaosSimulation->bEnableFrontLeftLaser;
-        ChaosSimulation->ReadWheelLaser(Step,Reading,Active);
-        Hits=Reading.HitCount;Time=Reading.SampleTime;Residual=Reading.ResidualMm;
-        Valid=Reading.bValid;Failure=Reading.Failure;Running=ChaosSimulation->bRunning;
+        const auto* Product=ChaosSimulation->ObservationProduct(false);
+        if(!Product->bEnableFrontLeftLaser){View.State=TEXT("비활성");return View;}
+        Product->ReadWheelLaser(Step,Reading,Active);
+        View.State=Reading.bValid?(Step==2?TEXT("유지 확인"):TEXT("관측 기준 확보")):TEXT("관측 대기");
+        View.Color=Reading.bValid?FLinearColor(.25f,.9f,.5f):FLinearColor(1.f,.65f,.15f);
+        View.Detail=TEXT("조립 목표·합격 기준은 팀원 손목 카메라/Chaos 실행기가 결정합니다.\n붉은 스캔은 해당 관측 단계의 시각화이며 별도의 구체 판정을 사용하지 않습니다.");
+        if(Reading.SampleTime>=0)
+        {
+            View.Evidence=Step==2?FString::Printf(TEXT("장착 위치 오차 %.2f mm · 확인 %.2f s"),Reading.ResidualMm,Reading.SampleTime):
+                FString::Printf(TEXT("기준점 %d개 · 정합 잔차 %.2f mm\n촬영 %.2f s / 확인 %.2f s"),Reading.HitCount,Reading.ResidualMm,Reading.ExposureTime,Reading.SampleTime);
+            View.Detail+=TEXT("\n")+Reading.Source;
+        }
+        else View.Evidence=TEXT("해당 단계의 손목 관측/장착 유지 확인 대기");
+        if(!Reading.Failure.IsEmpty()){View.Evidence+=TEXT("\n")+Reading.Failure;View.Color=FLinearColor(1.f,.65f,.15f);}
+        return View;
     }
     else if(const auto* Cell=IsValid(TestAssemblyLine)?TestAssemblyLine->WheelCell.Get():nullptr)
     {
@@ -237,7 +248,7 @@ void AFactoryRuntime::ToggleWheelCloseup()
     {Status=TEXT("근접 카메라: 휠 조립 라인 연결이 필요합니다.");return;}
     // The close-up is specifically a laser inspection view; enable its supported
     // front-left scan before the next cycle so opening the view is sufficient.
-    if(!bDoorOnlyPreview&&!IsValid(ChaosSimulation))TestAssemblyLine->WheelCell->bLaserScanFrontLeftHub=true;
+    if(!IsDoorCloseup()&&!IsValid(ChaosSimulation))TestAssemblyLine->WheelCell->bLaserScanFrontLeftHub=true;
     if(!IsValid(WheelCloseupCapture))
     {
         WheelCloseupTarget=NewObject<UTextureRenderTarget2D>(this,TEXT("WheelCloseupFeed"));
@@ -280,7 +291,7 @@ void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
         CloseupMeasuredCaptures=CloseupStatsCaptures/Wall;
         CloseupStatsWall=Now;CloseupStatsFrames=CloseupStatsCaptures=0;CloseupStatsSim=0;
     }
-    if(bDoorOnlyPreview&&bDoorInspectionMarkers&&ChaosSimulation)
+    if(IsDoorCloseup()&&bDoorInspectionMarkers&&ChaosSimulation)
     {
         FFactoryDoorInspectionView View;
         if(ChaosSimulation->DoorInspectionFrame(WheelCloseupIndex,View)&&View.Fresh)
@@ -297,7 +308,7 @@ void AFactoryRuntime::UpdateWheelCloseup(float DeltaSeconds)
     if(WheelCloseupCaptureDelay>0&&Now<CloseupNextCaptureReal)return;
     WheelCloseupCaptureDelay=1;
     CloseupNextCaptureReal=Now+(CloseupQuality==0?.2:.1);
-    if(bDoorOnlyPreview)
+    if(IsDoorCloseup())
     {
         int32 Index=INDEX_NONE,JobStage=0;FVector Door,Hinge;FQuat Rotation;FString Stage;
         if(!ChaosSimulation||!ChaosSimulation->DoorCloseupTarget(WheelCloseupIndex,Index,Door,Hinge,Rotation,Stage,JobStage))return;
