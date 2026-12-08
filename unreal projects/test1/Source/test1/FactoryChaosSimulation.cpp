@@ -5,6 +5,7 @@
 #include "PhysicalMaterials/PhysicalMaterial.h"
 #include "FactoryPhysicsConstraint.h"
 #include "FactoryRuntime.h"
+#include "FactoryWheelRecovery.h"
 #include "FactoryAssemblyEquipment.h"
 #include "AutonomousAssemblyLine.h"
 #include "WheelAssemblyCell.h"
@@ -209,6 +210,7 @@ void UFactoryChaosSimulation::Clear()
 }
 void UFactoryChaosSimulation::ReleaseProductBodies()
 {
+    ClearWheelRecovery();
     ReleaseObservationVisuals();
     ClearInstalledPairs();
     for(auto& Pair:Parts)
@@ -496,6 +498,7 @@ void UFactoryChaosSimulation::AddTransferBed(FVector From,FVector To,double Widt
 }
 bool UFactoryChaosSimulation::ConfigureFeed(FFactoryChaosPart& P,const FTransform& Pickup)
 {
+    P.RecoveryNominalTCP=P.TCPInPart;
     auto* B=P.Rigid.Get();if(!B)return false;
     const FVector Station=WheelStation.GetLocation();
     const FVector Side=WheelStation.GetUnitAxis(EAxis::Y);
@@ -954,7 +957,8 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
     if(!Door&&(J.Stage<=1||J.Stage>=4))AdvanceWheelLaser(J,J.Stage<=1?0:J.Stage<=6?1:2,Dt);
     const FTransform Closed=J.TargetInVehicle*CarFrame;
     const FTransform Mount=Door?FactoryDoorHinge::Present(Closed,J.DoorHingeInTarget,Presentation):Closed;
-    if(J.Stage>=2&&J.Stage<=6&&UFactoryPhysicsConstraint::Broken(P->Grip)){Fault(TEXT("파지 연결 이상 · 파손 또는 연결점 허용 오차 초과"),&J);return;}
+    if(J.Stage>=2&&J.Stage<=6&&UFactoryPhysicsConstraint::Broken(P->Grip))
+    {if(BeginWheelRecovery(J))return;Fault(TEXT("파지 연결 이상 · 파손 또는 연결점 허용 오차 초과"),&J);return;}
     auto Next=[&](){++J.Stage;J.Elapsed=J.Stable=0;J.bCommanded=false;};
     const FTransform Pickup=Eyes.Pickup.Valid()?Eyes.Pickup.ObjectWorld:P->SupplyDatum;
     FTransform Goal=P->TCPInPart*Pickup;
@@ -1245,6 +1249,7 @@ void UFactoryChaosSimulation::StepJob(FFactoryChaosJob& J,double Dt)
 void UFactoryChaosSimulation::TickComponent(float Dt,ELevelTick Type,FActorComponentTickFunction* Tick)
 {
     Super::TickComponent(Dt,Type,Tick);
+    if(FParse::Param(FCommandLine::Get(),TEXT("FactoryWheelRecoveryTest"))){TickWheelRecoveryCheck(Dt);return;}
     if(LineOwner.IsValid())return;
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryDoorStationTest"))){TickDoorCheck(Dt);if(TestPhase==99)return;}
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryModuleStationTest"))){TickModuleCheck(Dt);return;}
@@ -1267,8 +1272,11 @@ void UFactoryChaosSimulation::TickComponent(float Dt,ELevelTick Type,FActorCompo
 void UFactoryChaosSimulation::StepProduct(float Dt)
 {
     if(!Vehicle.IsValid())return;
+    for(auto& Pair:WheelRecoveryMachines)if(IsValid(Pair.Value)
+        &&(!bRunning||Pair.Value->Cleared()||Pair.Value->Failed()))Pair.Value->Advance(Dt,false,bRunning);
     Dt=FMath::Min(Dt,UPhysicsSettings::Get()->MaxPhysicsDeltaTime);
     Clock+=Dt;
+    RefreshSafetyActors();
     AdvanceFeeds(Dt);
     UpdateVacuumGrips(Dt);
     Sample();const bool Docked=DriveCarriage(Dt);
@@ -1409,13 +1417,21 @@ void UFactoryChaosSimulation::StepProduct(float Dt)
             }
             if(Busy.Contains(J.Robot.Get()))continue;
             Busy.Add(J.Robot.Get());
+            if(J.WheelRecoveryPhase){AdvanceWheelRecovery(J,Dt);continue;}
+            bool Reserved=false;
+            auto CheckReservation=[&](const UFactoryChaosSimulation* P)
+            {for(const auto& Other:P->Jobs)if(Other.WheelRecoveryPhase&&Other.Robot==J.Robot)Reserved=true;};
+            CheckReservation(LineRoot());for(const UFactoryChaosSimulation* P:LineRoot()->Following)CheckReservation(P);
+            if(Reserved)continue; // The owning recovery has already latched the shared arm's hold pose.
+            if(RecoveryZoneOccupied(J.Robot.Get()))
+            {if(J.bCommanded&&J.Robot.IsValid())J.Robot->Halt();J.bCommanded=false;continue;}
             auto* Arm=J.Robot.Get();
             const int32 Hits=Arm?Arm->TaughtRouteHits:0,Plans=Arm?Arm->PlannedRouteCount:0;
             ON_SCOPE_EXIT { if(Arm){J.RouteHits+=Arm->TaughtRouteHits-Hits;J.OnlinePlans+=Arm->PlannedRouteCount-Plans;} };
             // Inspect the physical connection first so a dropped part is not
             // misreported as a mere tracking error when both happen together.
             if(auto* P=Parts.Find(J.Task.PartId);P&&J.Stage>=2&&J.Stage<=6&&UFactoryPhysicsConstraint::Broken(P->Grip))
-            {Fault(TEXT("파지 연결 이상 · 부품 유지 실패"),&J);return;}
+            {if(BeginWheelRecovery(J))continue;Fault(TEXT("파지 연결 이상 · 부품 유지 실패"),&J);return;}
             FRobotControlFeedback Feedback;
             if(!J.Robot.IsValid()||!J.Robot->StepControlWithFeedback(Dt,Feedback))
             {
@@ -1593,7 +1609,7 @@ FString UFactoryChaosSimulation::ActiveProcessName() const
 }
 FString UFactoryChaosSimulation::Summary() const
 {
-    if(Pipeline && !Following.IsEmpty() && HasActiveLine())return LineWorkText();
+    if(Pipeline && !Following.IsEmpty() && HasActiveLine())return LineWorkText()+TEXT("\n")+WheelRecoverySummary();
     FString Out=FString::Printf(TEXT("Chaos 강체 %d개 · 작업 %d/%d · %.2f초\n차체 구동력 %.0f N · 진공 차압 %.0f Pa\n"),BodyCount,CompletedTasks,OperationCount(),Clock,AppliedTransportForceN,ActualVacuumPressurePa);
     if(Runtime()->bDoorOnlyPreview)Out+=TEXT("문 전용 시험 · 선행 부품은 시험 초기 상태 · 차량 전체 생산 결과 아님\n");
     if(!Failure.IsEmpty())Out+=Failure+TEXT("\n");
@@ -1616,7 +1632,7 @@ FString UFactoryChaosSimulation::Summary() const
         const auto* Spec=FactoryTasks::Find(J.Task.Id);
         Out+=FString::Printf(TEXT("%s · %s · %s · 복구 %d/2\n"),*Runtime()->ObjectName(J.Task.RobotId),Spec?*Spec->Label:*J.Task.Id,J.bComplete?TEXT("연결 유지 확인 완료"):Stages[FMath::Clamp(J.Stage,0,12)],J.RecoveryAttempts);
     }
-    return Out+TEXT("\n체결은 유한 강도 구속 모델입니다. 볼트 축력·접착 경화·응력 품질은 미평가. 물성/충돌 형상은 가정값입니다.");
+    return Out+WheelRecoverySummary()+TEXT("\n체결은 유한 강도 구속 모델입니다. 볼트 축력·접착 경화·응력 품질은 미평가. 물성/충돌 형상은 가정값입니다.");
 }
 void UFactoryChaosSimulation::PublishInspection()
 {
@@ -1635,6 +1651,12 @@ void UFactoryChaosSimulation::PublishInspection()
     {FFactorySensorValue V;V.Id=ProductPrefix+Id;V.Label=ProductPrefix.IsEmpty()?Label:FString::Printf(TEXT("%d호차 · %s"),LineNumber,*Label);
         V.ObjectId=Object;V.Unit=Unit;V.Value=Value;V.SampleTime=Time;V.ClockTime=Clock;V.MaxAge=MaxSampleAge;
         V.Valid=Valid;V.Connected=Vehicle.IsValid();V.Source=Source;R->Inspection().Publish(V);};
+    for(const auto& Job:Jobs)if(Job.WheelRecoveryPhase)
+    {
+        const bool Occupied=RecoveryZoneOccupied(Job.Robot.Get());
+        PublishSource(Job.Task.Id+TEXT(".safety.occupied"),TEXT("회수 구역 작업자·장비 점유"),Job.Task.RobotId,TEXT("0/1"),Occupied?1.:0.,Clock,true,TEXT("가상 구역 센서 · 실제 작업자/장비 위치"));
+        PublishSource(Job.Task.Id+TEXT(".recovery.phase"),TEXT("휠 회수·재공급 단계"),Job.Task.RobotId,TEXT("단계"),Job.WheelRecoveryPhase,Clock,true,TEXT("복구 실행기"));
+    }
     for(const auto& Pair:Parts)
     {
         const auto& P=Pair.Value;
@@ -1741,7 +1763,7 @@ bool UFactoryChaosSimulation::WheelCloseupTarget(int32 PreferredIndex,int32& Whe
     BodyRotation=VehiclePose.GetRotation();
     static const TCHAR* Stages[]={TEXT("공급 접근"),TEXT("파지 확인"),TEXT("상승"),TEXT("운반"),
         TEXT("장착 정렬"),TEXT("직선 삽입"),TEXT("안착 검사"),TEXT("연결 유지 검사"),TEXT("툴 복귀")};
-    Stage=Selected->bComplete?TEXT("완료"):LineStage!=ELineStage::Wheels?TEXT("휠 공정 대기")
+    Stage=Selected->WheelRecoveryPhase?Selected->WheelRecoveryStatus:Selected->bComplete?TEXT("완료"):LineStage!=ELineStage::Wheels?TEXT("휠 공정 대기")
         :Stages[FMath::Clamp(Selected->Stage,0,8)];
     return true;
 }

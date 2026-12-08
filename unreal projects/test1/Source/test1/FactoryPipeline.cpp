@@ -141,6 +141,7 @@ bool FFactoryPipeline::MakePart(UFactoryChaosSimulation& P,const FStockBody& S)
     }
     Part.FeedAxis=S.FeedAxis;Part.FeedGoal=S.FeedGoal;
     Part.SupplyDatum=S.Inlet;
+    Part.RecoveryNominalTCP=Part.TCPInPart;
     Part.SupplyDatum.AddToTranslation(Part.FeedGoal-(S.Shape*S.Inlet).GetLocation());
     return P.ConnectFeedRail(Part);
 }

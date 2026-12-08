@@ -18,6 +18,7 @@ class UPhysicsConstraintComponent;
 class UProceduralMeshComponent;
 class UStaticMeshComponent;
 class UMaterialInstanceDynamic;
+class AFactoryWheelRecovery;
 
 // Sensor output is separate from the Chaos body used as simulation truth.
 // A camera provider can replace the ideal provider without changing the job logic.
@@ -61,6 +62,7 @@ struct FFactoryChaosPart
     FFactoryRobotSettings Settings;
     FFactoryWristSurvey Vision;
     FTransform SupplyDatum=FTransform::Identity;
+    FTransform RecoveryNominalTCP=FTransform::Identity;
     double EmptyToolTravelCm = 0.;
     double ContactPlanWallSeconds = 0.;
     double SeatStationSeconds=0.,TimedCarrySeconds=0.,TimedEmptySeconds=0.,PeakTimedCarryCmS=0.;
@@ -111,6 +113,9 @@ struct FFactoryChaosJob
     FVector LaserOrigin=FVector::ZeroVector,LaserAim=FVector::ZeroVector;
     TArray<FVector> LaserCenterSamples;
     int ResumeStage=-1,RecoveryAttempts=0;
+    int32 WheelRecoveryPhase=0,WheelReplacementCount=0;
+    double WheelRecoverySeconds=0,WheelRecoveryStable=0;
+    FString WheelRecoveryStatus;
     int LoadedDoorAlignments=0;
     int32 RouteHits=0,OnlinePlans=0;
     double PreviousAlignmentResidual=0.;
@@ -186,6 +191,10 @@ public:
     bool ReadWheelLaser(int32 Step,FFactoryChaosLaserReading& Reading,bool& Active) const;
     const UFactoryChaosSimulation* ObservationProduct(bool Door=false) const;
     FString ObservationProductLabel(bool Door=false) const;
+    FString WheelRecoverySummary() const;
+    bool CanResumeWheelRecovery() const;
+    void ResumeWheelRecovery();
+    UPROPERTY(EditAnywhere,Category="Factory|Safety",meta=(Units="cm",ClampMin="50")) double RecoverySafetyRadiusCm=180.;
     bool DoorCloseupTarget(int32 PreferredIndex,int32& Index,FVector& Door,FVector& Hinge,
         FQuat& VehicleRotation,FString& Stage,int32& JobStage) const;
     FString DoorProgressSummary(int32 PreferredIndex) const;
@@ -230,6 +239,17 @@ public:
     void TickDoorCheck(double Dt);
     bool TickCycleCheck();
 private:
+    UPROPERTY(Transient) TMap<FString,TObjectPtr<AFactoryWheelRecovery>> WheelRecoveryMachines;
+    UPROPERTY(Transient) TArray<TObjectPtr<AActor>> RecoveryStockVisuals;
+    bool BeginWheelRecovery(FFactoryChaosJob& Job);
+    void AdvanceWheelRecovery(FFactoryChaosJob& Job,double Dt);
+    bool SupplyRecoveryWheel(FFactoryChaosJob& Job);
+    bool RecoveryZoneOccupied(const ARobotArm* Arm) const;
+    void ClearWheelRecovery();
+    void RefreshSafetyActors();
+    void TickWheelRecoveryCheck(double Dt);
+    TArray<TWeakObjectPtr<AActor>> SafetyActors;
+    double NextSafetyRefresh=0;
     int32 SensorDemoMode=0;
     double SensorDemoStarted=-1;
     double SensorReceivedSample=-1,SensorReceivedAt=-1;
