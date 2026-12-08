@@ -129,6 +129,10 @@ void UFactoryChaosSimulation::AdvanceWheelRecovery(FFactoryChaosJob& Job,double 
     {
         if(!Job.bCommanded)
         {
+            // The released wheel can still overlap the empty gripper for a few
+            // physics steps. Let it settle before retrying the collision check.
+            if(Job.WheelRecoverySeconds-Job.WheelRecoveryStable<.5)return;
+            Job.WheelRecoveryStable=Job.WheelRecoverySeconds;
             Job.Robot->SetMotionPart(nullptr,false,true);Job.Robot->FactoryRouteId.Empty();
             const bool Left=Job.Task.Id.EndsWith(TEXT("fl"))||Job.Task.Id.EndsWith(TEXT("rl"));
             Job.RecoveryTarget=Job.Robot->GetTCPWorld();Job.RecoveryTarget.RemoveScaling();
@@ -137,7 +141,12 @@ void UFactoryChaosSimulation::AdvanceWheelRecovery(FFactoryChaosJob& Job,double 
             // Recovery after a drop is not the calibrated post-mount linear stroke.
             // Use the normal collision-checked empty-arm planner from observed joints.
             if(!Job.Robot->CommandTCPWorld(Job.RecoveryTarget))
-            {Job.WheelRecoveryPhase=4;Job.WheelRecoveryStatus=TEXT("빈팔 후퇴 경로 확보 실패 · 작업자 진입 금지 · ")+Job.Robot->LastStatus;return;}
+            {
+                if(Job.WheelRecoverySeconds>15.)
+                {Job.WheelRecoveryPhase=4;Job.WheelRecoveryStatus=TEXT("빈팔 후퇴 경로 확보 실패 · 작업자 진입 금지 · ")+Job.Robot->LastStatus;}
+                else Job.WheelRecoveryStatus=TEXT("낙하 휠 이격 대기 · 빈팔 후퇴 경로 재확인");
+                return;
+            }
             Job.bCommanded=true;
         }
         FRobotControlFeedback Feedback;
