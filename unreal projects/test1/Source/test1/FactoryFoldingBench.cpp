@@ -2,32 +2,39 @@
 #include "FactoryChaosSimulation.h"
 #include "FactoryPhysicsBody.h"
 #include "FactoryPhysicsConstraint.h"
+#include "FactoryCollisionShape.h"
+#include "StaticMeshResources.h"
 #include "Components/BoxComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "PhysicsEngine/BodySetup.h"
 #include "EngineUtils.h"
 #include "Materials/MaterialInstanceDynamic.h"
 
 namespace
 {
-const FVector Pivot(-20.5,0.,3.8), BackCenter(0.,0.,3.8), BackExtent(20.5,54.5,3.);
-constexpr double BackMassKg=9., OpenDeg=102.;
+const FVector Pivot(-20.5,0.,8.);
+constexpr double BackMassKg=9., TransportDeg=24., OpenDeg=102.;
+// One physical upholstery size for all three donor meshes.
+constexpr double UpholsteryScale=.78;
+FTransform TransportHinge()
+{
+    return FTransform(FQuat(-FVector::RightVector,FMath::DegreesToRadians(TransportDeg)),Pivot);
+}
 constexpr double RailOffsetY=18.;
 const FVector Lugs[]={{-15.,-RailOffsetY,-7.5},{-15.,RailOffsetY,-7.5},{5.,-RailOffsetY,-7.5},{5.,RailOffsetY,-7.5}};
 
-// Fit the donor upholstery into the cassette. The carrier and pivot remain rigid.
-bool AddMesh(AActor* Owner,USceneComponent* Parent,UStaticMesh* Asset,FVector Center,FVector Size,bool Flat=false,bool Metal=false)
+bool AddMesh(AActor* Owner,USceneComponent* Parent,UStaticMesh* Asset,FVector Center,FVector Size,bool Metal=false)
 {
     if(!Asset)return false;
     auto* C=NewObject<UStaticMeshComponent>(Owner,NAME_None,Owner->HasAnyFlags(RF_Transient)?RF_Transient:RF_Transactional);
     Owner->AddInstanceComponent(C);C->SetupAttachment(Parent);C->SetMobility(EComponentMobility::Movable);
     C->SetStaticMesh(Asset);C->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     const auto Bounds=Asset->GetBoundingBox();
-    const FVector Scale=(Flat?FVector(Size.Z,Size.Y,Size.X):Size)/Bounds.GetSize().ComponentMax(FVector(.001));
-    const FQuat Rot(FVector::RightVector,Flat?UE_HALF_PI:0.);
-    C->SetRelativeTransform(FTransform(Rot,Center-Rot.RotateVector(Scale*Bounds.GetCenter()),Scale));
+    const FVector Scale=Size/Bounds.GetSize().ComponentMax(FVector(.001));
+    C->SetRelativeTransform(FTransform(FQuat::Identity,Center-Scale*Bounds.GetCenter(),Scale));
     if(Metal)if(auto* M=LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/DigitalTwin/Camry/FullVehicleTest/Materials/M_FullVehicle_Dark")))
         C->SetMaterial(0,M);
     C->RegisterComponent();return true;
@@ -35,6 +42,36 @@ bool AddMesh(AActor* Owner,USceneComponent* Parent,UStaticMesh* Asset,FVector Ce
 UStaticMesh* Upholstery(const TCHAR* Name)
 {
     return LoadObject<UStaticMesh>(nullptr,*(FString(TEXT("/Game/DigitalTwin/Camry/ProcessModules/Meshes/RearSeat/SM_"))+Name+TEXT("_Seat")));
+}
+bool PlaceBacks(USceneComponent* Hinge)
+{
+    // Both halves share the donor vehicle coordinates. Fit the spine axis in
+    // XZ using the actual vertices; the thickness, bolsters and split stay intact.
+    TArray<UStaticMeshComponent*> Backs;
+    TArray<FVector> Points;
+    for(USceneComponent* Child:Hinge->GetAttachChildren())
+        if(auto* Mesh=Cast<UStaticMeshComponent>(Child))
+        {
+            const auto LOD=UFactoryCollisionShape::ReadableLOD0(Mesh->GetStaticMesh());
+            if(!LOD)return false;
+            const auto& P=LOD->VertexBuffers.PositionVertexBuffer;
+            for(uint32 I=0;I<P.GetNumVertices();++I)Points.Add(FVector(P.VertexPosition(I)));
+            Backs.Add(Mesh);
+        }
+    if(Backs.Num()!=2||Points.IsEmpty())return false;
+    FVector Mean=FVector::ZeroVector;
+    for(const FVector& P:Points)Mean+=P;
+    Mean/=Points.Num();
+    double XZ=0.,XX=0.,ZZ=0.;
+    for(const FVector& P:Points){const FVector D=P-Mean;XZ+=D.X*D.Z;XX+=D.X*D.X;ZZ+=D.Z*D.Z;}
+    const FQuat Flat(FVector::RightVector,.5*FMath::Atan2(2.*XZ,XX-ZZ));
+    // Choose the principal direction pointing from the hinge to the headrest.
+    const FQuat IntoFrame=Flat.RotateVector(FVector::UpVector).X<0. ? FQuat(FVector::RightVector,PI)*Flat : Flat;
+    FBox Bounds(ForceInit);
+    for(const FVector& P:Points)Bounds+=IntoFrame.RotateVector(P)*UpholsteryScale;
+    const FVector Offset(-Bounds.Min.X,-Bounds.GetCenter().Y,-Bounds.Min.Z);
+    for(auto* Mesh:Backs)Mesh->SetRelativeTransform(FTransform(IntoFrame,Offset,FVector(UpholsteryScale)));
+    return true;
 }
 }
 
@@ -82,25 +119,43 @@ AFactoryFoldingBench* AFactoryFoldingBench::BindAt(AActor* Car,const FTransform&
     if(!Bind(Bench,TEXT("Seat_Folding_Bench"))||!Bind(Jig,JigId))return Fail();
     auto* Cube=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cube"));
     for(double Side:{-1.,1.})
-        if(!AddMesh(Jig,Jig->GetRootComponent(),Cube,FVector(-5,Side*RailOffsetY,-11.08),FVector(26,4,7),false,true))return Fail();
+        if(!AddMesh(Jig,Jig->GetRootComponent(),Cube,FVector(-5,Side*RailOffsetY,-11.08),FVector(26,4,7),true))return Fail();
     if(!Bench->PrepareFoldedStock())return Fail();
     return Bench;
 }
 
 bool AFactoryFoldingBench::PrepareFoldedStock()
 {
-    if(BackVisual)return true;
     auto* Cube=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cube"));
     auto* Base=GetRootComponent();
-    if(!AddMesh(this,Base,Upholstery(TEXT("Seat_Rear_Cushion")),FVector(0,0,-2.5),FVector(42,110,8)))return false;
-    for(double Side:{-1.,1.})
-        if(!AddMesh(this,Base,Cube,FVector(0,Side*56.25,0),FVector(44,1.5,15),false,true))return false;
-    if(!AddMesh(this,Base,Cube,FVector(0,0,-6.5),FVector(44,112,2),false,true))return false;
-    BackVisual=NewObject<USceneComponent>(this,NAME_None,HasAnyFlags(RF_Transient)?RF_Transient:RF_Transactional);
-    AddInstanceComponent(BackVisual);BackVisual->SetMobility(EComponentMobility::Movable);
-    BackVisual->SetupAttachment(Base);BackVisual->SetRelativeLocation(BackCenter);BackVisual->RegisterComponent();
-    return AddMesh(this,BackVisual,Upholstery(TEXT("Seat_Rear_Back_L")),FVector(0,-27.2,0),FVector(41,54,6),true)
-        && AddMesh(this,BackVisual,Upholstery(TEXT("Seat_Rear_Back_R")),FVector(0,27.2,0),FVector(41,54,6),true);
+    auto* Cushion=Upholstery(TEXT("Seat_Rear_Cushion"));
+    if(!Cushion)return false;
+    if(!BackVisual)
+    {
+        if(!AddMesh(this,Base,Cushion,FVector::ZeroVector,Cushion->GetBoundingBox().GetSize()*UpholsteryScale))return false;
+        for(double Side:{-1.,1.})
+            if(!AddMesh(this,Base,Cube,FVector(0,Side*56.25,0),FVector(44,1.5,15),true))return false;
+        if(!AddMesh(this,Base,Cube,FVector(0,0,-6.5),FVector(44,112,2),true))return false;
+        BackVisual=NewObject<USceneComponent>(this,NAME_None,HasAnyFlags(RF_Transient)?RF_Transient:RF_Transactional);
+        AddInstanceComponent(BackVisual);BackVisual->SetMobility(EComponentMobility::Movable);
+        BackVisual->SetupAttachment(Base);BackVisual->RegisterComponent();
+        for(auto* Name:{TEXT("Seat_Rear_Back_L"),TEXT("Seat_Rear_Back_R")})
+        {
+            auto* Asset=Upholstery(Name);
+            if(!Asset||!AddMesh(this,BackVisual,Asset,FVector::ZeroVector,Asset->GetBoundingBox().GetSize()*UpholsteryScale))return false;
+        }
+    }
+    const auto Bounds=Cushion->GetBoundingBox();
+    for(USceneComponent* C:Base->GetAttachChildren())if(auto* Mesh=Cast<UStaticMeshComponent>(C);Mesh&&Mesh->GetStaticMesh()==Cushion)
+        Mesh->SetRelativeTransform(FTransform(FQuat::Identity,FVector(0,0,-5.5+Bounds.GetExtent().Z*UpholsteryScale)-
+            Bounds.GetCenter()*UpholsteryScale,FVector(UpholsteryScale)));
+    BackVisual->SetRelativeTransform(TransportHinge());
+    return PlaceBacks(BackVisual);
+}
+void AFactoryFoldingBench::PostRegisterAllComponents()
+{
+    Super::PostRegisterAllComponents();
+    if(BackVisual && !BaseBody && !InletPose.IsSet() && ActorHasTag(TEXT("FactoryP2FoldedStock")))PrepareFoldedStock();
 }
 void AFactoryFoldingBench::ReturnSupply(bool Shipped)
 {
@@ -110,11 +165,14 @@ void AFactoryFoldingBench::ReturnSupply(bool Shipped)
     if(IsValid(BackBody)){BackBody->Visual.Reset();BackBody->Destroy();}
     if(IsValid(Jig))Jig->Destroy();
     BackBody=BaseBody=JigBody=nullptr;Jig=nullptr;JigMount=nullptr;
-    BackVisual->AttachToComponent(GetRootComponent(),FAttachmentTransformRules::KeepRelativeTransform);
-    BackVisual->SetRelativeTransform(FTransform(BackCenter));
+    if(BackVisual)
+    {
+        BackVisual->AttachToComponent(GetRootComponent(),FAttachmentTransformRules::KeepRelativeTransform);
+        BackVisual->SetRelativeTransform(TransportHinge());
+    }
     DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
     SetActorTransform(InletPose.GetValue());SetActorHiddenInGame(Shipped);
-    VehicleFrame=nullptr;Elapsed=Settled=Hold=0.;Pickups=0;bHeld=false;InletPose.Reset();
+    VehicleFrame=nullptr;Elapsed=Settled=Hold=HingeIntegral=0.;FoldedGeometry.Invalidate();ReplaceUninstalledStock();InletPose.Reset();
 }
 void AFactoryFoldingBench::AppendDatums(TArray<FFactorySeatMountPoint>& Out)
 {
@@ -123,6 +181,13 @@ void AFactoryFoldingBench::AppendDatums(TArray<FFactorySeatMountPoint>& Out)
 void AFactoryFoldingBench::SampleGrip(bool Gripped)
 {
     if(Gripped&&!bHeld)++Pickups;
+    if(Gripped && BackVisual && !BackBody)
+    {
+        const FVector Spine=BackVisual->GetRelativeTransform().GetUnitAxis(EAxis::X);
+        const double Angle=FMath::RadiansToDegrees(FMath::Atan2(Spine.Z,Spine.X));
+        if(!TransportAngles.IsSet())TransportAngles=FVector2D(Angle,Angle);
+        else {TransportAngles->X=FMath::Min(TransportAngles->X,Angle);TransportAngles->Y=FMath::Max(TransportAngles->Y,Angle);}
+    }
     bHeld=Gripped;
 }
 void AFactoryFoldingBench::BindJig(AFactoryPhysicsBody* Body,UPhysicsConstraintComponent* CarMount)
@@ -149,8 +214,9 @@ bool AFactoryFoldingBench::StartHinge(FFactoryChaosPart& Part)
 {
     if(!Part.bMounted || UFactoryPhysicsConstraint::Broken(Part.Mount) || IsValid(Part.Grip) || Pickups!=1 || !BackVisual)return false;
     BaseBody=Part.Rigid.Get();
+    FoldedGeometry=BaseBody->Body->GetBodySetup()->BodySetupGuid;
     const FTransform Base=BaseBody->VisualPose();
-    const FTransform AtRest=FTransform(BackCenter)*Base;
+    const FTransform AtRest=TransportHinge()*Base;
     if(!BackVisual->GetComponentTransform().Equals(AtRest,.2))return false;
     FActorSpawnParameters Spawn;Spawn.Owner=this;Spawn.ObjectFlags|=RF_Transient;
     Spawn.SpawnCollisionHandlingOverride=ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
@@ -160,10 +226,19 @@ bool AFactoryFoldingBench::StartHinge(FFactoryChaosPart& Part)
     // rigid velocity field and total mass. No assembly motion is replayed.
     BackVisual->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
     BackBody->PartId=TEXT("접이식 후석 등받이");BackBody->Visual=BackVisual;
-    BackBody->ConfigureBox(BackVisual->GetComponentTransform(),BackExtent,BackMassKg,true);
-    BackBody->Body->SetPhysicsLinearVelocity(BaseBody->Body->GetPhysicsLinearVelocityAtPoint(AtRest.GetLocation()));
+    const FBox BackBounds=AFactoryPhysicsBody::VisibleBounds(BackVisual);
+    BackBody->ShapeInVisual=FTransform(BackBounds.GetCenter());
+    BackBody->ConfigureBox(BackBody->ShapeInVisual*AtRest,BackBounds.GetExtent(),BackMassKg,false);
+    if(!CastChecked<UFactoryCollisionShape>(BackBody->Body)->UseComponentHulls(BackVisual,BackBounds))return false;
+    BackBody->EnableDynamics(true);
+    BackBody->Body->SetPhysicsLinearVelocity(BaseBody->Body->GetPhysicsLinearVelocityAtPoint(BackBody->Body->GetCenterOfMass()));
     BackBody->Body->SetPhysicsAngularVelocityInRadians(BaseBody->Body->GetPhysicsAngularVelocityInRadians());
+    // Remove the two deployed hulls from the locked compound. Keep the same
+    // carriage origin and rebind the four-lug mount before the next solver step.
+    const FVector Origin=BaseBody->ShapeInVisual.GetLocation();
+    if(!CastChecked<UFactoryCollisionShape>(BaseBody->Body)->UseComponentHulls(GetRootComponent(),FBox(Origin-FVector(1.),Origin+FVector(1.))))return false;
     BaseBody->MassKg=TransportMassKg-BackMassKg;BaseBody->Body->SetMassOverrideInKg(NAME_None,BaseBody->MassKg,true);
+    Part.Mount->SetConstrainedComponents(BaseBody->Body,NAME_None,JigBody->Body,NAME_None);
     const FTransform Anchor(FRotationMatrix::MakeFromX(-Base.GetUnitAxis(EAxis::Y)).ToQuat(),Base.TransformPosition(Pivot));
     Hinge=AFactoryPhysicsBody::Connect(this,BackBody->Body,BaseBody->Body,Anchor,7000.,650.);
     if(!Hinge)return false;
@@ -203,8 +278,19 @@ EFactoryModuleStep AFactoryFoldingBench::Deploy(FFactoryChaosPart& Part,double D
     {
         const FVector Lever=BackBody->Body->GetCenterOfMass()-Pose.TransformPosition(Pivot);
         const double WeightMoment=FVector::DotProduct(FVector::CrossProduct(Lever,FVector(0,0,BackMassKg*GetWorld()->GetGravityZ())),Axis)*.0001;
-        const double Target=FMath::Min(OpenDeg,Elapsed*24.);
-        const double Nm=FMath::Clamp(155.*FMath::DegreesToRadians(Target-Deg)-35.*Rate-WeightMoment,-75.,75.);
+        const double Target=FMath::Min(OpenDeg,TransportDeg+Elapsed*24.);
+        const double TargetRate=Target<OpenDeg?FMath::DegreesToRadians(24.):0.;
+        const double Error=FMath::DegreesToRadians(Target-Deg);
+        const FVector AxisInMass=BackBody->Body->GetBodyInstance()->GetMassSpaceToWorldSpace().InverseTransformVectorNoScale(Axis);
+        const double Inertia=FMath::Max(.05,.0001*(FVector::DotProduct(AxisInMass*AxisInMass,BackBody->Body->GetInertiaTensor())+
+            BackMassKg*FVector::CrossProduct(Lever,Axis).SizeSquared()));
+        // Discrete, critically damped torque control at the measured control
+        // interval. Use the inertia of the two actual backrest hulls about the hinge.
+        constexpr double Omega=8.;
+        const double P=Inertia*Omega*Omega,D=2.*Inertia*Omega;
+        const double Den=1.+Dt*(D+P*Dt)/Inertia;
+        if(Target==OpenDeg && FMath::Abs(Error)<.12)HingeIntegral=FMath::Clamp(HingeIntegral+Error*Dt,-.20,.20);
+        const double Nm=FMath::Clamp((P*(Error-Dt*Rate)+D*(TargetRate-Rate)+P*2.*HingeIntegral)/Den-WeightMoment,-75.,75.);
         BackBody->Body->AddTorqueInRadians(Axis*(Nm*10000.));
         BaseBody->Body->AddTorqueInRadians(-Axis*(Nm*10000.));
         Settled=FMath::Abs(Deg-OpenDeg)<.45 && FMath::Abs(Rate)<.025?Settled+Dt:0.;
@@ -215,7 +301,7 @@ EFactoryModuleStep AFactoryFoldingBench::Deploy(FFactoryChaosPart& Part,double D
             if(!Latch){Status=TEXT("후석 등받이 잠금 연결 생성 실패");return EFactoryModuleStep::Failed;}
         }
     }
-    if(Elapsed>16.){Status+=TEXT(" · 제한 시간 내 잠금 실패 · 접촉 ")+BackBody->LastContact;return EFactoryModuleStep::Failed;}
+    if(Elapsed>16.){Status+=FString::Printf(TEXT(" · 제한 시간 내 잠금 실패 · 속도 %.2f°/s · 접촉 %s"),FMath::RadiansToDegrees(Rate),*BackBody->LastContact);return EFactoryModuleStep::Failed;}
     return EFactoryModuleStep::Running;
 }
 void AFactoryFoldingBench::Record(FJsonObject& Out) const
@@ -224,6 +310,13 @@ void AFactoryFoldingBench::Record(FJsonObject& Out) const
     Out.SetNumberField(TEXT("observed_pickups"),Pickups);
     Out.SetNumberField(TEXT("folded_transport_mass_kg"),TransportMassKg);
     Out.SetNumberField(TEXT("backrest_mass_kg"),BackMassKg);
+    Out.SetNumberField(TEXT("transport_backrest_deg"),TransportDeg);
+    Out.SetNumberField(TEXT("upholstery_uniform_scale"),UpholsteryScale);
+    if(TransportAngles.IsSet())
+    {
+        Out.SetNumberField(TEXT("measured_transport_min_deg"),TransportAngles->X);
+        Out.SetNumberField(TEXT("measured_transport_max_deg"),TransportAngles->Y);
+    }
     if(IsValid(BaseBody)&&IsValid(JigBody))
     {
         const auto Base=BaseBody->VisualPose(),Receiver=JigBody->VisualPose();

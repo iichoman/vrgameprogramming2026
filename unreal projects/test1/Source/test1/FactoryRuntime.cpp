@@ -434,6 +434,12 @@ void AFactoryRuntime::RecoverAssemblyAfterReload()
         }
     }
 }
+void AFactoryRuntime::SetAutoPathPlanningEnabled(bool Enabled)
+{
+    if(bAutoPlanAssemblyPaths==Enabled)return;
+    bAutoPlanAssemblyPaths=Enabled;bNeedsPanel=true;
+    if(ChaosSimulation)ChaosSimulation->RefreshSeatDockPlans();
+}
 void AFactoryRuntime::Tick(float Dt)
 {
     Super::Tick(Dt);

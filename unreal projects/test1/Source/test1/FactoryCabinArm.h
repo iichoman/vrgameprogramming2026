@@ -27,7 +27,7 @@ public:
         const AFactoryPhysicsBody* ProjectedPart=nullptr,const FTransform* ProjectedPose=nullptr) const;
     void DisplayPose(const FTransform& Shoe);
     void GuideForearmThrough(const FVector& WorldCentre,double Side,bool RaisedShoulder=false);
-    void ClearAperture(){ApertureSide=0.;ElbowRoute.Reset();}
+    void ClearAperture(){ApertureSide=0.;UseElbowRoute({});}
     struct FElbowSample
     {
         FTransform Shoe;
@@ -40,7 +40,7 @@ public:
         const FTransform& PayloadPose,TArray<FElbowSample>& Samples,FString& Blocker,const FFactorySeatClearance& Scene,int32 Leg,
         const FElbowSample* Hint=nullptr,bool Limited=false) const;
     void SetTrackingLeg(int32 Leg){TrackingLeg=Leg;}
-    void UseElbowRoute(TArray<FElbowSample> Samples){ElbowRoute=MoveTemp(Samples);}
+    void UseElbowRoute(TArray<FElbowSample> Samples);
     const TArray<FElbowSample>& GetElbowRoute() const {return ElbowRoute;}
     bool ValidateRoute(const TArray<FElbowSample>& Samples,const FFactorySeatClearance& Scene,FString& Obstacle) const;
 private:
@@ -53,6 +53,7 @@ private:
     FVector ApertureLocal=FVector::ZeroVector;
     double ApertureSide=0.;
     TArray<FElbowSample> ElbowRoute;
+    TMap<int32,TArray<int32>> SamplesByLeg;
     int32 TrackingLeg=0;
     bool CheckTransition(const FElbowSample& From,const FElbowSample& To,const FFactorySeatClearance& Scene,FString& Blocker) const;
     bool PlaceLinks(const FVector& C,const FVector& Direction,FVector& A,FVector& B) const;

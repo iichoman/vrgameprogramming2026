@@ -135,6 +135,7 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
         if (!R || !R->TestAssemblyLine) return;
         R->TestAssemblyLine->ConfigureIncidentDemo(0);
         R->ResetCycle();
+        if(FParse::Param(FCommandLine::Get(),TEXT("FactoryAutoWheelCycle")))R->SetAutoPathPlanningEnabled(true);
         // Exercise an independent build/reset before the actual run. Inspect
         // the scene after restoration so stray seat patches cannot pass simply
         // because the underlying workpiece still has valid rail geometry.
@@ -178,7 +179,6 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
             if(Selection.IsEmpty()){Failure=TEXT("시험 부품 목록이 비었습니다");Finish();return;}
             if(FParse::Param(FCommandLine::Get(),TEXT("FactoryUpstreamFixture")))
             {
-                if(!Single){Failure=TEXT("선행 조립 시험 치구에는 단일 부품을 지정해야 합니다");Finish();return;}
                 TArray<FString> Upstream;
                 FString Inputs;
                 if(FParse::Value(FCommandLine::Get(),TEXT("FactoryUpstreamParts="),Inputs,false))
@@ -187,12 +187,17 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
                     for(const auto& Name:Names)
                     {
                         const FString Id=TEXT("module:")+Name;
-                        if(!ModuleSequence.Contains(Id) || Upstream.Contains(Id) || Id==Selection[0])
+                        if(!ModuleSequence.Contains(Id) || Upstream.Contains(Id) || Selection.Contains(Id))
                         {Failure=TEXT("유효하지 않은 선행 부품 · ")+Id;Finish();return;}
                         Upstream.Add(Id);
                     }
                 }
-                else for(const auto& Id:ModuleSequence){if(Id==Selection[0])break;Upstream.Add(Id);}
+                else for(const auto& Id:ModuleSequence)
+                {
+                    if(Id==Selection[0])break;
+                    if(Selection.Contains(Id)){Failure=TEXT("선행 치구에 포함된 작업 부품 · ")+Id;Finish();return;}
+                    Upstream.Add(Id);
+                }
                 if(!InstallStationTestFixture(Upstream)){Finish();return;}
             }
             ModuleSequence=MoveTemp(Selection);

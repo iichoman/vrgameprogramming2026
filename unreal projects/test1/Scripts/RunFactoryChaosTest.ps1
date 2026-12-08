@@ -52,7 +52,7 @@ if($PSBoundParameters.ContainsKey('SeatFixtureRank') -and !$PlanSeatIngress){thr
 if($UpstreamReport -and !$WithUpstreamFixture){throw 'UpstreamReport requires WithUpstreamFixture.'}
 if($UpstreamParts -and !$WithUpstreamFixture){throw 'UpstreamParts requires WithUpstreamFixture.'}
 if($WithUpstreamFixture){
-    if(!(($Mode -eq 'Cabin' -and $ModuleCase -and !$ModuleCases) -or ($Mode -eq 'Doors' -and !$UpstreamParts))){throw 'WithUpstreamFixture requires one Cabin case or the complete Doors input fixture.'}
+    if(!(($Mode -eq 'Cabin' -and ($ModuleCase -or $ModuleCases)) -or ($Mode -eq 'Doors' -and !$UpstreamParts))){throw 'WithUpstreamFixture requires selected Cabin cases or the complete Doors input fixture.'}
     if($Mode -eq 'Cabin' -and !$ReportTag){$ReportTag=if($Map -eq 'factory_p2'){'P2Upstream'}else{'Upstream'}}
 }
 if(!$TimeoutSeconds){$TimeoutSeconds=if($TwoProducts){7200}elseif($Mode -in 'Cycle','Cabin','Doors'){3600}else{600}}
@@ -113,7 +113,7 @@ if($Map -eq 'factory_p2'){
     if($Mode -eq 'Cabin' -and !$ReportTag){$ReportTag='P2'}
 }
 $comparisonSuffix=if($PSBoundParameters.ContainsKey('ModuleTravelRatio')){'_travel_'+[Math]::Round(1000*$ModuleTravelRatio,[MidpointRounding]::AwayFromZero)}else{''}
-if($ReportTag -and $Mode -ne 'Cabin'){throw 'ReportTag requires -Mode Cabin.'}
+if($ReportTag -and $Mode -notin 'Cabin','Doors'){throw 'ReportTag requires -Mode Cabin or Doors.'}
 $tagSuffix=if($ReportTag){'_'+$ReportTag}else{''}
 $wheelSuffix=if($WheelCase){'_'+$WheelCase+$(if($WheelPathMode -eq 'Preset'){'_Preset'})+$(if($StockWheelSupply){'_Stock'})}elseif($WheelsOnly){if($EditorPIE){'_WheelsPIE'}else{'_Wheels'}}else{''}
 $mapSuffix=if($Map -eq 'factory_p2' -and $TwoProducts){'_P2Pipeline'}elseif($Map -eq 'factory_p2' -and $Mode -ne 'Cabin'){'_P2'}else{''}
@@ -137,7 +137,7 @@ if($EditorPIE){
     $windowStyle='Normal'
 }else{$arguments+='-nullrhi'}
 if($AutoWheelCycle){
-    if($Mode -notin 'Cycle','Doors' -or $WheelCase){throw 'AutomaticPaths requires a Cycle or Doors test.'}
+    if($Mode -notin 'Cycle','Cabin','Doors' -or $WheelCase){throw 'AutomaticPaths requires a Cycle, Cabin or Doors test.'}
     $arguments+='-FactoryAutoWheelCycle'
 }
 if(($WheelsOnly -or $Disturbance -ne 'None') -and $Mode -ne 'Cycle'){throw 'WheelsOnly and Disturbance require -Mode Cycle.'}
@@ -188,7 +188,7 @@ if($ModuleCases){
 }
 if($ReportTag){
     $arguments+="-FactoryReportTag=$ReportTag"
-    $reports.Cabin=[IO.Path]::GetFileNameWithoutExtension($reports.Cabin)+$tagSuffix+'.json'
+    $reports[$Mode]=[IO.Path]::GetFileNameWithoutExtension($reports[$Mode])+$tagSuffix+'.json'
 }
 if($Disturbance -eq 'ImpulseRecovery'){$arguments+='-FactoryChaosRecoveryTest'}
 if($Disturbance -eq 'BrokenGrip'){$arguments+='-FactoryChaosBreakGripTest'}

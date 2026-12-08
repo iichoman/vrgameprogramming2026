@@ -15,28 +15,35 @@
 // coordinates. Each point is on the cooked part surface, including holes in the shell.
 const TArray<AFactoryPhysicsBody::FOpticalLandmark>& AFactoryPhysicsBody::OpticalLandmarks()
 {
-    if(SurveyedLandmarks.IsSet())return SurveyedLandmarks.GetValue();
-    auto& Points=SurveyedLandmarks.Emplace();
+    PrepareOpticalLandmarks(MAX_int32,TNumericLimits<double>::Max());
+    return SurveyedLandmarks.GetValue();
+}
+bool AFactoryPhysicsBody::PrepareOpticalLandmarks(int32 RayBudget,double Deadline)
+{
+    if(!SurveyedLandmarks.IsSet())SurveyedLandmarks.Emplace();
+    auto& Points=SurveyedLandmarks.GetValue();
+    const int HalfGrid=PartId.StartsWith(TEXT("vehicle_"))?4:2;
+    const int Width=2*HalfGrid+1,FaceSize=Width*Width,Count=6*FaceSize;
+    if(NextLandmarkRay>=Count)return true;
     const FTransform Frame=Body->GetComponentTransform();
     const FVector Extent=Body->GetUnscaledBoxExtent();
-    const int HalfGrid=PartId.StartsWith(TEXT("vehicle_"))?4:2;
     FCollisionQueryParams Params(SCENE_QUERY_STAT(FactoryOpticalSurvey),false);
-    for(int Axis=0;Axis<3;++Axis)for(double Sign:{-1.,1.})
+    for(int32 Work=0;Work<RayBudget && NextLandmarkRay<Count;++Work)
     {
+        if(Work && FPlatformTime::Seconds()>=Deadline)break;
+        const int Ray=NextLandmarkRay++,Face=Ray/FaceSize,Axis=Face/2;
+        const double Sign=Face%2?1.:-1.;
+        const int I=Ray%FaceSize/Width-HalfGrid,J=Ray%Width-HalfGrid;
         const int U=(Axis+1)%3,V=(Axis+2)%3;
-        for(int I=-HalfGrid;I<=HalfGrid;++I)for(int J=-HalfGrid;J<=HalfGrid;++J)
-        {
-            FVector From=FVector::ZeroVector;From[Axis]=Sign*(Extent[Axis]+8.);
-            From[U]=.82*I*Extent[U]/HalfGrid;From[V]=.82*J*Extent[V]/HalfGrid;
-            FVector To=From;To[Axis]=-From[Axis];
-            FHitResult Hit;
-            if(Body->LineTraceComponent(Hit,Frame.TransformPosition(From),Frame.TransformPosition(To),Params)
-                && !Hit.bStartPenetrating)
-                Points.Add({ShapeInVisual.TransformPosition(Frame.InverseTransformPosition(Hit.ImpactPoint)),
-                    ShapeInVisual.TransformVectorNoScale(Frame.InverseTransformVectorNoScale(Hit.ImpactNormal))});
-        }
+        FVector From=FVector::ZeroVector;From[Axis]=Sign*(Extent[Axis]+8.);
+        From[U]=.82*I*Extent[U]/HalfGrid;From[V]=.82*J*Extent[V]/HalfGrid;
+        FVector To=From;To[Axis]=-From[Axis];
+        FHitResult Hit;
+        if(Body->LineTraceComponent(Hit,Frame.TransformPosition(From),Frame.TransformPosition(To),Params) && !Hit.bStartPenetrating)
+            Points.Add({ShapeInVisual.TransformPosition(Frame.InverseTransformPosition(Hit.ImpactPoint)),
+                ShapeInVisual.TransformVectorNoScale(Frame.InverseTransformVectorNoScale(Hit.ImpactNormal))});
     }
-    return Points;
+    return NextLandmarkRay==Count;
 }
 
 namespace
@@ -173,6 +180,9 @@ bool UFactoryWristCamera::Expose(AFactoryPhysicsBody& Target,const FVector& Nomi
         return false;
     }
     const double Focal=640./FMath::Tan(.5*FMath::DegreesToRadians(FMath::Clamp(HorizontalFovDeg,15.,140.)));
+    if((Target.PartId.StartsWith(TEXT("vehicle_")) || Target.PartId.StartsWith(TEXT("module:Seat_"))) &&
+        !Target.PrepareOpticalLandmarks(16,FPlatformTime::Seconds()+.002))
+    {R.Reason=TEXT("부품 표면 기준점 준비 중");return false;}
     const auto& Markers=Target.OpticalLandmarks();
     FCollisionQueryParams Query(SCENE_QUERY_STAT(FactoryWristDepth),false);
     // The physics proxies and blocking infrastructure are the optical scene. Art/render

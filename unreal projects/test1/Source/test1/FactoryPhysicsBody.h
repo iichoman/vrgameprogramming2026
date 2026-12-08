@@ -30,6 +30,7 @@ public:
     FTransform ShapeInVisual=FTransform::Identity;
     struct FOpticalLandmark {FVector Point,Normal;};
     const TArray<FOpticalLandmark>& OpticalLandmarks();
+    bool PrepareOpticalLandmarks(int32 RayBudget,double Deadline);
     bool Configure(USceneComponent* Root,const FString& Id,double Mass,const FBox& LocalBounds);
     void ConfigureBox(const FTransform& Pose,FVector Extent,double Mass,bool Simulate);
     FTransform VisualPose() const;
@@ -50,6 +51,7 @@ public:
     static void Release(UPhysicsConstraintComponent*& Joint);
 private:
     TOptional<TArray<FOpticalLandmark>> SurveyedLandmarks;
+    int32 NextLandmarkRay=0;
     UFUNCTION() void Contact(UPrimitiveComponent* HitComponent,AActor* OtherActor,UPrimitiveComponent* OtherComponent,FVector Impulse,const FHitResult& Hit);
     struct FVisualCollision {ECollisionEnabled::Type Enabled; ECollisionResponse Optical;};
     TMap<TWeakObjectPtr<UPrimitiveComponent>,FVisualCollision> OriginalCollision;

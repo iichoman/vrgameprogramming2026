@@ -7,6 +7,8 @@
 // Geometry and motion collision share these bindings. No OEM calibration claim.
 namespace DoorGripperGeometry
 {
+inline constexpr double PadOffsetCm=16.;
+inline constexpr double PadRadiusCm=3.;
 inline void Configure(ARobotArm& Arm)
 {
     const int Index=Arm.MeshBindings.IndexOfByPredicate([](const auto& B)
@@ -18,7 +20,8 @@ inline void Configure(ARobotArm& Arm)
     {FRobotMeshBinding B;B.Mesh=Mesh;B.JointIndex=5;B.RelativePoseCm=FTransform(FQuat::Identity,P,Size/100.)*Arm.ToolInLastJointCm;return B;};
     Arm.MeshBindings[Index]=Binding(Cube,FVector(0,0,5),FVector(44,44,4));
     Arm.MeshBindings.Add(Binding(Cylinder,FVector(0,0,16),FVector(10,10,18)));
-    for(double X:{-16.,16.})for(double Y:{-16.,16.})Arm.MeshBindings.Add(Binding(Cylinder,FVector(X,Y,0),FVector(6,6,8)));
+    for(double X:{-PadOffsetCm,PadOffsetCm})for(double Y:{-PadOffsetCm,PadOffsetCm})
+        Arm.MeshBindings.Add(Binding(Cylinder,FVector(X,Y,0),FVector(2.*PadRadiusCm,2.*PadRadiusCm,8)));
     Arm.CalibrationSource+=TEXT(" Door vacuum tool: 44 cm plate, four pads, existing flange/TCP; demonstration geometry.");
 }
 }

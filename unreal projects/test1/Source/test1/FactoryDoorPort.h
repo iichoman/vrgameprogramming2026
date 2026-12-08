@@ -3,6 +3,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "FactoryCollisionShape.h"
+#include "DoorGripperGeometry.h"
 #include "StaticMeshResources.h"
 
 // Fit the existing square suction head to the painted skin in the controlled
@@ -72,7 +73,7 @@ inline bool Build(USceneComponent* Root,const FTransform& MountWorld,const FTran
     const FVector NominalX=MountWorld.InverseTransformVectorNoScale(NominalToolWorld.RotateVector(FVector::ForwardVector));
     const FVector NominalAxisX=FVector::VectorPlaneProject(NominalX,Outward).GetSafeNormal();
     if(NominalAxisX.IsNearlyZero())return false;
-    constexpr double PadPitchCm=16; // DoorGripperGeometry: four centers at (+/-16,+/-16)
+    constexpr double PadPitchCm=DoorGripperGeometry::PadOffsetCm;
     constexpr double TipToTcpCm=4; // 8 cm cylinders centered at TCP Z=0
     constexpr double MaxTipGapCm=1; // assumed compliance range, not measured seal integrity
     double BestScore=TNumericLimits<double>::Max();

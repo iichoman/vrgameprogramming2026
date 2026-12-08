@@ -121,6 +121,13 @@ void UFactoryChaosSimulation::RecordPartMeasurements(FJsonObject& Row,const FFac
         Row.SetStringField(TEXT("mount_in_camera_cm"),(Part.MountInVehicle*Car.ObjectWorld).GetRelativeTransform(Car.CameraWorld).ToString());
     }
     if(Part.SeatStationSeconds>0.)Row.SetNumberField(TEXT("seat_station_active_sim_s"),Part.SeatStationSeconds);
+    if(Part.DockPlan)
+    {
+        Row.SetNumberField(TEXT("prearrival_spans_reused"),Part.DockPlannedSpans);
+        Row.SetNumberField(TEXT("prearrival_matching_bodies"),Part.DockMatchedBodies);
+        Row.SetNumberField(TEXT("prearrival_worker_wall_s"),Part.DockWorkerSeconds);
+        Row.SetNumberField(TEXT("dock_initialize_wall_s"),Part.DockInitializeWallSeconds);
+    }
     if(Part.SeatIngressSeconds>0.)Row.SetNumberField(TEXT("rear_aperture_sim_s"),Part.SeatIngressSeconds);
     if(Part.SeatPlannedPoses>0 || Part.SeatSearchSeconds>0.)
     {

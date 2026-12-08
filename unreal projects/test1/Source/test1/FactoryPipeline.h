@@ -28,6 +28,7 @@ struct FFactoryPipeline
         bool CCD=false;
         FFactoryRobotSettings Settings;
         TArray<FFactorySeatMountPoint> Datums;
+        TSharedPtr<FFactorySeatDockPlan> DockPlan;
         TStrongObjectPtr<UBodySetup> Geometry;
         TArray<FSurface> Surfaces;
     };

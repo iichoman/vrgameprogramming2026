@@ -45,7 +45,7 @@ void FFactoryPipeline::Capture(UFactoryChaosSimulation& First)
             S.Type=Part->Type; S.Grip=Part->TCPInPart; S.Mount=Part->MountInVehicle;
             S.Hinge=Part->DoorHingeInPart; S.FeedGoal=Part->FeedGoal; S.FeedAxis=Part->FeedAxis;
             S.Radius=Part->WheelRadiusM; S.Width=Part->WheelWidthM; S.Sensor=Part->SensorRobotId;
-            S.Settings=Part->Settings; S.Datums=Part->RowDatums;
+            S.Settings=Part->Settings; S.Datums=Part->RowDatums; S.DockPlan=Part->DockPlan;
         }
         else S.Kind=EStock::Support;
         if(S.Kind==EStock::Chassis || S.Kind==EStock::Installed || S.Kind==EStock::Carriage || S.Kind==EStock::Support)
@@ -129,6 +129,8 @@ bool FFactoryPipeline::MakePart(UFactoryChaosSimulation& P,const FStockBody& S)
     Part.Id=S.Id;Part.Type=S.Type;Part.Rigid=Body;Part.MountInVehicle=S.Mount;Part.TCPInPart=S.Grip;Part.NominalGrip=S.Grip;
     Part.DoorHingeInPart=S.Hinge;Part.WheelRadiusM=S.Radius;Part.WheelWidthM=S.Width;
     Part.SensorRobotId=S.Sensor;Part.Settings=S.Settings;Part.RowDatums=S.Datums;
+    Part.DockPlan=S.DockPlan;
+    if(Part.DockPlan)P.OpticalQueue.Add(Body);
     if(S.Id==AFactoryFoldingBench::PartId)Part.FoldingSeat=P.FoldingBench;
     if(S.Kind==EStock::Installed)
     {
@@ -200,6 +202,7 @@ bool FFactoryPipeline::Admit(UFactoryChaosSimulation& P)
         auto& J=P.Jobs.AddDefaulted_GetRef();J.Task=T;J.TargetInVehicle=Original->TargetInVehicle;
         J.DoorHingeInTarget=Original->DoorHingeInTarget;J.Robot=Original->Robot;
     }
+    P.OpticalQueue.Insert(P.Vehicle,0);
     P.CarriageTarget=P.Carriage->Body->GetComponentLocation()+Wheel.GetLocation()-P.Vehicle->VisualPose().GetLocation();
     P.ActualVacuumPressurePa=P.VacuumPressurePa;P.bRunning=true;P.PreparationWallSeconds=FPlatformTime::Seconds()-Start;
     UE_LOG(LogTemp,Display,TEXT("P2_LINE_INFEED number=%d product=%s line_s=%.3f"),P.LineNumber,*P.ProductId.ToString(EGuidFormats::Digits),P.AdmittedAt);

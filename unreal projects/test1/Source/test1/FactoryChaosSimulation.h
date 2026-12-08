@@ -43,6 +43,7 @@ public:
 class FJsonObject;
 struct FRobotControlFeedback;
 struct FFactoryPipeline;
+struct FFactorySeatDockPlan;
 
 struct FFactoryChaosPart
 {
@@ -70,6 +71,9 @@ struct FFactoryChaosPart
     double ContactPlanWallSeconds = 0.;
     double SeatStationSeconds=0.,TimedCarrySeconds=0.,TimedEmptySeconds=0.,PeakTimedCarryCmS=0.;
     double SeatIngressSeconds=0.,SeatSearchSeconds=0.,SeatRouteEstimate=0.;
+    TSharedPtr<FFactorySeatDockPlan> DockPlan;
+    int32 DockPlannedSpans=0,DockMatchedBodies=0;
+    double DockWorkerSeconds=0.,DockInitializeWallSeconds=0.;
     int32 SeatPlannedPoses=0,SeatGripCandidates=0,SeatEdgeChecks=0;
     // Chosen once per physical workpiece, including retries and recovery.
     TOptional<bool> AutomaticPath;
@@ -106,6 +110,13 @@ struct FFactoryDoorInspectionView
     FVector Observed=FVector::ZeroVector,Target=FVector::ZeroVector;
     double SampleTime=-1,Age=0,ErrorMm=0,AngleDeg=0,SpeedMps=0,GripGapMm=0;
     bool Fresh=false,Grip=false,Mounted=false;
+};
+struct FFactoryDoorPickup
+{
+    FFactoryWristReading ContactView;
+    TOptional<FTransform> CorrectedGoal;
+    double ViewStartedAt=-1., ErrorMm=-1., AngleDegrees=-1.;
+    int32 Corrections=0;
 };
 struct FFactoryChaosJob
 {
@@ -147,6 +158,7 @@ struct FFactoryChaosJob
     int32 ForbiddenContacts=0;
     uint8 CommandedAssemblyLegs=0;
     FDateTime PlanRequestedUtc,PlanPassedUtc;
+    FFactoryDoorPickup DoorPickup;
 };
 
 // A run owns immutable input conditions; editing the next run must not rewrite evidence.
@@ -169,6 +181,7 @@ public:
     virtual ~UFactoryChaosSimulation() override;
     bool Start();
     bool StageFirstProduct(bool bWaitForOrder=true);
+    void RefreshSeatDockPlans();
     bool ResumeProduction(bool ReplacePart=false);
     bool CanRecover() const;
     bool CanReplaceFaultPart() const;
@@ -355,6 +368,8 @@ private:
     FGuid ProductId;
     bool bSplitSeatHandlers=false;
     FFactoryModuleStation SeatHandler,RightSeatHandler,GlassHandler;
+    TArray<TWeakObjectPtr<AFactoryPhysicsBody>> OpticalQueue;
+    void PrepareNextOpticalSurface();
     FFactoryModuleStation& Handler(const FString& Id){auto* Root=LineRoot();return FFactoryModuleStation::UsesGlassArm(Id)?Root->GlassHandler:(Id==TEXT("module:Seat_Front_R")&&Root->bSplitSeatHandlers?Root->RightSeatHandler:Root->SeatHandler);}
     const FFactoryModuleStation& Handler(const FString& Id) const {auto* Root=LineRoot();return FFactoryModuleStation::UsesGlassArm(Id)?Root->GlassHandler:(Id==TEXT("module:Seat_Front_R")&&Root->bSplitSeatHandlers?Root->RightSeatHandler:Root->SeatHandler);}
     FTransform ModuleDock(const FString& Id) const
@@ -408,6 +423,7 @@ private:
     void UpdateWheelLaserVisual();
     void ClearWheelLaserVisual();
     void ReleaseObservationVisuals();
+    bool ConfirmDoorPickup(FFactoryChaosJob& Job,FFactoryChaosPart& Part,const FTransform& Actual,const FTransform& Command);
     FString SingleWheelCase;
     bool bStockWheelFixture=false;
     FVector DefaultSupplyCentre=FVector::ZeroVector,ShiftedSupplyCentre=FVector::ZeroVector;

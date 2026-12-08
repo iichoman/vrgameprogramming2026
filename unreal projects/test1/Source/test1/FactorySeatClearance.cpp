@@ -45,34 +45,105 @@ FFactorySeatClearance::FFactorySeatClearance(const AFactoryPhysicsBody& Part,con
             }
             if(C==Part.Body)Payload=Index;
             if(!C->IsA<UFactoryCollisionShape>() || !B.Frame.GetScale3D().Equals(FVector::OneVector,1.e-6))continue;
-            const auto* Setup=C->GetBodySetup();
-            if(!Setup || Setup->AggGeom.ConvexElems.IsEmpty() ||
-                Setup->AggGeom.GetElementCount()!=Setup->AggGeom.ConvexElems.Num())continue;
-            const auto& Hulls=Setup->AggGeom.ConvexElems;
-            if(Hulls.ContainsByPredicate([](const FKConvexElem& H){return !H.GetChaosConvexMesh() || !H.GetTransform().Equals(FTransform::Identity);}))continue;
-            B.Geometry=Setup;
-            B.Indices.Reserve(Hulls.Num());
-            for(int32 H=0;H<Hulls.Num();++H)B.Indices.Add(H);
-            B.BuildNode(0,Hulls.Num());
-            B.WorldBounds=B.Tree[0].Bounds.TransformBy(B.Frame);
+            B.Geometry=FCad::Read(C->GetBodySetup());
+            if(B.Geometry)B.WorldBounds=B.Geometry->Tree[0].Bounds.TransformBy(B.Frame);
+        }
+    }
+    SweepRadius=Part.Body->Bounds.SphereRadius+
+        FVector::Dist(Part.Body->Bounds.Origin,Part.Body->GetComponentLocation());
+}
+
+TSharedPtr<const FFactorySeatClearance::FCad> FFactorySeatClearance::FCad::Read(const UBodySetup* Setup)
+{
+    check(IsInGameThread());
+    if(!Setup)return {};
+    static TMap<TWeakObjectPtr<const UBodySetup>,TSharedPtr<const FCad>> Cache;
+    if(auto* Entry=Cache.Find(Setup);Entry && (*Entry)->CookId==Setup->BodySetupGuid)return *Entry;
+    for(auto It=Cache.CreateIterator();It;++It)if(!It.Key().IsValid())It.RemoveCurrent();
+    const auto& Hulls=Setup->AggGeom.ConvexElems;
+    if(Hulls.IsEmpty() || Setup->AggGeom.GetElementCount()!=Hulls.Num())return {};
+    auto Cad=MakeShared<FCad>();
+    Cad->CookId=Setup->BodySetupGuid;
+    for(const auto& H:Hulls)
+    {
+        if(!H.GetChaosConvexMesh() || !H.GetTransform().Equals(FTransform::Identity))return {};
+        Cad->Indices.Add(Cad->Hulls.Num());
+        Cad->Hulls.Add({H.ElemBox,H.GetChaosConvexMesh()});
+    }
+    Cad->BuildNode(0,Hulls.Num());
+    Cache.Add(Setup,Cad);
+    return Cad;
+}
+
+FFactorySeatClearance::FFactorySeatClearance(const AFactoryPhysicsBody& Part,const FTransform& Pickup,const FTransform& Mount,
+    const TMap<const AFactoryPhysicsBody*,FTransform>& DockFrames)
+    :Rack(Pickup),MountCenter(Mount.TransformPosition(Part.ShapeInVisual.GetLocation()))
+{
+    for(const auto& Pair:DockFrames)
+    {
+        const auto* Body=Pair.Key;
+        auto Cad=FCad::Read(Body->Body->GetBodySetup());
+        if(!Cad || !Pair.Value.GetScale3D().Equals(FVector::OneVector,1.e-6))continue;
+        const int32 Index=Bodies.AddDefaulted();
+        auto& B=Bodies[Index];
+        B.Name=Body->PartId;B.Geometry=MoveTemp(Cad);B.Frame=Pair.Value;
+        B.WorldBounds=B.Geometry->Tree[0].Bounds.TransformBy(B.Frame);
+        if(Body==&Part)
+        {
+            Payload=Index;
+            const FBox& Local=B.Geometry->Tree[0].Bounds;
+            SweepRadius=Local.GetExtent().Size()+Local.GetCenter().Size();
+        }
+        else
+        {
+            B.bMatingSurface=B.Name.StartsWith(TEXT("vehicle_")) ||
+                (Part.PartId==AFactoryFoldingBench::PartId && B.Name==TEXT("module:RearSeat_InstallJig"));
+            B.PayloadClearanceCm=.8;
         }
     }
 }
 
-int32 FFactorySeatClearance::FBody::BuildNode(int32 First,int32 Count)
+int32 FFactorySeatClearance::ExcludeCertifiedBodies(const FFactorySeatClearance& Preview,const FTransform& NominalDock,
+    const FTransform& MeasuredDock,double PoseReserveCm)
 {
-    const auto& Hulls=Geometry->AggGeom.ConvexElems;
+    if(!Bodies.IsValidIndex(Payload) || !Preview.Bodies.IsValidIndex(Preview.Payload))return 0;
+    const auto& Load=Bodies[Payload];
+    const auto& Expected=Preview.Bodies[Preview.Payload];
+    if(!Load.Geometry || Load.Geometry!=Expected.Geometry ||
+        !Load.Frame.GetRelativeTransform(Rack).Equals(Expected.Frame.GetRelativeTransform(Preview.Rack),1.e-5))return 0;
+    int32 Covered=0;
+    for(int32 I=Bodies.Num()-1;I>=0;--I)
+    {
+        if(I==Payload || !Bodies[I].Geometry)continue;
+        const auto& B=Bodies[I];
+        const auto* Fixed=Preview.Bodies.FindByPredicate([&](const FBody& F){return F.Name==B.Name && B.Geometry==F.Geometry;});
+        if(!Fixed)continue;
+        const auto A=B.Frame.GetRelativeTransform(MeasuredDock),P=Fixed->Frame.GetRelativeTransform(NominalDock);
+        if(!A.GetScale3D().Equals(P.GetScale3D(),1.e-6))continue;
+        const auto& Box=B.Geometry->Tree[0].Bounds;
+        const double Error=FVector::Distance(A.GetLocation(),P.GetLocation())+
+            (Box.GetExtent().Size()+Box.GetCenter().Size())*A.GetRotation().AngularDistance(P.GetRotation());
+        if(Error>PoseReserveCm)continue;
+        Bodies.RemoveAt(I,1,EAllowShrinking::No);
+        if(I<Payload)--Payload;
+        ++Covered;
+    }
+    return Covered;
+}
+
+int32 FFactorySeatClearance::FCad::BuildNode(int32 First,int32 Count)
+{
     FNode N;
     N.First=First;
     N.Count=Count;
-    for(int32 I=First;I<First+Count;++I)N.Bounds+=Hulls[Indices[I]].ElemBox;
+    for(int32 I=First;I<First+Count;++I)N.Bounds+=Hulls[Indices[I]].Bounds;
     const int32 Index=Tree.Add(N);
     if(Count>8)
     {
         const FVector Size=N.Bounds.GetSize();
         const int32 Axis=Size.X>=Size.Y && Size.X>=Size.Z?0:Size.Y>=Size.Z?1:2;
         Algo::Sort(MakeArrayView(Indices).Slice(First,Count),[&](int32 A,int32 B)
-            {return Hulls[A].ElemBox.GetCenter()[Axis]<Hulls[B].ElemBox.GetCenter()[Axis];});
+            {return Hulls[A].Bounds.GetCenter()[Axis]<Hulls[B].Bounds.GetCenter()[Axis];});
         const int32 Left=BuildNode(First,Count/2);
         const int32 Right=BuildNode(First+Count/2,Count-Count/2);
         Tree[Index].Left=Left;
@@ -93,13 +164,13 @@ bool FFactorySeatClearance::FBody::Intersects(const FTransform& Box,FVector Exte
     Pending.Add(0);
     while(!Pending.IsEmpty())
     {
-        const FNode& N=Tree[Pending.Pop(EAllowShrinking::No)];
+        const FNode& N=Geometry->Tree[Pending.Pop(EAllowShrinking::No)];
         if(!N.Bounds.Intersect(LocalBounds))continue;
         if(N.Left!=INDEX_NONE){Pending.Add(N.Left);Pending.Add(N.Right);continue;}
         for(int32 I=N.First;I<N.First+N.Count;++I)
         {
-            const auto& Hull=Geometry->AggGeom.ConvexElems[Indices[I]];
-            if(Hull.ElemBox.Intersect(LocalBounds) && Chaos::GJKIntersection(*Hull.GetChaosConvexMesh(),Shape,Pose))return true;
+            const auto& Hull=Geometry->Hulls[Geometry->Indices[I]];
+            if(Hull.Bounds.Intersect(LocalBounds) && Chaos::GJKIntersection(*Hull.Shape,Shape,Pose))return true;
         }
     }
     return false;
@@ -128,12 +199,12 @@ bool FFactorySeatClearance::FBody::IntersectsBody(const FBody& Moving,const FTra
                 Pending.Add(0);
                 while(!Pending.IsEmpty())
                 {
-                    const FNode& N=Moving.Tree[Pending.Pop(EAllowShrinking::No)];
+                    const FNode& N=Moving.Geometry->Tree[Pending.Pop(EAllowShrinking::No)];
                     if(!WorldBounds.Intersect(N.Bounds.TransformBy(MovedFrame).ExpandBy(ClearanceCm*1.733)))continue;
                     if(N.Left!=INDEX_NONE){Pending.Add(N.Left);Pending.Add(N.Right);continue;}
                     for(int32 I=N.First;I<N.First+N.Count;++I)
                     {
-                        const auto& Hull=Moving.Geometry->AggGeom.ConvexElems[Moving.Indices[I]].ElemBox;
+                        const auto& Hull=Moving.Geometry->Hulls[Moving.Geometry->Indices[I]].Bounds;
                         const FVector Extent=Hull.GetExtent()+FVector(ClearanceCm);
                         if(Component->OverlapComponent(MovedFrame.TransformPosition(Hull.GetCenter()),MovedFrame.GetRotation(),
                             FCollisionShape::MakeBox(Extent)))return true;
@@ -153,8 +224,8 @@ bool FFactorySeatClearance::FBody::IntersectsBody(const FBody& Moving,const FTra
     while(!Pending.IsEmpty())
     {
         const auto Pair=Pending.Pop(EAllowShrinking::No);
-        const auto& Fixed=Tree[Pair.X];
-        const auto& Load=Moving.Tree[Pair.Y];
+        const auto& Fixed=Geometry->Tree[Pair.X];
+        const auto& Load=Moving.Geometry->Tree[Pair.Y];
         if(!Fixed.Bounds.Intersect(Load.Bounds.TransformBy(Relative).ExpandBy(ClearanceCm)))continue;
         if(Fixed.Left!=INDEX_NONE && (Load.Left==INDEX_NONE || Fixed.Count>=Load.Count))
         {
@@ -168,19 +239,19 @@ bool FFactorySeatClearance::FBody::IntersectsBody(const FBody& Moving,const FTra
         }
         else for(int32 M=Load.First;M<Load.First+Load.Count;++M)
         {
-            const auto& MobileHull=Moving.Geometry->AggGeom.ConvexElems[Moving.Indices[M]];
-            const auto Bounds=MobileHull.ElemBox.TransformBy(Relative).ExpandBy(ClearanceCm);
+            const auto& MobileHull=Moving.Geometry->Hulls[Moving.Geometry->Indices[M]];
+            const auto Bounds=MobileHull.Bounds.TransformBy(Relative).ExpandBy(ClearanceCm);
             for(int32 F=Fixed.First;F<Fixed.First+Fixed.Count;++F)
             {
-                const auto& FixedHull=Geometry->AggGeom.ConvexElems[Indices[F]];
-                if(FixedHull.ElemBox.Intersect(Bounds) &&
-                    Chaos::GJKIntersection(*FixedHull.GetChaosConvexMesh(),*MobileHull.GetChaosConvexMesh(),Pose,ClearanceCm))
+                const auto& FixedHull=Geometry->Hulls[Geometry->Indices[F]];
+                if(FixedHull.Bounds.Intersect(Bounds) &&
+                    Chaos::GJKIntersection(*FixedHull.Shape,*MobileHull.Shape,Pose,ClearanceCm))
                 {
                     if(Contact || SupportBandCm>0.)
                     {
                         Chaos::FReal Depth=0.;Chaos::FVec3 FixedPoint,MovingPoint,Normal;
                         int32 FixedVertex=INDEX_NONE,MovingVertex=INDEX_NONE;
-                        if(Chaos::GJKPenetration(*FixedHull.GetChaosConvexMesh(),*MobileHull.GetChaosConvexMesh(),Pose,
+                        if(Chaos::GJKPenetration(*FixedHull.Shape,*MobileHull.Shape,Pose,
                             Depth,FixedPoint,MovingPoint,Normal,FixedVertex,MovingVertex))
                         {
                             const FVector Up=Frame.InverseTransformVectorNoScale(FVector::UpVector);
@@ -189,7 +260,7 @@ bool FFactorySeatClearance::FBody::IntersectsBody(const FBody& Moving,const FTra
                                 Depth>=0. && Depth<=SupportBandCm)
                             {if(Supported)*Supported=true;continue;}
                             if(Contact)*Contact=FString::Printf(TEXT(" · 충돌체 %d/%d · 고정부 형상 좌표 cm %s · 침투 %.3f mm"),
-                                Indices[F],Moving.Indices[M],*FVector(FixedPoint).ToCompactString(),10.*Depth);
+                                Geometry->Indices[F],Moving.Geometry->Indices[M],*FVector(FixedPoint).ToCompactString(),10.*Depth);
                         }
                     }
                     return true;
@@ -253,8 +324,7 @@ bool FFactorySeatClearance::HasTransitGap(const FTransform& Start,const FTransfo
     if(!Bodies.IsValidIndex(Payload))return false;
     const auto& Load=Bodies[Payload];
     const FVector A=Start.TransformPosition(Centre),B=End.TransformPosition(Centre);
-    const double Radius=Load.Component->Bounds.SphereRadius+
-        FVector::Distance(Load.Component->Bounds.Origin,Rack.TransformPosition(Centre));
+    const double Radius=SweepRadius;
     const double Sweep=FVector::Distance(A,B)+Radius*Start.GetRotation().AngularDistance(End.GetRotation());
     // The midpoint envelope covers every rigid-body pose in the interval.
     // Refine only near contact, retaining the actual installed neighbours.
@@ -281,7 +351,7 @@ bool FFactorySeatClearance::CargoBlocked(const FTransform& PartPose,FString& Obs
     if(!Bodies.IsValidIndex(Payload)){Obstacle=TEXT("운반 부품 충돌체 누락");return true;}
     const auto& Load=Bodies[Payload];
     const FTransform Frame=Load.Frame.GetRelativeTransform(Rack)*PartPose;
-    const FBox Bounds=Load.Geometry?Load.Tree[0].Bounds.TransformBy(Frame):
+    const FBox Bounds=Load.Geometry?Load.Geometry->Tree[0].Bounds.TransformBy(Frame):
         Load.Component->CalcBounds(Frame).GetBox();
     const double Approach=FMath::Clamp(FVector::Distance(Frame.GetLocation(),MountCenter)/8.,0.,1.);
     for(int32 I=0;I<Bodies.Num();++I)

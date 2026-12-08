@@ -75,6 +75,14 @@ def folded_preview(actors, inventory, original, row, bake):
     assert not preview.get_editor_property("hidden") and not preview.get_editor_property("vehicle_frame")
     meshes = [c for c in preview.get_components_by_class(unreal.StaticMeshComponent) if c.get_editor_property("static_mesh")]
     assert len(meshes) == len(surfaces)
+    cloth = [c for c in meshes if c.get_editor_property("static_mesh").get_name().endswith("_Seat")]
+    assert len(cloth) == 3
+    for component in cloth:
+        scale = component.get_editor_property("relative_scale3d")
+        assert max(abs(v - .78) for v in (scale.x, scale.y, scale.z)) < 1.e-4, (component.get_name(), scale)
+    back, = [c for c in cloth if "_Back_L_" in c.get_editor_property("static_mesh").get_name()]
+    hinge = back.get_attach_parent().get_editor_property("relative_rotation")
+    assert abs(hinge.pitch - 24.) < .02, hinge
     for surface in surfaces:
         possible = [c for c in meshes if c.get_editor_property("static_mesh").get_path_name() == surface["mesh"]]
         component = next((c for c in possible if matches(c.get_world_transform(), surface)), None)

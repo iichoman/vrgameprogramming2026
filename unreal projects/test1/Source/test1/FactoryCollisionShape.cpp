@@ -634,20 +634,7 @@ void UFactoryCollisionShape::UpdateBodySetup()
     ShapeBodySetup->CreatePhysicsMeshes();bHullDirty=false;
 }
 
-bool UFactoryCollisionShape::UseCarrierEnvelope(FVector Extent)
-{
-    if(Extent.GetMin()<=0.)return false;
-    const FString Key=FMD5::HashAnsiString(*FString::Printf(TEXT("seat-carrier-envelope-v1/%d/%d/%d"),
-        FMath::RoundToInt(Extent.X*10000.),FMath::RoundToInt(Extent.Y*10000.),FMath::RoundToInt(Extent.Z*10000.)));
-    if(RestoreGeometry(Key))return true;
-    ConvexHulls.Reset();
-    auto& Box=ConvexHulls.AddDefaulted_GetRef();
-    for(double X:{-Extent.X,Extent.X})for(double Y:{-Extent.Y,Extent.Y})for(double Z:{-Extent.Z,Extent.Z})
-        Box.Add(FVector(X,Y,Z));
-    return CookGeometry(Key,true);
-}
-
-bool UFactoryCollisionShape::UseComponentHulls(USceneComponent* Visual,const FBox& LocalBounds)
+bool UFactoryCollisionShape::UseComponentHulls(USceneComponent* Visual,const FBox& LocalBounds,bool IncludeChildren)
 {
     if(!Visual||!LocalBounds.IsValid)return false;
     // For an end effector made from separate convex pads/plate/flange, retain
@@ -657,7 +644,9 @@ bool UFactoryCollisionShape::UseComponentHulls(USceneComponent* Visual,const FBo
     // Visuals are attached directly to their owning joint. Recursing here
     // includes the meshes of every downstream link in the parent's inertia.
     TArray<UStaticMeshComponent*> Meshes;
-    for(const auto& Child:Visual->GetAttachChildren())if(auto* Mesh=Cast<UStaticMeshComponent>(Child.Get()))
+    TArray<USceneComponent*> Children;
+    Visual->GetChildrenComponents(IncludeChildren,Children);
+    for(auto* Child:Children)if(auto* Mesh=Cast<UStaticMeshComponent>(Child))
         if(Mesh->GetStaticMesh()&&Mesh->IsVisible()&&!Mesh->bHiddenInGame)Meshes.Add(Mesh);
     if(Meshes.IsEmpty())return false;
     const FString Key=ShapeKey(Meshes,Visual,LocalBounds,0,false,0);
