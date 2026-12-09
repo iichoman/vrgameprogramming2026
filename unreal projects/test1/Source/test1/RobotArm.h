@@ -57,7 +57,13 @@ public:
     bool TryKnownMotion(const FRobotMotionTrajectory& Motion,const FTransform& Goal,bool Rehearsed,bool ExactJointGoal=false);
     bool AtFactoryHome() const;
     const FRobotMotionTrajectory& CurrentMotion() const {return ActiveTrajectory;}
+    // Maximum absolute joint rate across six axes, in degrees per second.
+    double CommandedJointSpeedDegPerSec=0.;
+    double PeakCommandedJointSpeedDegPerSec=0.;
+    double MeasuredJointSpeedDegPerSec=0.;
+    double PeakMeasuredJointSpeedDegPerSec=0.;
     bool bFollowingTaughtRoute=false;
+    TWeakObjectPtr<USceneComponent> RecoveryEscapeContact;
     int32 TaughtRouteHits=0, PlannedRouteCount=0;
     bool PrepareChaos();
     void ReleaseChaos();

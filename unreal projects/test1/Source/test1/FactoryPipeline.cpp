@@ -6,6 +6,7 @@
 #include "Components/BoxComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "PhysicsEngine/PhysicsConstraintComponent.h"
+#include "FactoryExperimentSettings.h"
 #include "Engine/World.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -114,6 +115,7 @@ AFactoryPhysicsBody* FFactoryPipeline::MakeBody(UFactoryChaosSimulation& P,const
     P.Bodies.Add(Body);
     Body->PartId=S.Id;Body->Visual=Visual->GetRootComponent();Body->ShapeInVisual=S.Shape;
     Body->ConfigureBox(S.Shape*S.Inlet,S.Extent,S.Mass,false);
+    ApplyFactoryContactMaterial(*Body,P.ContactFriction,P.ContactRestitution);
     if(S.Geometry.IsValid())CastChecked<UFactoryCollisionShape>(Body->Body)->UseCookedProductShape(S.Geometry.Get());
     Body->Body->SetUseCCD(S.CCD);Body->Body->SetMassOverrideInKg(NAME_None,S.Mass,true);
     Body->EnableDynamics(true);P.TotalMassKg+=S.Mass;
@@ -143,6 +145,7 @@ bool FFactoryPipeline::MakePart(UFactoryChaosSimulation& P,const FStockBody& S)
     }
     Part.FeedAxis=S.FeedAxis;Part.FeedGoal=S.FeedGoal;
     Part.SupplyDatum=S.Inlet;
+    Part.RecoveryNominalTCP=Part.TCPInPart;
     Part.SupplyDatum.AddToTranslation(Part.FeedGoal-(S.Shape*S.Inlet).GetLocation());
     return P.ConnectFeedRail(Part);
 }
@@ -213,6 +216,8 @@ bool FFactoryPipeline::ClearToDock(const UFactoryChaosSimulation& Root,int32 Seq
     auto Clear=[&](const UFactoryChaosSimulation& Other)
     {
         if(Other.LineNumber>=Sequence || Other.bShipped)return true;
+        if(Destination.Equals(Wheel.GetLocation(),.2) && Other.Jobs.ContainsByPredicate([](const auto& J)
+            {return J.Task.PartType==TEXT("wheel") && !J.bComplete;}))return false;
         return Other.Vehicle.IsValid() && Other.LastSample>=0. && Other.Clock-Other.LastSample<=Other.MaxSampleAge &&
             (Other.MeasuredVehicle.GetLocation()-Destination).Dot(Axis)>=RequiredPitch;
     };
@@ -223,7 +228,7 @@ bool FFactoryPipeline::ClearToDock(const UFactoryChaosSimulation& Root,int32 Seq
 
 void UFactoryChaosSimulation::BeginLineIfEnabled()
 {
-    if(!Runtime()->bAssembleRearSeatAsRow || !SingleWheelCase.IsEmpty())return;
+    if(Runtime()->bDoorOnlyPreview || !Runtime()->bAssembleRearSeatAsRow || !SingleWheelCase.IsEmpty())return;
     for(const TCHAR* Test:{TEXT("FactoryModuleStationTest"),TEXT("FactoryDoorStationTest"),TEXT("FactoryChaosTest"),
         TEXT("FactoryChaosWheelsOnly"),TEXT("FactoryNoGripTest"),TEXT("FactoryChaosRecoveryTest"),TEXT("FactoryChaosBreakGripTest")})
         if(FParse::Param(FCommandLine::Get(),Test))return;
@@ -241,7 +246,11 @@ bool UFactoryChaosSimulation::TryAdmitQueuedVehicle()
     Other->ChassisMassKg=ChassisMassKg;Other->CarriageMassKg=CarriageMassKg;
     Other->MotorForceLimitN=MotorForceLimitN;Other->CruiseSpeedMps=CruiseSpeedMps;Other->MechanicalGripCapacityN=MechanicalGripCapacityN;
     Other->VacuumPressurePa=VacuumPressurePa;Other->VacuumLeakPerSecond=VacuumLeakPerSecond;
+    Other->ContactFriction=ContactFriction;Other->ContactRestitution=ContactRestitution;
+    Other->RecoverySafetyRadiusCm=RecoverySafetyRadiusCm;
     Other->bPublishMeasurements=bPublishMeasurements;Other->SamplePeriod=SamplePeriod;Other->MaxSampleAge=MaxSampleAge;
+    Other->SensorDemoMode=SensorDemoMode;Other->SensorDemoStarted=SensorDemoMode?0.:-1.;
+    Other->bEnableFrontLeftLaser=bEnableFrontLeftLaser;
     Following.Add(Other);
     if(!Pipeline->Admit(*Other))
     {

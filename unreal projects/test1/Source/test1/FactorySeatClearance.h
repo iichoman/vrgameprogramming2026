@@ -20,6 +20,11 @@ public:
     bool Blocked(const FTransform& Box,FVector Extent,const FTransform* PartPose,FString& Obstacle) const;
     bool LinkBlocked(const FTransform& Box,FVector Extent,const FTransform* PartPose,FString& Obstacle) const;
     bool HitsPart(const FTransform& Box,FVector Extent,const FTransform& PartPose) const;
+    // Freeze the cooked collision for box overlap queries on a planning thread.
+    using FBoxQuery=TFunction<bool(const FTransform&,const FVector&)>;
+    static FBoxQuery FreezeBoxQuery(const UBodySetup* Shape,const FTransform& Frame);
+    using FPairQuery=TFunction<bool(const FTransform&,double)>;
+    static FPairQuery FreezeHullPair(const UBodySetup* Fixed,const UBodySetup* Moving);
     bool CargoBlocked(const FTransform& PartPose,FString& Obstacle,bool DescribeContact=false,double MinimumGapCm=0.) const;
     double TransitGapCm(const FTransform& Start,const FTransform& End,const FVector& Centre,bool MinimumOnly=false) const;
     bool HasTransitGap(const FTransform& Start,const FTransform& End,const FVector& Centre,double Gap,FString& Obstacle) const;

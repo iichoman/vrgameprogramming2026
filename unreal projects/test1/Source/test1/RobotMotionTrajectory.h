@@ -11,7 +11,7 @@ struct FRobotMotionTrajectory
     bool bAssemblyPath=false;
     double Duration=0;
 
-    void SetDuration(const TArray<FRobotJointDefinition>& Joints)
+    void SetDuration(const TArray<FRobotJointDefinition>& Joints,double LinearPeakCmS=10.)
     {
         Duration=.25;
         const int N=Samples.Num()-1;
@@ -26,7 +26,7 @@ struct FRobotMotionTrajectory
                 Duration=FMath::Max(Duration,FMath::Sqrt(3.516*Bend/Joints[J].MaxAccelerationRadians));
             }
         }
-        if(bLinear)Duration=FMath::Max(Duration,1.875*FVector::Distance(StartTCP.GetLocation(),GoalTCP.GetLocation())/10.);
+        if(bLinear)Duration=FMath::Max(Duration,1.875*FVector::Distance(StartTCP.GetLocation(),GoalTCP.GetLocation())/LinearPeakCmS);
     }
     void Reference(double Time,TArray<double>& Q,TArray<double>& Velocity) const
     {
@@ -70,6 +70,7 @@ struct FRobotMotionRequest
     uint32 PlanningOperations=0;
     bool bVerifiedReplay=false;
     bool bTriedTaughtRoute=false;
+    bool bRecheckingTaughtRoute=false;
     bool bAssemblyPath=false;
     double AssemblyDuration=0.;
     bool bLinear=false,bPreferStraight=false,bJointOnly=false;

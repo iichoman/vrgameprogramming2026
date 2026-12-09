@@ -26,6 +26,7 @@ public:
     bool LoadPathClear(const FTransform& Shoe,const AActor* Wrist,FString& Blocker,
         const AFactoryPhysicsBody* ProjectedPart=nullptr,const FTransform* ProjectedPose=nullptr) const;
     void DisplayPose(const FTransform& Shoe);
+    bool NearMovingLinks2D(const FVector& Person) const;
     void GuideForearmThrough(const FVector& WorldCentre,double Side,bool RaisedShoulder=false);
     void ClearAperture(){ApertureSide=0.;UseElbowRoute({});}
     struct FElbowSample

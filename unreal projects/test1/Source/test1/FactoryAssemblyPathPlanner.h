@@ -18,6 +18,7 @@ struct FAssemblyPathInput
 
 struct FAssemblyPath
 {
+    static constexpr double WheelInsertCmS=18., WheelWithdrawCmS=22.;
     enum ELeg { Approach, Pickup, Lift, Transfer, Align, Insert, Withdraw, Home, Count };
     TArray<FRobotMotionTrajectory> Legs;
     FTransform GripInPart;
@@ -32,6 +33,13 @@ struct FAssemblyPath
 
 namespace FactoryAssemblyPathPlanner
 {
+    enum class EProgress { Pending, Ready, Failed };
+    class ISearch
+    {
+    public:
+        virtual ~ISearch()=default;
+        virtual EProgress Advance(FAssemblyPath& Path,FString& Failure)=0;
+    };
     // Ordered pose/IK alternatives. Search backwards from the mounting end,
     // validating only edges on the cheapest remaining complete connection.
     // Cross returns a nonnegative cost >= Estimate, or a negative cost if blocked.
@@ -42,6 +50,6 @@ namespace FactoryAssemblyPathPlanner
     bool PlanDepthBypass(ARobotArm& Arm,USceneComponent& Visual,bool Held,bool Wheel,
         const FTransform& Goal,const TArray<double>& End,FRobotMotionTrajectory& Leg,FString& Why);
     bool PlanLiveHome(ARobotArm& Arm,bool Wheel,FRobotMotionTrajectory& Leg,FString& Why);
-    bool Plan(ARobotArm& Arm,USceneComponent& Visual,const FAssemblyPathInput& Input,
-        const FString& CacheFile,FAssemblyPath& Result,FString& Failure);
+    TSharedPtr<ISearch> BeginHome(ARobotArm& Arm,bool Wheel);
+    TSharedPtr<ISearch> Begin(ARobotArm& Arm,USceneComponent& Visual,const FAssemblyPathInput& Input,const FString& CacheFile);
 }

@@ -234,7 +234,11 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
 		|| !FMath::IsFinite(Kp) || !FMath::IsFinite(Ki) || !FMath::IsFinite(Kd) || Kp<0 || Ki<0 || Kd<0
 		|| !FMath::IsFinite(MotorResponseSeconds) || MotorResponseSeconds<=0) return false;
     if(ChaosPhysics&&ChaosPhysics->Active())
-    {TArray<double> V;ChaosPhysics->ReadState(Angles,V);for(int I=0;I<6;++I){Controllers[I].AngleRadians=Angles[I];Controllers[I].VelocityRadians=V[I];}AppliedJointTorqueNm=ChaosPhysics->TorqueNm;}
+    {TArray<double> V;ChaosPhysics->ReadState(Angles,V);MeasuredJointSpeedDegPerSec=0.;
+        for(int I=0;I<6;++I){Controllers[I].AngleRadians=Angles[I];Controllers[I].VelocityRadians=V[I];
+            MeasuredJointSpeedDegPerSec=FMath::Max(MeasuredJointSpeedDegPerSec,FMath::RadiansToDegrees(FMath::Abs(V[I])));}
+        PeakMeasuredJointSpeedDegPerSec=FMath::Max(PeakMeasuredJointSpeedDegPerSec,MeasuredJointSpeedDegPerSec);
+        AppliedJointTorqueNm=ChaosPhysics->TorqueNm;}
     if(bMotionBlocked)return false;
     SceneAge+=Dt;
     if(SceneAge>=.1){MotionScene.Capture(*this,MotionPart.Get(),bMotionHolding);if(bWheelTool)MotionScene.AddJawEnvelope(*this,!bMotionHolding);SceneAge=0;}
@@ -283,6 +287,10 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
         }
     }
     SegmentElapsed+=CommandStep;
+
+    CommandedJointSpeedDegPerSec=0.;
+    for(const double Rate:Feed)CommandedJointSpeedDegPerSec=FMath::Max(CommandedJointSpeedDegPerSec,FMath::RadiansToDegrees(FMath::Abs(Rate)));
+    PeakCommandedJointSpeedDegPerSec=FMath::Max(PeakCommandedJointSpeedDegPerSec,CommandedJointSpeedDegPerSec);
 	if(ChaosPhysics&&ChaosPhysics->Active())
     {
         if(!ActiveTrajectory.InCorridor(GetTCPWorld()))

@@ -58,7 +58,7 @@ namespace FactoryTaughtRoute
         if (In.IsError() || Version!=1 || Count<2 || Count>10000 || Joints.Num()!=6 || R.Start.Num()!=6 ||
             In.TotalSize()-In.Tell()!=int64(Count)*6*sizeof(double) || !Base.Equals(R.Base,.0001) ||
             !Near(Goal,R.Goal) || Linear!=R.bLinear || !FMath::IsFinite(Duration) ||
-            Duration<=0 || !FMath::IsNearlyEqual(Speed,R.LinearPeakSpeedCmPerSecond)) return false;
+            Duration<=0 || !FMath::IsFinite(Speed) || Speed<=0.) return false;
         // A servo settles within the factory home window. Only a guarded, unloaded
         // home departure reanchors the first knot and checks every edge from that knot.
         const bool SameStart=FromHome?Near(Start,R.From,1.,.75):Near(Start,R.From);
@@ -80,8 +80,14 @@ namespace FactoryTaughtRoute
         if(!SameStart)return false;
         for (int J=0;J<6;++J)
             if (FMath::Abs(Trial.Samples[0][J]-R.Start[J])>FMath::DegreesToRadians(FromHome?.5:.15)) return false;
-        Trial.SetDuration(Joints);
-        Trial.Duration=FMath::Max(Trial.Duration,Duration);
+        if(Linear && !FMath::IsNearlyEqual(Speed,R.LinearPeakSpeedCmPerSecond))
+        {
+            // Recheck the retimed path from the actual joints before admitting it.
+            Trial.Samples[0]=R.Start;
+            R.bRecheckingTaughtRoute=true;
+        }
+        Trial.SetDuration(Joints,Linear?R.LinearPeakSpeedCmPerSecond:10.);
+        if(!R.bRecheckingTaughtRoute)Trial.Duration=FMath::Max(Trial.Duration,Duration);
         R.Trial=MoveTemp(Trial);
         return true;
     }

@@ -76,8 +76,10 @@ bool ARobotArm::CommandLinearTCPWorld(const FTransform& World,double PeakSpeedCm
 bool ARobotArm::CommandAssemblyTrajectory(const FRobotMotionTrajectory& Leg,const FTransform& Goal,bool UnloadedRetreat)
 {
     if(Leg.Samples.Num()<2)return false;
-    if(!(UnloadedRetreat?CommandUnloadedRetreat(Goal,10.):QueueTCPMotion(Goal,Leg.bLinear)))return false;
+    const double LinearPeak=Leg.bLinear?1.875*FVector::Distance(Leg.StartTCP.GetLocation(),Leg.GoalTCP.GetLocation())/FMath::Max(.001,Leg.Duration):5.;
+    if(!(UnloadedRetreat?CommandUnloadedRetreat(Goal,FMath::Max(.01,LinearPeak)):QueueTCPMotion(Goal,Leg.bLinear)))return false;
     auto& R=*PendingMotion;
+    if(Leg.bLinear)R.LinearPeakSpeedCmPerSecond=FMath::Max(.01,LinearPeak);
     R.bAssemblyPath=true;R.bTriedTaughtRoute=true;R.AssemblyDuration=Leg.Duration;
     R.Trial=Leg;R.Trial.bAssemblyPath=true;R.Trial.StartTCP=R.From;R.Trial.GoalTCP=R.Goal;
     FRobotIKSettings IK;IK.MaxRestarts=0;IK.MaxIterations=100;IK.PositionToleranceCm=.005;IK.OrientationToleranceRadians=.0001;
@@ -153,6 +155,11 @@ bool ARobotArm::AdvanceMotionPlanning()
     auto Install=[&]()
     {
         bVerifiedTransit=R.bVerifiedReplay;
+        if(R.bRecheckingTaughtRoute)
+        {
+            bFollowingTaughtRoute=true;
+            ++TaughtRouteHits;
+        }
         ActiveTrajectory=MoveTemp(R.Trial);
         if(R.MeasuredGoal.IsSet())
         {
@@ -204,10 +211,17 @@ bool ARobotArm::AdvanceMotionPlanning()
         }
         if(Taught && SafeInCurrentScene())
         {
+            if(R.bRecheckingTaughtRoute)
+            {
+                R.bAssemblyPath=true;R.AssemblyDuration=R.Trial.Duration;
+                R.Trial.bAssemblyPath=true;R.Phase=FRobotMotionRequest::EPhase::Check;
+                return true;
+            }
             Install();bFollowingTaughtRoute=true;++TaughtRouteHits;
             UE_LOG(LogTemp,Display,TEXT("FACTORY_TAUGHT_ROUTE %s"),*TaughtId);
             PendingMotion.Reset();LastStatus=TEXT("검증 경로 · PID 추종");return true;
         }
+        R.bRecheckingTaughtRoute=false;
         if(!ApproachPosture.IsEmpty())R.Seeds.Insert(MoveTemp(ApproachPosture),0);
         ++PlannedRouteCount;
     }
@@ -231,13 +245,20 @@ bool ARobotArm::AdvanceMotionPlanning()
         }
     };
     auto NextCandidate=[&](){
-        if(R.bVerifiedReplay || (R.bAssemblyPath && R.bJointOnly))
+        if(R.bRecheckingTaughtRoute || R.bVerifiedReplay || (R.bAssemblyPath && R.bJointOnly))
         {
-            // Changed obstacle: discard the repeated leg and solve from the live start.
+            if(R.bRecheckingTaughtRoute)
+            {
+                UE_LOG(LogTemp,Display,TEXT("FACTORY_PRESET_REPLAN robot=%s route=%s reason=%s"),*GetName(),*FactoryRouteId,*R.Failure);
+                ++PlannedRouteCount;
+                R.bRecheckingTaughtRoute=false;
+            }
             R.bVerifiedReplay=false;R.bAssemblyPath=false;R.bTriedTaughtRoute=true;
             R.AssemblyDuration=0.;R.Route=-1;R.SeedIndex=0;R.GoalIndex=0;
             if(!R.bJointOnly)R.Goals.Reset();
-            R.Trial=FRobotMotionTrajectory();R.Phase=R.bJointOnly?FRobotMotionRequest::EPhase::Build:FRobotMotionRequest::EPhase::Seeds;return;
+            R.Trial=FRobotMotionTrajectory();
+            R.Phase=(R.bJointOnly || R.bLinear)?FRobotMotionRequest::EPhase::Build:FRobotMotionRequest::EPhase::Seeds;
+            return;
         }
         UE_LOG(LogTemp,Verbose,TEXT("MOTION_CANDIDATE %s route=%d sample=%d/%d %s"),*GetName(),R.Route,R.Sample,R.Steps,*R.Failure);R.Trial=FRobotMotionTrajectory();R.Phase=FRobotMotionRequest::EPhase::Build;};
     auto StartPreview=[&]()
@@ -364,7 +385,7 @@ bool ARobotArm::AdvanceMotionPlanning()
         {
             if(R.Edge+1>=R.Trial.Samples.Num())
             {
-                R.Trial.SetDuration(Definitions);
+                R.Trial.SetDuration(Definitions,R.bLinear?R.LinearPeakSpeedCmPerSecond:10.);
                 // A measured assembly/withdrawal uses a conservative 50 mm/s
                 // peak TCP speed. Slower physical motion, unchanged tolerances.
                 if(R.bLinear&&ChaosPhysics&&ChaosPhysics->Active())
@@ -385,8 +406,14 @@ bool ARobotArm::AdvanceMotionPlanning()
             if(R.bLinear)
             {
                 FTransform TCP;FRobotKinematics::ForwardKinematics(Definitions,Q,ToolInLastJointCm,TCP);
-                if(!R.Trial.InCorridor(TCP*R.Base,.05,ChaosPhysics&&ChaosPhysics->Active()?.5:.1))
-                {R.Failure=TEXT("직선/자세 유지 오차 초과 · 바깥에서 재정렬 필요");NextCandidate();continue;}
+                const FTransform WorldTCP=TCP*R.Base;
+                if(!R.Trial.InCorridor(WorldTCP,.05,ChaosPhysics&&ChaosPhysics->Active()?.5:.1))
+                {
+                    const double OffsetMm=10.*FMath::PointDistToSegment(WorldTCP.GetLocation(),R.From.GetLocation(),R.Goal.GetLocation());
+                    const double AngleDeg=FMath::RadiansToDegrees(WorldTCP.GetRotation().AngularDistance(R.Goal.GetRotation()));
+                    R.Failure=FString::Printf(TEXT("직선/자세 유지 오차 초과 · 구간 %d 표본 %d/%d · %.3fmm / %.3f도"),R.Edge,R.EdgeSample,R.EdgeSteps,OffsetMm,AngleDeg);
+                    NextCandidate();continue;
+                }
             }
             if(!MotionScene.Clear(*this,Q,R.Failure)){NextCandidate();continue;}
             if(++R.EdgeSample>R.EdgeSteps){++R.Edge;R.EdgeSample=R.EdgeSteps=0;}

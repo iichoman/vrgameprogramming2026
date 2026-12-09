@@ -1,5 +1,6 @@
 #include "FactoryChaosSimulation.h"
 #include "FactoryRuntime.h"
+#include "FactoryExperimentSettings.h"
 #include "FactoryInspection.h"
 #include "RobotArm.h"
 #include "FactoryPhysicsConstraint.h"
@@ -17,6 +18,49 @@
 #include "HAL/IConsoleManager.h"
 #include "Misc/App.h"
 #include "PhysicsEngine/PhysicsSettings.h"
+
+void UFactoryChaosSimulation::RecordExperimentSettings(FJsonObject& Report) const
+{
+    auto Values=MakeShared<FJsonObject>();
+    for(const auto& P:FactoryExperimentParameters())Values->SetNumberField(P.Key,this->*P.Member);
+    Report.SetObjectField(TEXT("experiment_settings"),Values);
+}
+bool UFactoryChaosSimulation::SaveExperimentSettings(const FString& Filename)
+{
+    if(!Runtime()||!Runtime()->CanEdit())return false;
+    for(const auto& P:FactoryExperimentParameters())
+        if(!FMath::IsFinite(this->*P.Member)||this->*P.Member<P.Min||this->*P.Member>P.Max)
+        {ExperimentSettingsStatus=TEXT("저장 불가 · ")+FString(P.Label);return false;}
+    if(MaxSampleAge<SamplePeriod)
+    {ExperimentSettingsStatus=TEXT("저장 불가 · 센서 유효시간은 표본 간격 이상이어야 합니다.");return false;}
+    auto Root=MakeShared<FJsonObject>();RecordExperimentSettings(*Root);
+    FString Json;FJsonSerializer::Serialize(Root,TJsonWriterFactory<>::Create(&Json));
+    const bool OK=FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/Filename));
+    ExperimentSettingsStatus=OK?TEXT("물리 조건 저장 완료"):TEXT("물리 조건 저장 실패");return OK;
+}
+bool UFactoryChaosSimulation::LoadExperimentSettings(const FString& Filename)
+{
+    if(!Runtime()||!Runtime()->CanEdit())return false;
+    FString Json;TSharedPtr<FJsonObject> Root;
+    if(!FFileHelper::LoadFileToString(Json,*(FPaths::ProjectSavedDir()/Filename))
+        ||!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json),Root)||!Root.IsValid())
+    {ExperimentSettingsStatus=TEXT("저장된 물리 조건 파일을 읽을 수 없습니다.");return false;}
+    const TSharedPtr<FJsonObject>* Values=nullptr;
+    if(!Root->TryGetObjectField(TEXT("experiment_settings"),Values))
+    {ExperimentSettingsStatus=TEXT("물리 조건 파일 형식 오류");return false;}
+    TArray<double> Candidate;
+    for(const auto& P:FactoryExperimentParameters())
+    {
+        double V=0;
+        if(!(*Values)->TryGetNumberField(P.Key,V)||!FMath::IsFinite(V)||V<P.Min||V>P.Max)
+        {ExperimentSettingsStatus=TEXT("물리 조건 범위 오류 · ")+FString(P.Label);return false;}
+        Candidate.Add(V);
+    }
+    if((*Values)->GetNumberField(TEXT("sensor_max_age_s"))<(*Values)->GetNumberField(TEXT("sensor_period_s")))
+    {ExperimentSettingsStatus=TEXT("불러오기 불가 · 센서 유효시간이 표본 간격보다 짧습니다.");return false;}
+    int32 Index=0;for(const auto& P:FactoryExperimentParameters())this->*P.Member=Candidate[Index++];
+    ExperimentSettingsStatus=TEXT("불러오기 완료 · 다음 실행에 적용");return true;
+}
 
 void UFactoryChaosSimulation::RecordPhysicsSettings(FJsonObject& Report)
 {
@@ -43,6 +87,9 @@ void UFactoryChaosSimulation::RecordPhysicsSettings(FJsonObject& Report)
 void UFactoryChaosSimulation::RecordPartMeasurements(FJsonObject& Row,const FFactoryChaosPart& Part) const
 {
     Row.SetBoolField(TEXT("home_confirmed"),Part.bHomeConfirmed);
+    Row.SetNumberField(TEXT("safety_stops"),Part.SafetyStops);
+    Row.SetNumberField(TEXT("safety_resumes"),Part.SafetyResumes);
+    Row.SetNumberField(TEXT("safety_hold_s"),Part.SafetyHoldSeconds);
     Row.SetBoolField(TEXT("fast_mode_requested"),Part.Settings.FastParts.Contains(Part.Id));
     Row.SetNumberField(TEXT("verified_motion_replays"),Part.ReplayedLegs);
     Row.SetNumberField(TEXT("duplicate_link_checks_skipped"),Part.SkippedDuplicateChecks);
@@ -113,8 +160,10 @@ void UFactoryChaosSimulation::RecordPartMeasurements(FJsonObject& Row,const FFac
     Row.SetObjectField(TEXT("retained_deviation_vehicle_frame"),Pose);
 }
 
-void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
+void UFactoryChaosSimulation::WriteProductResult(bool Passed)
 {
+    FinishExperimentRun(Passed?TEXT("완료"):TEXT("공정 이상"),Failure);
+    if(Runtime()&&Runtime()->bDoorOnlyPreview)return;
     if(!ProductId.IsValid()||!SingleWheelCase.IsEmpty())return;
     // Isolated station and fault-injection runs write their own test reports.
     for(const TCHAR* Flag:{TEXT("FactoryChaosTest"),TEXT("FactoryModuleStationTest"),TEXT("FactoryDoorStationTest"),
@@ -122,6 +171,7 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
         if(FParse::Param(FCommandLine::Get(),Flag))return;
     auto Report=MakeShared<FJsonObject>();
     RecordPhysicsSettings(*Report);
+    RecordExperimentSettings(*Report);
     const FString Id=ProductId.ToString(EGuidFormats::Digits);
     Report->SetStringField(TEXT("product_id"),Id);
     if(LineNumber>0)
@@ -214,6 +264,11 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
         Settings->SetNumberField(TEXT("vacuum_pressure_difference_Pa"),Config.VacuumPa);
         Settings->SetBoolField(TEXT("sensors_connected"),Config.SensorsConnected);
         Row->SetObjectField(TEXT("robot_settings"),Settings);
+        if(Job&&Job->Robot.IsValid())
+        {
+            Row->SetNumberField(TEXT("peak_commanded_joint_speed_deg_s"),Job->Robot->PeakCommandedJointSpeedDegPerSec);
+            Row->SetNumberField(TEXT("peak_observed_joint_speed_deg_s"),Job->Robot->PeakMeasuredJointSpeedDegPerSec);
+        }
         Row->SetNumberField(TEXT("contact_planning_wall_s"),Part->ContactPlanWallSeconds);
         if(Source.StartsWith(TEXT("module:Seat_")))Row->SetBoolField(TEXT("used_deployed_seat_route"),Part->bUsedSeatRoute);
         if(const auto* SeatSet=SeatRow(Source))
@@ -244,6 +299,13 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed) const
         Row->SetNumberField(TEXT("travel_depth_scans"),Part->TravelScans);
         Row->SetNumberField(TEXT("travel_depth_returns"),Part->TravelReturns);
         Row->SetNumberField(TEXT("travel_depth_detours"),Part->TravelDetours);
+        if(Job&&Job->WheelReplacementCount)
+        {
+            Row->SetNumberField(TEXT("wheel_replacements"),Job->WheelReplacementCount);
+            Row->SetNumberField(TEXT("wheel_recovery_seconds"),Job->WheelRecoverySeconds);
+            Row->SetStringField(TEXT("wheel_recovery_status"),Job->WheelRecoveryStatus);
+            Row->SetStringField(TEXT("installed_stock_instance"),Part->Rigid->PartId);
+        }
         if(Part->bMounted||Part->MountedObservedAt>=0||LineStage==ELineStage::Inspection)
         {
             const auto Datums=FFactorySeatDatumInspection::Measure(*Part,Vehicle.Get(),Clock,MaxSampleAge);

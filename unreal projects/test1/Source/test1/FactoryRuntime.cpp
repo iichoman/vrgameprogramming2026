@@ -1,9 +1,9 @@
+#include "FactoryRuntime.h"
 #include "RobotArm.h"
 #include "FactoryWristCamera.h"
 #include "CamryAssembly.h"
 #include "VehicleProcessTest.h"
 #include "FactoryPhysicsBody.h"
-#include "FactoryRuntime.h"
 #include "FactoryCabinArm.h"
 #include "GameFramework/WorldSettings.h"
 #include "PhysicsEngine/PhysicsSettings.h"
@@ -19,6 +19,7 @@
 #include "FactoryProcessRunner.h"
 #include "FactoryMotionController.h"
 #include "Components/SceneComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/InputComponent.h"
 #include "Camera/CameraActor.h"
@@ -382,7 +383,7 @@ void AFactoryRuntime::BeginPlay()
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryAssemblyAutoTest")))
     { const bool Ok=RunAssemblyIntegrationChecks(); FPlatformMisc::RequestExitWithStatus(false,Ok?0:1); return; }
     const bool bTest=FParse::Param(FCommandLine::Get(),TEXT("FactoryRuntimeAutoTest"));
-    bCapturing=FParse::Param(FCommandLine::Get(),TEXT("FactoryRuntimeCapture"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryInspectionCapture"));
+    bCapturing=FParse::Param(FCommandLine::Get(),TEXT("FactoryRuntimeCapture"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryInspectionCapture"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryRobotSpeedCapture"));
     if(bTest){RunChecks();return;}
     if(!bUseAssemblyIntegration)Status=TEXT("편집 모드: 설비를 드래그하거나 속성 값을 변경하세요. 배치는 A/B 슬롯에 따로 저장됩니다.");
     if(!bCapturing && !bUseAssemblyIntegration && (IFileManager::Get().FileExists(*SlotPath(TEXT("A")))
@@ -402,6 +403,11 @@ void AFactoryRuntime::EndPlay(const EEndPlayReason::Type Reason)
     if(GEngine && GEngine->GameViewport && Panel.IsValid())GEngine->GameViewport->RemoveViewportWidgetContent(Panel.ToSharedRef());
     if(PlaybackRate!=1)ApplyPlaybackRate(1);
     Panel.Reset();PanelScroll.Reset();
+    WheelCloseupBrush.Reset();
+    WheelCloseupDragHandle.Reset();
+    if(IsValid(WheelCloseupCapture))
+    {WheelCloseupCapture->TextureTarget=nullptr;WheelCloseupCapture->DestroyComponent();WheelCloseupCapture=nullptr;}
+    WheelCloseupTarget=nullptr;
     if(bInputConfigured)if(auto* PC=UGameplayStatics::GetPlayerController(this,0))
     {PC->SetIgnoreMoveInput(false);PC->SetIgnoreLookInput(false);PC->bShowMouseCursor=false;PC->SetInputMode(FInputModeGameOnly());}
     if(InspectionState)
@@ -475,7 +481,15 @@ void AFactoryRuntime::Tick(float Dt)
         while(SimRemainder>=FixedStep && Budget-->0 && (Active(RunState)||bUseAssemblyIntegration))
         {SimRemainder-=FixedStep;StepSimulation(FixedStep);}
     }
+    if(bDoorOnlyPreview&&!bDoorPreviewStarted)
+    {
+        bDoorPreviewStarted=true;
+        FocusObject(TEXT("vehicle_1"));
+        OpenDetails(EFactoryDetailTab::Process);
+    }
+    UpdateWheelCloseup(Dt);
     if(bNeedsPanel && bInputConfigured && !bDragging && !bDraggingPart){CreatePanel();bNeedsPanel=false;}
+    SampleRobotSpeeds();
     if(bCapturing)CaptureRuntime(Dt);
 }
 void AFactoryRuntime::SelectItem(const FString& Id){bHallSelected=false;SelectedPartId.Empty();Inspection().LooseSelection.Empty();Inspection().FocusedIssue.Empty();SelectedId=Layout.Find(Id)?Id:FString();if(!SelectedId.IsEmpty())OpenDetails(EFactoryDetailTab::Selection);RefreshHighlights();bNeedsPanel=true;}
@@ -681,6 +695,7 @@ bool AFactoryRuntime::ValidateRun(FString& Error) const
 }
 void AFactoryRuntime::RequestVehicle(int32 Count)
 {
+    if(bDoorOnlyPreview)return;
     if(!FixedProduction()||Count<=0||RunState==EFactoryRunState::Fault||RunState==EFactoryRunState::Stopped)return;
     if(!SupplyEnabled){SupplyEnabled=true;NextSupply=SupplyClock+SupplyPeriod;}
     PendingVehicles+=FMath::Min(Count,1024-PendingVehicles);
@@ -694,6 +709,7 @@ void AFactoryRuntime::StartTwoVehicleBatch()
 }
 void AFactoryRuntime::TickSupply(double Dt)
 {
+    if(bDoorOnlyPreview)return;
     if(FixedProduction() && (RunState==EFactoryRunState::Fault||RunState==EFactoryRunState::Stopped))return;
     // Timestamp admissions and exits on the same physics clock as each carrier.
     SupplyClock+=bAssembleRearSeatAsRow?FMath::Min(Dt,double(UPhysicsSettings::Get()->MaxPhysicsDeltaTime)):Dt;

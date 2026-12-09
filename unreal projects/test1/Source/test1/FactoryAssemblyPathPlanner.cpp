@@ -1,6 +1,10 @@
 #include "FactoryAssemblyPathPlanner.h"
 #include "RobotArm.h"
 #include "Algo/Reverse.h"
+#include "Async/Async.h"
+#include "HAL/Event.h"
+#include "HAL/PlatformProcess.h"
+#include "Misc/ScopeLock.h"
 #include "Components/SceneComponent.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
@@ -63,14 +67,30 @@ FTransform Offset(FTransform Pose,const FVector& Distance)
     return Pose;
 }
 
-FTransform FK(const ARobotArm& Arm,const FJointPose& Q)
+// Kinematics and search run on plain values. Only the collision callback
+// touches the level, on its owning game thread.
+struct FSolverArm
+{
+    TArray<FRobotJointDefinition> Joints;
+    FTransform ToolInLastJointCm,Base;
+    TArray<double> InitialAnglesDegrees,PreferredIKSeedDegrees;
+    TFunction<bool(const FRobotMotionScene&,const FJointPose&,FString&)> Clear;
+    TFunction<double()> Now=[](){return FPlatformTime::Seconds();};
+    FSolverArm(const ARobotArm& Arm):Joints(Arm.GetDefinitions()),ToolInLastJointCm(Arm.ToolInLastJointCm),
+        Base(Arm.GetActorTransform()),InitialAnglesDegrees(Arm.InitialAnglesDegrees),PreferredIKSeedDegrees(Arm.PreferredIKSeedDegrees)
+    {Clear=[&Arm](const FRobotMotionScene& Scene,const FJointPose& Q,FString& Why){return Scene.Clear(Arm,Q,Why);};}
+    const auto& GetDefinitions() const{return Joints;}
+    const FTransform& GetActorTransform() const{return Base;}
+};
+
+FTransform FK(const FSolverArm& Arm,const FJointPose& Q)
 {
     FTransform TCP;
     FRobotKinematics::ForwardKinematics(Arm.GetDefinitions(),Q,Arm.ToolInLastJointCm,TCP);
     return TCP*Arm.GetActorTransform();
 }
 
-bool Solve(const ARobotArm& Arm,const FTransform& Goal,const FJointPose& Seed,FJointPose& Q)
+bool Solve(const FSolverArm& Arm,const FTransform& Goal,const FJointPose& Seed,FJointPose& Q)
 {
     FRobotIKSettings S;
     S.MaxRestarts=0;S.MaxIterations=100;S.PositionToleranceCm=.005;S.OrientationToleranceRadians=.0001;
@@ -83,7 +103,7 @@ bool Solve(const ARobotArm& Arm,const FTransform& Goal,const FJointPose& Seed,FJ
     return true;
 }
 
-bool Cartesian(const ARobotArm& Arm,const FJointPose& Start,const FTransform& Goal,bool Axial,FLeg& Leg)
+bool Cartesian(const FSolverArm& Arm,const FJointPose& Start,const FTransform& Goal,bool Axial,FLeg& Leg)
 {
     Leg={};Leg.StartTCP=FK(Arm,Start);Leg.GoalTCP=Goal;Leg.bLinear=Axial;
     const double Distance=FVector::Distance(Leg.StartTCP.GetLocation(),Goal.GetLocation());
@@ -101,14 +121,14 @@ bool Cartesian(const ARobotArm& Arm,const FJointPose& Start,const FTransform& Go
     return true;
 }
 
-bool ClearLeg(const ARobotArm& Arm,const FRobotMotionScene& Scene,const FLeg& Leg,FString& Why)
+bool ClearLeg(const FSolverArm& Arm,const FRobotMotionScene& Scene,const FLeg& Leg,FString& Why)
 {
     for(int32 I=1;I<Leg.Samples.Num();++I)
     {
         if(!FRobotMotionPlanner::Edge(Leg.Samples[I-1],Leg.Samples[I],[&](const FJointPose& Q)
         {
             if(Leg.bLinear && !Leg.InCorridor(FK(Arm,Q),.05,.5)){Why=TEXT("축 삽입 직선 이탈");return false;}
-            return Scene.Clear(Arm,Q,Why);
+            return Arm.Clear(Scene,Q,Why);
         }))return false;
     }
     return Leg.Samples.Num()>1;
@@ -122,7 +142,7 @@ void Reverse(FLeg& Leg)
 // Search a local SE(3) lattice connecting the two known IK branches. The
 // lattice basis comes from this transfer, not from station/world coordinates.
 // Edge checks use joint interpolation, including the rotating payload.
-bool WorkspaceBridge(const ARobotArm& Arm,const FRobotMotionScene& Scene,const FJointPose& Start,
+bool WorkspaceBridge(const FSolverArm& Arm,const FRobotMotionScene& Scene,const FJointPose& Start,
     const FJointPose& End,double RadiusCm,FLeg& Leg)
 {
     struct FNode {FIntVector Grid;int32 Roll,Parent;FJointPose Q;double Cost,Score;bool Closed=false;};
@@ -139,10 +159,10 @@ bool WorkspaceBridge(const ARobotArm& Arm,const FRobotMotionScene& Scene,const F
     const auto& Joints=Arm.GetDefinitions();
     auto Duration=[&](const FJointPose& A,const FJointPose& B){return FRobotMotionPlanner::Duration(Joints,A,B);};
     FString Blocker;
-    auto StateClear=[&](const FJointPose& Q){return Scene.Clear(Arm,Q,Blocker);};
+    auto StateClear=[&](const FJointPose& Q){return Arm.Clear(Scene,Q,Blocker);};
     TArray<FNode> Nodes;Nodes.Add({FIntVector::ZeroValue,0,INDEX_NONE,Start,0.,Duration(Start,End)});
-    const double Deadline=FPlatformTime::Seconds()+1.5;
-    for(int32 Iteration=0;Iteration<96 && FPlatformTime::Seconds()<Deadline;++Iteration)
+    const double Deadline=Arm.Now()+1.5;
+    for(int32 Iteration=0;Iteration<96 && Arm.Now()<Deadline;++Iteration)
     {
         int32 Best=INDEX_NONE;
         for(int32 I=0;I<Nodes.Num();++I)
@@ -189,7 +209,7 @@ bool WorkspaceBridge(const ARobotArm& Arm,const FRobotMotionScene& Scene,const F
     return false;
 }
 
-bool Connect(const ARobotArm& Arm,const FRobotMotionScene& Scene,const FJointPose& Start,const FJointPose& End,
+bool Connect(const FSolverArm& Arm,const FRobotMotionScene& Scene,const FJointPose& Start,const FJointPose& End,
     double RadiusCm,FLeg& Leg,FString& FirstBlock,FString& Method)
 {
     const auto From=FK(Arm,Start),To=FK(Arm,End);
@@ -205,14 +225,14 @@ bool Connect(const ARobotArm& Arm,const FRobotMotionScene& Scene,const FJointPos
     if(FirstBlock.IsEmpty())FirstBlock=Why;
     if(WorkspaceBridge(Arm,Scene,Start,End,RadiusCm,Leg)){Method=TEXT("pose_lattice");return true;}
     TArray<FJointPose> Path;
-    if(!FRobotMotionPlanner::Plan(Arm.GetDefinitions(),Start,End,[&](const FJointPose& Q){return Scene.Clear(Arm,Q,Why);},Path))return false;
+    if(!FRobotMotionPlanner::Plan(Arm.GetDefinitions(),Start,End,[&](const FJointPose& Q){return Arm.Clear(Scene,Q,Why);},Path,Arm.Now))return false;
     Leg={};Leg.StartTCP=From;Leg.GoalTCP=To;Leg.Samples.Add(Start);Leg.Samples.Append(Path);
     TArray<int32> Layers,Shortcut;
     for(int32 I=0;I<Leg.Samples.Num();++I)Layers.Add(I);
     auto Duration=[&](int32 I,int32 J){return FRobotMotionPlanner::Duration(Arm.GetDefinitions(),Leg.Samples[I],Leg.Samples[J]);};
     double Cost;int32 Checks;
     if(FactoryAssemblyPathPlanner::ConnectLayers(Layers,Duration,[&](int32 I,int32 J)
-        {return FRobotMotionPlanner::Edge(Leg.Samples[I],Leg.Samples[J],[&](const FJointPose& Q){return Scene.Clear(Arm,Q,Why);})?Duration(I,J):-1.;},
+        {return FRobotMotionPlanner::Edge(Leg.Samples[I],Leg.Samples[J],[&](const FJointPose& Q){return Arm.Clear(Scene,Q,Why);})?Duration(I,J):-1.;},
         96,Shortcut,Cost,Checks))
     {
         TArray<FJointPose> Shortened;
@@ -225,11 +245,9 @@ bool Connect(const ARobotArm& Arm,const FRobotMotionScene& Scene,const FJointPos
 
 // Duration for the same quintic progress law that the servo executes.
 // The peak acceleration bound includes the curvature of the carried COM path.
-bool TimeLeg(const ARobotArm& Arm,const FAssemblyPathInput& In,const FTransform& Grip,int32 Index,FLeg& L)
+bool TimeLeg(const FSolverArm& Arm,const FAssemblyPathInput& In,const FTransform& Grip,int32 Index,FLeg& L)
 {
-    L.SetDuration(Arm.GetDefinitions());
-    if(Index==FAssemblyPath::Insert)
-        L.Duration=FMath::Max(L.Duration,1.875*In.Insertion/5.);
+    L.SetDuration(Arm.GetDefinitions(),Index==FAssemblyPath::Insert?FAssemblyPath::WheelInsertCmS:FAssemblyPath::WheelWithdrawCmS);
     if(Index<FAssemblyPath::Lift || Index>FAssemblyPath::Insert)return true;
     const int32 N=L.Samples.Num()-1;
     const double ForceRoom=In.CapacityN-In.MassKg*In.Gravity;
@@ -262,7 +280,7 @@ bool TimeLeg(const ARobotArm& Arm,const FAssemblyPathInput& In,const FTransform&
 
 namespace
 {
-bool ConnectHome(const ARobotArm& Arm,const FRobotMotionScene& Installed,const FJointPose& Start,FLeg& Leg,FString& Why)
+bool ConnectHome(const FSolverArm& Arm,const FRobotMotionScene& Installed,const FJointPose& Start,FLeg& Leg,FString& Why)
 {
     if(Arm.InitialAnglesDegrees.Num()!=6)return false;
     FRobotMotionScene Scene=Installed;
@@ -311,7 +329,7 @@ double AssemblyRate(const FAssemblyPathInput& In,int32 Leg)
         (Leg==FAssemblyPath::Pickup||Leg==FAssemblyPath::Insert||Leg==FAssemblyPath::Align)?In.ApproachRate:In.TravelRate,.1,1.);
 }
 
-bool Evaluate(const ARobotArm& Arm,const FAssemblyPathInput& In,FAssemblyPath& Path,
+bool Evaluate(const FSolverArm& Arm,const FAssemblyPathInput& In,FAssemblyPath& Path,
     const FRobotMotionScene& Empty,const FRobotMotionScene& Loaded,const FRobotMotionScene& Installed,FString& Why)
 {
     Path.EstimatedSeconds=0.;
@@ -422,21 +440,84 @@ bool FAssemblyPath::Save(const FString& Filename,const FAssemblyPathInput& Input
     return FFileHelper::SaveArrayToFile(Bytes,*Tmp)&&IFileManager::Get().Move(*Filename,*Tmp,true);
 }
 
-bool FactoryAssemblyPathPlanner::Plan(ARobotArm& Arm,USceneComponent& Visual,const FAssemblyPathInput& In,
+namespace
+{
+// The worker sleeps while a world collision query is pending. At most one
+// borrowed request exists; cancellation wakes it before the level is torn down.
+struct FAssemblyQueries
+{
+    FCriticalSection Mutex;
+    FEvent* Reply=FPlatformProcess::GetSynchEventFromPool(false);
+    const FRobotMotionScene* Scene=nullptr;
+    const FJointPose* Pose=nullptr;
+    FString Detail;
+    TAtomic<bool> bCancelled{false};
+    bool bClear=false;
+    double IdleSeconds=0.;
+    ~FAssemblyQueries(){FPlatformProcess::ReturnSynchEventToPool(Reply);}
+    void Cancel(){FScopeLock Lock(&Mutex);bCancelled=true;Reply->Trigger();}
+    bool Ask(const FRobotMotionScene& NewScene,const FJointPose& Q,FString& Why)
+    {
+        const double Start=FPlatformTime::Seconds();
+        {FScopeLock Lock(&Mutex);if(bCancelled)return false;Scene=&NewScene;Pose=&Q;}
+        Reply->Wait();
+        FScopeLock Lock(&Mutex);
+        IdleSeconds+=FMath::Max(0.,FPlatformTime::Seconds()-Start-QuerySeconds);
+        if(!bClear)Why=Detail;
+        return !bCancelled&&bClear;
+    }
+    double QuerySeconds=0.;
+    bool Service(ARobotArm& Arm)
+    {
+        FScopeLock Lock(&Mutex);
+        if(!Scene||bCancelled)return false;
+        const double Start=FPlatformTime::Seconds();
+        Detail.Reset();bClear=Scene->Clear(Arm,*Pose,Detail);QuerySeconds=FPlatformTime::Seconds()-Start;
+        Scene=nullptr;Pose=nullptr;Reply->Trigger();return true;
+    }
+};
+
+struct FAssemblySceneSet
+{
+    FSolverArm Arm;
+    FJointPose Start;
+    FRobotMotionScene Empty,Installed;
+    TArray<FRobotMotionScene> Loads;
+    FAssemblySceneSet(ARobotArm& Owner,bool Wheel):Arm(Owner),Start(Owner.GetAnglesRadians())
+    {
+        if(Owner.ChaosPhysics && Owner.ChaosPhysics->Active())
+        {FJointPose Velocity;Owner.ChaosPhysics->ReadState(Start,Velocity);}
+        Empty.Capture(Owner,nullptr,false);
+        Empty.Contact.Reset();Empty.bGuardApproach=false;
+        if(Wheel)Empty.AddJawEnvelope(Owner,true);
+    }
+    FAssemblySceneSet(ARobotArm& Owner,USceneComponent& Visual,const FAssemblyPathInput& In):Arm(Owner),Start(Owner.GetAnglesRadians())
+    {
+        if(Owner.ChaosPhysics&&Owner.ChaosPhysics->Active())
+        {FJointPose Velocity;Owner.ChaosPhysics->ReadState(Start,Velocity);}
+        Empty.Capture(Owner,&Visual,false);Empty.AddJawEnvelope(Owner,true);Empty.bGuardApproach=false;
+        Installed.Capture(Owner,&Visual,false,nullptr,&In.Mount);Installed.AddJawEnvelope(Owner,true);
+        for(const auto& Grip:In.Grasps)
+        {
+            auto& Load=Loads.AddDefaulted_GetRef();Load.Capture(Owner,&Visual,true,&Grip);Load.AddJawEnvelope(Owner,false);
+        }
+    }
+    bool Ready() const
+    {
+        if(!Empty.PrepareGeometry(false)||!Installed.PrepareGeometry(false))return false;
+        for(const auto& Load:Loads)if(!Load.PrepareGeometry(false))return false;
+        return true;
+    }
+};
+
+bool SearchAssembly(const FAssemblySceneSet& World,const FAssemblyPathInput& In,
     const FString& CacheFile,FAssemblyPath& Best,FString& Failure)
 {
     using P=FAssemblyPath;
-    TArray<double> Start=Arm.GetAnglesRadians(),Velocity;
-    if(Arm.ChaosPhysics&&Arm.ChaosPhysics->Active())Arm.ChaosPhysics->ReadState(Start,Velocity);
+    const auto& Arm=World.Arm;const auto& Start=World.Start;const auto& Empty=World.Empty;const auto& Installed=World.Installed;
     if(Start.Num()!=6||In.Grasps.IsEmpty()||In.CapacityN<=In.MassKg*In.Gravity)
     {Failure=TEXT("invalid arm state or insufficient grip force");return false;}
-    FRobotMotionScene Empty,Installed;
-    Empty.Capture(Arm,&Visual,false);Empty.AddJawEnvelope(Arm,true);
-    auto ApproachScene=Empty;ApproachScene.bGuardApproach=true;Empty.bGuardApproach=false;
-    Installed.Capture(Arm,&Visual,false,nullptr,&In.Mount);Installed.AddJawEnvelope(Arm,true);
-    if(!Empty.PrepareGeometry(true)||!Installed.PrepareGeometry(true)){Failure=TEXT("CAD geometry unavailable");return false;}
-    auto CaptureLoad=[&](const FTransform& Grip,FRobotMotionScene& Loaded)
-    {Loaded.Capture(Arm,&Visual,true,&Grip);Loaded.AddJawEnvelope(Arm,false);return Loaded.PrepareGeometry(true);};
+    auto ApproachScene=Empty;ApproachScene.bGuardApproach=true;
     TArray<uint8> Bytes;Best={};
     if(In.CandidateRank==0&&IFileManager::Get().FileSize(*CacheFile)>0 && IFileManager::Get().FileSize(*CacheFile)<4*1024*1024 && FFileHelper::LoadFileToArray(Bytes,*CacheFile))
     {
@@ -456,8 +537,8 @@ bool FactoryAssemblyPathPlanner::Plan(ARobotArm& Arm,USceneComponent& Visual,con
             for(int32 Axis=0;SameStart && Axis<End.Num();++Axis)
                 SameStart=FMath::Abs(End[Axis]-FMath::DegreesToRadians(Arm.InitialAnglesDegrees[Axis]))<1.e-5;
             First.Samples[0]=Start;First.StartTCP=FK(Arm,Start);
-            FRobotMotionScene Loaded;FString Why;
-            if(SameStart&&CaptureLoad(Cached.GripInPart,Loaded)&&Evaluate(Arm,In,Cached,Empty,Loaded,Installed,Why))
+            FString Why;
+            if(SameStart && Evaluate(Arm,In,Cached,Empty,World.Loads[Cached.Selected],Installed,Why))
             {Cached.bCacheHit=true;Cached.Qualified=1;Cached.TransferMethod=TEXT("revalidated_cache");Best=MoveTemp(Cached);return true;}
         }
     }
@@ -465,8 +546,7 @@ bool FactoryAssemblyPathPlanner::Plan(ARobotArm& Arm,USceneComponent& Visual,con
     TArray<P> Ranked;
     for(int32 G=0;G<In.Grasps.Num();++G)
     {
-        const auto Grip=In.Grasps[G];FRobotMotionScene Loaded;
-        if(!CaptureLoad(Grip,Loaded)){Failure=TEXT("payload geometry unavailable");return false;}
+        const auto Grip=In.Grasps[G];const auto& Loaded=World.Loads[G];
         const FTransform Pick=Grip*In.Pickup,Mount=Grip*In.Mount;
         const FVector PickNormal=In.Pickup.TransformVectorNoScale(In.Mount.InverseTransformVectorNoScale(In.Outward));
         const auto Before=Offset(Pick,PickNormal*In.PickupClearance+FVector::UpVector*(In.Lift*.55));
@@ -530,4 +610,83 @@ bool FactoryAssemblyPathPlanner::Plan(ARobotArm& Arm,USceneComponent& Visual,con
     if(!Ranked.IsValidIndex(In.CandidateRank))return false;
     Best=MoveTemp(Ranked[In.CandidateRank]);Best.Candidates=Tested;Best.Qualified=Ranked.Num();
     return true;
+}
+
+class FAssemblySearch final : public FactoryAssemblyPathPlanner::ISearch
+{
+    struct FResult { FAssemblyPath Path;FString Why;bool bFound=false; };
+    TWeakObjectPtr<ARobotArm> Owner;
+    TSharedPtr<FAssemblyQueries,ESPMode::ThreadSafe> Queries=MakeShared<FAssemblyQueries,ESPMode::ThreadSafe>();
+    TSharedPtr<FAssemblySceneSet,ESPMode::ThreadSafe> Scene;
+    FAssemblyPathInput Input;
+    FString Cache;
+    bool bHomeOnly=false;
+    TFuture<FResult> Worker;
+public:
+    FAssemblySearch(ARobotArm& Arm,bool Wheel)
+        :Owner(&Arm),Scene(MakeShared<FAssemblySceneSet,ESPMode::ThreadSafe>(Arm,Wheel)),bHomeOnly(true){}
+    FAssemblySearch(ARobotArm& Arm,USceneComponent& Part,const FAssemblyPathInput& In,const FString& File)
+        :Owner(&Arm),Scene(MakeShared<FAssemblySceneSet,ESPMode::ThreadSafe>(Arm,Part,In)),Input(In),Cache(File){}
+    ~FAssemblySearch(){Queries->Cancel();}
+    FactoryAssemblyPathPlanner::EProgress Advance(FAssemblyPath& Path,FString& Why) override
+    {
+        using E=FactoryAssemblyPathPlanner::EProgress;
+        auto* Robot=Owner.Get();
+        if(!Robot){Why=TEXT("로봇 연결 소실");return E::Failed;}
+        if(!Worker.IsValid())
+        {
+            if(bHomeOnly?!Scene->Empty.PrepareGeometry(false):!Scene->Ready())return E::Pending;
+            Scene->Empty.FreezeForPlanning(*Robot);
+            if(!bHomeOnly)Scene->Installed.FreezeForPlanning(*Robot);
+            for(auto& Load:Scene->Loads)Load.FreezeForPlanning(*Robot);
+            Scene->Arm.Clear=[Q=Queries](const FRobotMotionScene& S,const FJointPose& J,FString& Reason)
+            {
+                if(Q->bCancelled.Load())return false;
+                const auto Verdict=(*S.PlanningGeometry)(J,S.bGuardApproach,!S.Contact.IsExplicitlyNull(),Reason);
+                return Verdict.IsSet()?Verdict.GetValue():Q->Ask(S,J,Reason);
+            };
+            Scene->Arm.Now=[Q=Queries](){return FPlatformTime::Seconds()-Q->IdleSeconds;};
+            Worker=Async(EAsyncExecution::Thread,[S=Scene,In=Input,File=Cache,Home=bHomeOnly]()
+            {
+                FResult R;
+                if(Home)
+                {
+                    R.Path.Legs.SetNum(FAssemblyPath::Count);
+                    R.bFound=ConnectHome(S->Arm,S->Empty,S->Start,R.Path.Legs[FAssemblyPath::Home],R.Why);
+                }
+                else R.bFound=SearchAssembly(*S,In,File,R.Path,R.Why);
+                return R;
+            });
+        }
+        // Fixed simulation substeps may share one rendered frame.
+        static uint64 Frame=MAX_uint64;static double Used=0.;
+        const bool Interactive=!FRobotMotionRequest::UsesFixedWorkSlices();
+        if(Frame!=GFrameCounter){Frame=GFrameCounter;Used=0.;}
+        const double Start=FPlatformTime::Seconds();
+        const double Budget=Interactive?FMath::Min(.002,.004-Used):.008;
+        // Give a queued batch a chance to post its next world query. Pure
+        // search still runs independently and never holds an interactive frame.
+        bool Serviced=false;
+        while(!Worker.IsReady() && FPlatformTime::Seconds()-Start<Budget)
+        {
+            if(Queries->Service(*Robot)){Serviced=true;continue;}
+            if(!Serviced && Interactive)break;
+            FPlatformProcess::YieldThread();
+        }
+        Used+=FPlatformTime::Seconds()-Start;
+        if(!Worker.IsReady())return E::Pending;
+        auto R=Worker.Consume();Why=MoveTemp(R.Why);Path=MoveTemp(R.Path);return R.bFound?E::Ready:E::Failed;
+    }
+};
+}
+
+TSharedPtr<FactoryAssemblyPathPlanner::ISearch> FactoryAssemblyPathPlanner::Begin(ARobotArm& Arm,
+    USceneComponent& Visual,const FAssemblyPathInput& Input,const FString& CacheFile)
+{
+    return MakeShared<FAssemblySearch>(Arm,Visual,Input,CacheFile);
+}
+
+TSharedPtr<FactoryAssemblyPathPlanner::ISearch> FactoryAssemblyPathPlanner::BeginHome(ARobotArm& Arm,bool Wheel)
+{
+    return MakeShared<FAssemblySearch>(Arm,Wheel);
 }

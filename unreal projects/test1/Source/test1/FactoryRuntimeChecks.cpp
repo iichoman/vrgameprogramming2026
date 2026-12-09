@@ -1,4 +1,5 @@
 #include "FactoryRuntime.h"
+#include "FactoryChaosSimulation.h"
 #include "FactoryEquipment.h"
 #include "FactoryMotionController.h"
 #include "FactoryRobotEquipment.h"
@@ -186,6 +187,50 @@ void AFactoryRuntime::RunChecks()
 void AFactoryRuntime::CaptureRuntime(float Dt)
 {
     CaptureClock+=Dt;
+    if(FParse::Param(FCommandLine::Get(),TEXT("FactoryRobotSpeedCapture")))
+    {
+        const FString Folder=FPaths::ProjectSavedDir()/TEXT("FactoryRobotSpeedPreview");IFileManager::Get().MakeDirectory(*Folder,true);
+        if(CaptureStage==0&&CaptureClock>2)
+        {
+            PinRobotBaseline();
+            for(const auto& Item:Layout.Items)if(Item.TypeId.Contains(TEXT("wheel"))&&Item.Kind==EFactoryItemKind::ArticulatedRobot){ExperimentRobotId=Item.Id;break;}
+            if(ExperimentRobotId.IsEmpty()){FPlatformMisc::RequestExitWithStatus(false,1);return;}
+            SetExperimentRobotValue(ExperimentRobotId,&FFactoryRobotSettings::Travel,.8,.1,1.);
+            SetExperimentRobotValue(ExperimentRobotId,&FFactoryRobotSettings::Approach,.8,.1,1.);
+            SetExperimentRobotValue(ExperimentRobotId,&FFactoryRobotSettings::Return,.8,.1,1.);
+            bExperimentPanelOpen=true;bNeedsPanel=true;CaptureStage=1;
+        }
+        if(CaptureStage==1&&CaptureClock>4){FScreenshotRequest::RequestScreenshot(Folder/TEXT("01_RobotSettings.png"),true,false);CaptureStage=2;}
+        if(CaptureStage==2&&CaptureClock>5)
+        {
+            if(!StartCycle()){UE_LOG(LogTemp,Error,TEXT("ROBOT_SPEED_CAPTURE %s"),*Status);FPlatformMisc::RequestExitWithStatus(false,1);return;}
+            CaptureStage=3;
+        }
+        if(CaptureStage==3&&ChaosSimulation&&ChaosSimulation->Clock>26)
+        {FScreenshotRequest::RequestScreenshot(Folder/TEXT("02_RobotSpeedLive.png"),true,false);CaptureStage=4;CaptureClock=0;}
+        if(CaptureStage==4&&CaptureClock>2)
+        {
+            bool Valid=true;TArray<TSharedPtr<FJsonValue>> Rows;
+            for(const auto& Item:Layout.Items)if(Item.TypeId.Contains(TEXT("wheel"))&&Item.Kind==EFactoryItemKind::ArticulatedRobot)
+            {
+                auto Row=MakeShared<FJsonObject>();double C,O,F;FString Stage;bool Linear;
+                const bool Measured=ChaosSimulation->RobotTelemetry(Item.Id,C,O,F,Stage,Linear);
+                const double Expected=Item.Id==ExperimentRobotId?.8:RobotExperimentBaseline.FindChecked(Item.Id).Travel;
+                Valid&=Measured&&FMath::IsNearlyEqual(Item.Robot.Travel,Expected)&&FMath::IsNearlyEqual(F,Expected,1.e-5);
+                double Peak=0;const auto* H=RobotSpeedHistory.Find(Item.Id);if(H)for(const auto& P:*H)Peak=FMath::Max(Peak,P.Z);
+                Valid&=Peak>.1;
+                Row->SetStringField(TEXT("robot_id"),Item.Id);Row->SetNumberField(TEXT("travel"),Item.Robot.Travel);
+                Row->SetNumberField(TEXT("active_fraction"),F);Row->SetNumberField(TEXT("observed_peak_deg_s"),Peak);
+                Row->SetNumberField(TEXT("samples"),H?H->Num():0);Rows.Add(MakeShared<FJsonValueObject>(Row));
+            }
+            Valid&=Rows.Num()==2;
+            auto Report=MakeShared<FJsonObject>();Report->SetBoolField(TEXT("success"),Valid);Report->SetArrayField(TEXT("robots"),Rows);
+            Report->SetStringField(TEXT("scope"),TEXT("Rendered Slate panel and real Chaos telemetry; operator parameter command used, not OS mouse input. Only selected wheel robot set to 80 percent."));
+            FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));FFileHelper::SaveStringToFile(Json,*(Folder/TEXT("report.json")));
+            StopCycle();FPlatformMisc::RequestExitWithStatus(false,Valid?0:1);
+        }
+        if(CaptureClock>240)FPlatformMisc::RequestExitWithStatus(false,1);
+    }
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryUIOnly")))
     {
         if(!bUIProbeDone && CaptureClock>2.)
@@ -203,7 +248,11 @@ void AFactoryRuntime::CaptureRuntime(float Dt)
         if(CaptureStage==2&&CaptureClock>5){OpenRobotPopup(Layout.Tasks[0].RobotId,{});PendingTaskId=TEXT("wheel_fl");ChoosePart(TEXT("part_door_fr"));OpenDetails(EFactoryDetailTab::Problems);CaptureStage=3;}
         if(CaptureStage==3&&CaptureClock>7){FScreenshotRequest::RequestScreenshot(Folder/TEXT("02_Problem.png"),true,false);CaptureStage=4;}
         if(CaptureStage==4&&CaptureClock>8){CloseRobotPopup();ResetCycle();OpenDetails(EFactoryDetailTab::Sensors);CaptureStage=5;}
-        if(CaptureStage==5&&CaptureClock>9){bUIProbePassed=StartCycle()&&bUIProbePassed;CaptureStage=6;}
+        if(CaptureStage==5&&CaptureClock>9)
+        {
+            if(FParse::Param(FCommandLine::Get(),TEXT("FactoryWheelCloseupCapture"))&&!bWheelCloseupVisible)ToggleWheelCloseup();
+            bUIProbePassed=StartCycle()&&bUIProbePassed;CaptureStage=6;
+        }
         if(CaptureStage==6&&CaptureClock>12){FScreenshotRequest::RequestScreenshot(Folder/TEXT("03_Sensors.png"),true,false);CaptureStage=7;}
         if(CaptureStage==7&&CaptureClock>13){ResetCycle();OpenDetails(EFactoryDetailTab::Demo);CaptureStage=8;}
         if(CaptureStage==8&&CaptureClock>15){FScreenshotRequest::RequestScreenshot(Folder/TEXT("04_Demo.png"),true,false);CaptureStage=9;}

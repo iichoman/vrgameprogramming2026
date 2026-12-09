@@ -183,6 +183,7 @@ AFactoryPhysicsBody* AFactoryPhysicsBody::MakeReplacement(const FTransform& Inle
     if(!Next)return nullptr;
     Next->PartId=PartId;Next->ShapeInVisual=ShapeInVisual;
     Next->ConfigureBox(ShapeInVisual*Inlet,Body->GetUnscaledBoxExtent(),MassKg,false);
+    Next->Material=Material;Next->Body->SetPhysMaterialOverride(Material);
     CastChecked<UFactoryCollisionShape>(Next->Body)->UseCookedProductShape(Geometry);
     Next->Body->SetUseCCD(Body->BodyInstance.bUseCCD);
     Next->Body->SetMassOverrideInKg(NAME_None,MassKg,true);Next->EnableDynamics(true);

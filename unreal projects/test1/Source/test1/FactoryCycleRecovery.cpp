@@ -16,6 +16,19 @@ void UFactoryChaosSimulation::BeginProgram(FFactoryChaosPart& P,const FString& P
 {
     auto* R=Runtime();
     if(const auto* Item=R->Layout.Find(P.SensorRobotId))P.Settings=Item->Robot;
+    if(P.Type==TEXT("wheel"))
+    {
+        // A serviced physical gripper is shared by later work on the same line.
+        const auto Serviced=[&](const UFactoryChaosSimulation* Product)
+        {return Product->Jobs.ContainsByPredicate([&](const FFactoryChaosJob& J)
+            {return J.WheelReplacementCount>0 && J.Task.RobotId==P.SensorRobotId;});};
+        const auto* Root=LineRoot();
+        if(Serviced(Root) || Root->Following.ContainsByPredicate([&](const auto& Other){return Serviced(Other.Get());}))
+        {
+            const FFactoryRobotSettings Nominal;
+            P.Settings.GripN=Nominal.GripN;P.Settings.Friction=Nominal.Friction;
+        }
+    }
     auto& Program=P.Candidate;
     P.Verified.Reset();
     Program=FFactoryCycleProgram();Program.Robot=P.SensorRobotId;Program.Part=P.Id;Program.Port=Port;
@@ -29,6 +42,8 @@ void UFactoryChaosSimulation::BeginProgram(FFactoryChaosPart& P,const FString& P
     FString Hardware=UGameplayStatics::GetCurrentLevelName(R,true)+TEXT("|")+ChassisShape->BodySetupGuid.ToString();
     Hardware+=FString::Printf(TEXT("|%d|%.9g|%.9g|%.9g|%.9g|%.9g"),int(R->bAssembleRearSeatAsRow),
         GetWorld()->GetGravityZ(),MechanicalGripCapacityN,VacuumPressurePa,VacuumLeakPerSecond,MaxSampleAge);
+    if(ContactFriction!=.65 || ContactRestitution!=.05)
+        Hardware+=FString::Printf(TEXT("|material=%.9g,%.9g"),ContactFriction,ContactRestitution);
     if(JointArm)
     {
         FFactoryRobotCalibration ArmCalibration;ArmCalibration.Capture(Program.Robot,*JointArm);
@@ -51,7 +66,7 @@ void UFactoryChaosSimulation::BeginProgram(FFactoryChaosPart& P,const FString& P
 
 void UFactoryChaosSimulation::FinishProgram(FFactoryChaosPart& P)
 {
-    if(!P.bHomeConfirmed || P.bInterrupted || !P.bMounted || IsValid(P.Grip) ||
+    if(!P.bHomeConfirmed || P.bInterrupted || P.SafetyStops>0 || !P.bMounted || IsValid(P.Grip) ||
         !P.IsRetainedOn(Vehicle.Get()) || P.Candidate.Part.IsEmpty() || P.Candidate.Hardware.IsEmpty())return;
     if(FFactoryModuleStation::Handles(P.Id) && !FFactoryModuleStation::UsesGlassArm(P.Id))
     {

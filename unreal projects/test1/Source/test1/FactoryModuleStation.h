@@ -56,6 +56,7 @@ struct FFactoryModuleStation
                             double Dt, double Clock, double MaxAge, double VacuumPa,
                             const FTransform& Dock,const FTransform& CarrierEncoder);
     void Hold();
+    void HoldForWorker(const FFactoryChaosPart& Part);
     // Drop only the completed job. The mounted part belongs to the product,
     // while the same physical wrist and world drive continue to the next rack.
     void FinishJob();
@@ -69,6 +70,8 @@ struct FFactoryModuleStation
 
     FString Status, Error;
     uint32 ToolInstanceId() const;
+    bool SpeedTelemetry(double& Limit,double& Measured) const;
+    double ActiveSpeedFraction=1.;
     double MeasuredRackTravelCm = 0.;
     double RackDistanceCm = 0.;
     // Front attachment datums of the rear cushion, from the measured seat
@@ -76,6 +79,7 @@ struct FFactoryModuleStation
     FVector2D CushionAnchorErrorMm=FVector2D(-1.,-1.);
 
 private:
+    double CommandSpeedLimitCmS=0.;
     enum class EPhase : uint8 { RaiseEmpty, CrossAisle, RackStandoff, Approach, Capture, Lift, Entry, Traverse, Upright, Seat, Retain, Retreat, Park, Done, Fault };
     EPhase Phase = EPhase::Approach;
     TWeakObjectPtr<AFactoryCabinArm> Arm;
@@ -115,6 +119,7 @@ private:
     bool bReusingTool = false;
     double Elapsed = 0, Stable = 0;
     bool bHoldingStop = false;
+    bool bHoldingWorker = false;
     int32 DampingAttempts = 0;
     int32 SeatWaypoint = 0;
     int32 RetreatWaypoint = 0;
@@ -137,6 +142,10 @@ private:
     int32 RecheckedWaypoint=INDEX_NONE;
     double PreviousRejoinRemainingCm=0.;
     TOptional<FTransform> MeasuredGuideStartInVehicle;
+    TSharedPtr<struct FFactorySeatReplan> SeatReplan;
+    TOptional<FTransform> DetourInVehicle;
+    double DetourExitGapCm=0.,LastReplanClock=-10.;
+    int32 ReplansAtKnot=0;
     FVector DockPositionIntegralCm=FVector::ZeroVector;
     FVector DockRotationIntegralRad=FVector::ZeroVector;
     double SeatAxisLimitN=0, SeatTorqueLimitNm=0, PeakGripLinearImpulseNs=0, PeakGripAngularImpulseNms=0;

@@ -1,5 +1,5 @@
-#include "EngineUtils.h"
 #include "FactoryCabinArm.h"
+#include "EngineUtils.h"
 #include "FactoryWristCamera.h"
 #include "Components/BoxComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -451,6 +451,13 @@ FVector AFactoryCabinArm::SlideFoot(const FVector& A,const FVector& B) const
     // Offset the prismatic spindle behind the shoulder joint, away from the upper arm.
     return Side?A+(A-B).GetSafeNormal2D(UE_SMALL_NUMBER,FVector(0.,Side,0.))*32.:A;
 }
+bool AFactoryCabinArm::NearMovingLinks2D(const FVector& Person) const
+{
+    for(const auto* Link:{Upper.Get(),Forearm.Get(),DistalLink.Get(),Flange.Get()})
+        if(Link && FVector::DistSquared2D(Person,Link->GetComponentLocation())<FMath::Square(100.))return true;
+    return false;
+}
+
 void AFactoryCabinArm::DisplayPose(const FTransform& Pose)
 {
     FVector A,B,C,H;

@@ -1,10 +1,12 @@
+#include "RobotMotionPlanner.h"
 #include "Components/BoxComponent.h"
 #include "FactoryPhysicsBody.h"
-#include "RobotMotionPlanner.h"
 #include "RobotArm.h"
 #include "RobotChaosPhysics.h"
 #include "FactoryWristCamera.h"
 #include "FactoryCollisionShape.h"
+#include "FactorySeatClearance.h"
+#include "PhysicsEngine/BodyInstance.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "StaticMeshResources.h"
@@ -52,10 +54,11 @@ bool FRobotMotionPlanner::Edge(const TArray<double>& A,const TArray<double>& B,c
     return true;
 }
 bool FRobotMotionPlanner::Plan(const TArray<FRobotJointDefinition>& J,const TArray<double>& Start,
-    const TArray<double>& Goal,const FStateCheck& Clear,TArray<TArray<double>>& Path)
+    const TArray<double>& Goal,const FStateCheck& Clear,TArray<TArray<double>>& Path,TFunction<double()> ActiveClock)
 {
-    Path.Reset();const double Deadline=FPlatformTime::Seconds()+3.;
-    const FStateCheck Check=[&](const auto& Q){return FPlatformTime::Seconds()<Deadline&&Clear(Q);};
+    if(!ActiveClock)ActiveClock=[](){return FPlatformTime::Seconds();};
+    Path.Reset();const double Deadline=ActiveClock()+3.;
+    const FStateCheck Check=[&](const auto& Q){return ActiveClock()<Deadline&&Clear(Q);};
     if(!Check(Start)||!Check(Goal))return false;
     if(Edge(Start,Goal,Check)){Path.Add(Goal);return true;}
     struct FNode{TArray<double> Q;int Parent=-1;};
@@ -73,7 +76,7 @@ bool FRobotMotionPlanner::Plan(const TArray<FRobotJointDefinition>& J,const TArr
     };
     for(int Attempt=0;Attempt<480;++Attempt)
     {
-        if(FPlatformTime::Seconds()>=Deadline)break;
+        if(ActiveClock()>=Deadline)break;
         const int Side=Attempt%2;auto Sample=Trees[1-Side][0].Q;
         const double Along=Random.FRand();
         if(Attempt%5)for(int I=0;I<J.Num();++I)
@@ -280,12 +283,63 @@ bool MeshesIntersect(const FMeshTree& A,int IA,const FMeshTree& B,int IB,const F
     }
     return false;
 }
+bool ObstacleMeshHit(const FRobotGeometryTree& Moving,const FTransform& Pose,const FTransform& BoxPose,const FVector& Extent,
+    const FRobotGeometryTree& Tree,const FTransform& World,const FBox& Bounds,bool Cube,FVector* ContactPoint=nullptr)
+{
+    if(Moving)
+    {
+        if(Cube)
+        {
+            const FVector Skin=FVector(.05)/World.GetScale3D().GetAbs();
+            if(!MeshBoundsOverlapBoxInterior(*Moving,Pose.ToMatrixWithScale()*World.ToInverseMatrixWithScale(),
+                FBox(Bounds.Min+Skin,Bounds.Max-Skin)))return false;
+        }
+        return MeshesIntersect(*Moving,0,*Tree,0,World.ToMatrixWithScale()*Pose.ToInverseMatrixWithScale(),ContactPoint)
+            ||Inside(*Tree,World.InverseTransformPosition(BoxPose.GetLocation()))
+            ||Inside(*Moving,Pose.InverseTransformPosition(World.TransformPosition(Bounds.GetCenter())));
+    }
+    const FMatrix ToMesh=BoxPose.ToMatrixWithScale()*World.ToInverseMatrixWithScale();
+    return HitsTree(*Tree,0,FBox(-Extent,Extent).TransformBy(ToMesh),World.ToMatrixWithScale()*BoxPose.ToInverseMatrixWithScale(),Extent)
+        ||Inside(*Tree,ToMesh.GetOrigin());
+}
+
 bool Visible(const UStaticMeshComponent* C)
 {
     return IsValid(C)&&C->IsRegistered()&&C->GetStaticMesh()&&C->IsVisible()&&!C->bHiddenInGame
         &&C->GetOwner()&&!C->GetOwner()->IsHidden()&&!C->ComponentHasTag(TEXT("MotionIgnore"));
 }
 bool InPart(const USceneComponent* C,const USceneComponent* Root){return Root&&(C==Root||C->IsAttachedTo(Root));}
+
+using FLinkCheck=TFunction<bool(const TArray<FTransform>&,FString&)>;
+TSharedPtr<const FLinkCheck,ESPMode::ThreadSafe> CookedLinkCheck(const ARobotArm& Arm)
+{
+    check(IsInGameThread());
+    if(!Arm.ChaosPhysics || !Arm.ChaosPhysics->Ready())return {};
+    const auto& Links=Arm.ChaosPhysics->Links;
+    using FCheck=TSharedPtr<const FLinkCheck,ESPMode::ThreadSafe>;
+    static TMap<TWeakObjectPtr<AFactoryPhysicsBody>,FCheck> Cache;
+    if(const auto* Found=Cache.Find(Links[0].Get()))return *Found;
+    for(auto It=Cache.CreateIterator();It;++It)if(!It.Key().IsValid())It.RemoveCurrent();
+    struct FPair {int32 A,B;FTransform First,Second;FFactorySeatClearance::FPairQuery Overlap;};
+    TArray<FPair> Pairs;
+    for(int32 A=0;A<Links.Num();++A)for(int32 B=A+2;B<Links.Num();++B)
+    {
+        if(Arm.ChaosPhysics->IsCalibratedPair(A,B))continue;
+        auto Query=FFactorySeatClearance::FreezeHullPair(Links[A]->Body->GetBodySetup(),Links[B]->Body->GetBodySetup());
+        if(Query)Pairs.Add({A,B,Links[A]->ShapeInVisual,Links[B]->ShapeInVisual,MoveTemp(Query)});
+    }
+    auto Test=[Pairs=MoveTemp(Pairs)](const TArray<FTransform>& Frames,FString& Why)
+    {
+        for(const auto& Pair:Pairs)
+        {
+            const auto Relative=(Pair.Second*Frames[Pair.B]).GetRelativeTransform(Pair.First*Frames[Pair.A]);
+            if(Pair.Overlap(Relative,.5))
+            {Why=FString::Printf(TEXT("물리 링크 간섭 · 링크 %d / %d (5 mm 여유)"),Pair.A+1,Pair.B+1);return false;}
+        }
+        return true;
+    };
+    return Cache.Add(Links[0].Get(),MakeShared<FLinkCheck,ESPMode::ThreadSafe>(MoveTemp(Test)));
+}
 }
 
 void FRobotMotionScene::Capture(ARobotArm& Arm,USceneComponent* Part,bool Held,const FTransform* TCPInPart,const FTransform* InstalledPart)
@@ -319,6 +373,9 @@ void FRobotMotionScene::Capture(ARobotArm& Arm,USceneComponent* Part,bool Held,c
         TInlineComponentArray<UStaticMeshComponent*> Components(*It);
         for(auto* C:Components)if(Visible(C))
         {
+            // The empty gripper starts beside the dropped wheel. Ignore only
+            // that part while planning its outward escape; keep all other checks.
+            if(Part&&Arm.RecoveryEscapeContact.Get()==Part&&InPart(C,Part))continue;
             if(Held&&InPart(C,Part))
             {
                 const FTransform Local=TCPInPart?C->GetComponentTransform().GetRelativeTransform(Part->GetComponentTransform())*TCPInPart->Inverse():
@@ -383,6 +440,113 @@ bool FRobotMotionScene::PrepareGeometry(bool Wait) const
     for(const auto& O:Obstacles)if(auto* C=O.Component.Get())if(Visible(C))Done=Prepare(C->GetStaticMesh())&&Done;
     return Done;
 }
+void FRobotMotionScene::FreezeForPlanning(const ARobotArm& Arm)
+{
+    check(IsInGameThread() && IsGeometryReady());
+    struct FShape {FBox Bounds;FTransform Pose;FRobotGeometryTree Mesh;int32 Joint;bool Payload,Tool;};
+    struct FSurface {FBox Local,Bounds;FTransform World;FRobotGeometryTree Mesh;FString Name;bool Contact,Cube;};
+    struct FVolume {FBox Bounds;FFactorySeatClearance::FBoxQuery Overlap;FString Name;};
+    TArray<FShape> Moving;TArray<FSurface> Fixed;TArray<FVolume> Volumes;
+    for(const auto& S:Shapes)
+        Moving.Add({S.Bounds,S.Local,S.Mesh.IsValid()?Geometry(S.Mesh.Get()):nullptr,S.Joint,S.bPayload,S.bTool});
+    for(const auto& O:Obstacles)if(const auto* C=O.Component.Get();Visible(C))
+    {
+        UStaticMesh* M=C->GetStaticMesh();
+        Fixed.Add({M->GetBoundingBox(),O.Bounds,O.World,Geometry(M),C->GetOwner()->GetName()+TEXT("/")+C->GetName(),
+            InPart(C,Contact.Get()),M->GetPathName()==TEXT("/Engine/BasicShapes/Cube.Cube")});
+    }
+    if(auto* Depth=DepthObstacle.Get())Volumes.Add({Depth->Bounds.GetBox(),{},Depth->GetName()});
+    if(bHasCollisionPrimitives)
+        for(TActorIterator<AActor> It(Arm.GetWorld());It;++It)
+        {
+            if(*It==&Arm || It->ActorHasTag(TEXT("FactoryPhysicsProxy")))continue;
+            TInlineComponentArray<UPrimitiveComponent*> Components(*It);
+            for(auto* C:Components)if(!Cast<UStaticMeshComponent>(C) && C->IsRegistered() && C->IsQueryCollisionEnabled()
+                && C->GetCollisionResponseToChannel(ECC_PhysicsBody)==ECR_Block && !C->ComponentHasTag(TEXT("MotionIgnore")))
+            {
+                const auto Type=C->GetCollisionObjectType();
+                if(Type!=ECC_WorldStatic && Type!=ECC_WorldDynamic && Type!=ECC_PhysicsBody && Type!=ECC_Pawn)continue;
+                const auto* Instance=C->GetBodyInstance();
+                if((!Instance || !Instance->IsValidBodyInstance()) &&
+                    !C->GetAllPhysicsObjects().ContainsByPredicate([](auto Obj){return Obj!=nullptr;}))continue;
+                if(InPart(C,Contact.Get()))continue;
+                Volumes.Add({C->Bounds.GetBox(),FFactorySeatClearance::FreezeBoxQuery(C->GetBodySetup(),C->GetComponentTransform()),C->GetName()});
+            }
+        }
+    FBox Survey(ForceInit);TArray<FShape> Probes;
+    FFactorySeatClearance::FBoxQuery SurveyOverlap;
+    if(SurveyedPickup.IsValid() && Arm.ChaosPhysics && Arm.ChaosPhysics->Ready())
+    {
+        auto* B=SurveyedPickup->Body.Get();
+        SurveyOverlap=FFactorySeatClearance::FreezeBoxQuery(B->GetBodySetup(),SurveyedBodyFrame);
+        Survey=B->Bounds.GetBox().TransformBy(B->GetComponentTransform().ToInverseMatrixWithScale()*SurveyedBodyFrame.ToMatrixWithScale());
+        for(int32 J=3;J<6;++J)
+        {
+            const auto* L=Arm.ChaosPhysics->Links[J].Get();
+            const auto E=L->Body->GetScaledBoxExtent()+FVector(1.5);
+            Probes.Add({FBox(-E,E),L->ShapeInVisual,nullptr,J,false,false});
+        }
+    }
+    auto Query=[Moving=MoveTemp(Moving),Fixed=MoveTemp(Fixed),Volumes=MoveTemp(Volumes),Probes=MoveTemp(Probes),Survey,SurveyOverlap=MoveTemp(SurveyOverlap),
+        Joints=Arm.GetDefinitions(),TCPInJoint=Arm.ToolInLastJointCm,Base=Arm.GetActorTransform(),Pairs=SelfPairs,Held=bHeld,Hulls=CookedLinkCheck(Arm)]
+        (const TArray<double>& Q,bool Guard,bool AllowContact,FString& Why)->TOptional<bool>
+    {
+        FTransform TCP;TArray<FTransform> Frames;
+        if(!FRobotKinematics::ForwardKinematics(Joints,Q,TCPInJoint,TCP,&Frames))return false;
+        bool Live=false;
+        if(Hulls && !(*Hulls)(Frames,Why))return false;
+        if(Guard && Survey.IsValid)
+            for(const auto& P:Probes)
+            {
+                const auto At=P.Pose*Frames[P.Joint]*Base;
+                if(!P.Bounds.TransformBy(At).Intersect(Survey))continue;
+                if(!SurveyOverlap){Live=true;break;}
+                if(SurveyOverlap(At,P.Bounds.GetExtent())){Why=FString::Printf(TEXT("깊이 관측 · 링크 %d / 공급 부품"),P.Joint+1);return false;}
+            }
+        TArray<FTransform,TInlineAllocator<24>> Poses;TArray<FBox,TInlineAllocator<24>> Boxes;
+        for(const auto& S:Moving)
+        {
+            const auto P=S.Pose*((S.Payload||S.Tool)?TCP:Frames[S.Joint]);
+            Poses.Add(P);Boxes.Add(S.Bounds.TransformBy(P));
+            if(S.Mesh && S.Mesh->Nodes.IsEmpty()){Why=TEXT("경로 검사 메시 CPU LOD0 누락");return false;}
+        }
+        auto PairHits=[&](int32 A,int32 B)
+        {
+            if(!Boxes[A].Intersect(Boxes[B]))return false;
+            const auto& MA=Moving[A].Mesh;const auto& MB=Moving[B].Mesh;
+            const auto BA=Poses[B].ToMatrixWithScale()*Poses[A].ToInverseMatrixWithScale();
+            return !MA || !MB || MeshesIntersect(*MA,0,*MB,0,BA) || Inside(*MA,FVector(BA.TransformPosition(MB->Triangles[0].A))) ||
+                Inside(*MB,Poses[B].InverseTransformPosition(Poses[A].TransformPosition(MA->Triangles[0].A)));
+        };
+        for(const auto& P:Pairs)if(PairHits(P.X,P.Y))
+        {Why=FString::Printf(TEXT("로봇 자기 간섭 · 링크 %d / %d"),Moving[P.X].Joint+1,Moving[P.Y].Joint+1);return false;}
+        for(int32 I=0;I<Moving.Num();++I)
+        {
+            const auto& S=Moving[I];
+            if(Held && !S.Payload&&!S.Tool && S.Joint<4 && S.Mesh)
+                for(int32 J=0;J<Moving.Num();++J)if(Moving[J].Payload && PairHits(I,J))
+                {Why=FString::Printf(TEXT("운반 부품 / 링크 %d"),S.Joint+1);return false;}
+            const auto P=Poses[I]*Base;
+            const FVector Ext=S.Bounds.GetExtent()*P.GetScale3D().GetAbs();
+            const FTransform BoxPose(P.GetRotation(),P.TransformPosition(S.Bounds.GetCenter()));
+            const FBox Box=FBox(-Ext,Ext).TransformBy(BoxPose);
+            for(const auto& V:Volumes)if(Box.Intersect(V.Bounds))
+            {
+                if(!V.Overlap){Live=true;continue;}
+                if(V.Overlap(BoxPose,Ext)){Why=TEXT("지형/충돌 볼륨 간섭 · ")+V.Name;return false;}
+            }
+            for(const auto& O:Fixed)
+            {
+                if(!Box.Intersect(O.Bounds)||(!Guard&&AllowContact&&O.Contact&&!S.Payload&&S.Joint>=4))continue;
+                if(O.Mesh->Nodes.IsEmpty() || ObstacleMeshHit(S.Mesh,P,BoxPose,Ext,O.Mesh,O.World,O.Local,O.Cube))
+                {Why=FString::Printf(TEXT("경로 간섭 · %s / 링크 %d"),*O.Name,S.Joint+1);return false;}
+            }
+        }
+        return Live?TOptional<bool>():TOptional<bool>(true);
+    };
+    PlanningGeometry=MakeShared<FFrozenCheck,ESPMode::ThreadSafe>(MoveTemp(Query));
+}
+
 bool FRobotMotionScene::RefreshTransforms()
 {
     bool Changed=false;
@@ -402,6 +566,7 @@ bool FRobotMotionScene::Clear(const ARobotArm& Arm,const TArray<double>& Q,FStri
     ON_SCOPE_EXIT{static int SlowLogged=0;const double Ms=1000*(FPlatformTime::Seconds()-Started);if(Ms>8&&SlowLogged++<25)UE_LOG(LogTemp,Display,TEXT("MOTION_QUERY_SLOW %s %.2fms %s"),*Arm.GetName(),Ms,*Reason);};
     FTransform TCP;TArray<FTransform> Frames;
     if(!FRobotKinematics::ForwardKinematics(Arm.GetDefinitions(),Q,Arm.ToolInLastJointCm,TCP,&Frames))return false;
+    if(const auto Hulls=CookedLinkCheck(Arm);Hulls && !(*Hulls)(Frames,Reason))return false;
     if(bGuardApproach && SurveyedPickup.IsValid() && Arm.ChaosPhysics && Arm.ChaosPhysics->Ready())
     {
         auto* Part=SurveyedPickup.Get();
@@ -476,8 +641,6 @@ bool FRobotMotionScene::Clear(const ARobotArm& Arm,const TArray<double>& Q,FStri
             if(!bGuardApproach&&!S.bPayload&&S.Joint>=4&&InPart(C,Contact.Get()))continue;
             const auto& World=O.World;
             const auto Bounds=C->GetStaticMesh()->GetBoundingBox();
-            const FMatrix ToMesh=BoxPose.ToMatrixWithScale()*World.ToInverseMatrixWithScale();
-            const FBox Query=FBox(-Extent,Extent).TransformBy(ToMesh);
             const auto Tree=Geometry(C->GetStaticMesh());
             const auto Moving=S.Mesh.IsValid()?Geometry(S.Mesh.Get()):FRobotGeometryTree();
             if(!FApp::CanEverRender()){Tree->Work.Wait();if(Moving)Moving->Work.Wait();}
@@ -488,23 +651,9 @@ bool FRobotMotionScene::Clear(const ARobotArm& Arm,const TArray<double>& Q,FStri
                 Reason=TEXT("경로 검사 메시의 CPU LOD0을 읽을 수 없음 · ")+Path;
                 return false;
             }
-            bool Hit=false;FVector ContactPoint=FVector::ZeroVector;
-            if(Moving)
-            {
-                if(C->GetStaticMesh()->GetPathName()==TEXT("/Engine/BasicShapes/Cube.Cube"))
-                {
-                    const FVector Skin=FVector(.05)/World.GetScale3D().GetAbs();
-                    const FBox Interior(Bounds.Min+Skin,Bounds.Max-Skin);
-                    if(!MeshBoundsOverlapBoxInterior(*Moving,Pose.ToMatrixWithScale()*World.ToInverseMatrixWithScale(),Interior))continue;
-                }
-                // One precise BVH traversal, rather than first traversing the
-                // same mesh against the moving AABB and then doing it again.
-                Hit=MeshesIntersect(*Moving,0,*Tree,0,World.ToMatrixWithScale()*Pose.ToInverseMatrixWithScale(),&ContactPoint)
-                    ||Inside(*Tree,World.InverseTransformPosition(BoxPose.GetLocation()))
-                    ||Inside(*Moving,Pose.InverseTransformPosition(World.TransformPosition(Bounds.GetCenter())));
-            }
-            else Hit=HitsTree(*Tree,0,Query,World.ToMatrixWithScale()*BoxPose.ToInverseMatrixWithScale(),Extent)
-                ||Inside(*Tree,ToMesh.GetOrigin());
+            FVector ContactPoint=FVector::ZeroVector;
+            const bool Hit=ObstacleMeshHit(Moving,Pose,BoxPose,Extent,Tree,World,Bounds,
+                C->GetStaticMesh()->GetPathName()==TEXT("/Engine/BasicShapes/Cube.Cube"),&ContactPoint);
             if(Hit){UE_LOG(LogTemp,Verbose,TEXT("MOTION_CONTACT %s %s approx=%s tcp=%s"),*Arm.GetName(),*C->GetName(),*Pose.TransformPosition(ContactPoint).ToString(),*(TCP*Arm.GetActorTransform()).GetLocation().ToString());Reason=FString::Printf(TEXT("경로 간섭: %s / %s / %s (%s) · 검사 위치 %s · 링크 범위 %s / 구조물 %s"),*C->GetOwner()->GetName(),*C->GetName(),*C->GetStaticMesh()->GetName(),S.bPayload?TEXT("운반 부품"):*FString::Printf(TEXT("링크 %d"),S.Joint+1),*BoxPose.GetLocation().ToCompactString(),*BoxBounds.ToString(),*O.Bounds.ToString());return false;}
         }
         // Landscape, blocking volumes and other primitive collision (static

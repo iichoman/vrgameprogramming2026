@@ -30,35 +30,42 @@ void UFactoryChaosSimulation::AddWheelCaseJig(const FVector& Supply,const FVecto
 
 bool UFactoryChaosSimulation::PlanWheel(FFactoryChaosJob& J,FFactoryChaosPart& P,const FTransform& Hub,const FVector& Out)
 {
-    J.PlanStartWall=FPlatformTime::Seconds();J.PlanRequestedUtc=FDateTime::UtcNow();
     if(!P.Rigid->Visual.IsValid()){Fault(TEXT("실제 휠 메시 연결 소실"),&J);return false;}
     auto& In=J.PathInput;auto& Arm=*J.Robot.Get();
-    In.Pickup=P.Vision.Pickup.ObjectWorld;In.Mount=Hub;In.Outward=Out.GetSafeNormal();
-    In.PartCentre=P.Rigid->ShapeInVisual.GetLocation();In.RadiusM=P.WheelRadiusM;In.MassKg=P.Rigid->MassKg;
-    In.Gravity=FMath::Abs(GetWorld()->GetGravityZ())*.01;
-    In.CapacityN=P.Settings.GripN*P.Settings.Friction*(MechanicalGripCapacityN/1500.);
-    In.MomentArmM=.15; // same force-to-torque limit as the physical jaw constraint
-    const double Pad=100.*Arm.WheelJaw.PadRadiusM;
-    In.Insertion=100.*P.WheelWidthM+2.*Pad;In.Withdrawal=In.Insertion+2.*Pad;
-    In.Lift=100.*In.RadiusM;In.Entry=In.Insertion+In.Lift;
-    In.PickupClearance=In.Insertion;
-    In.TravelRate=P.Settings.Travel;In.ReturnRate=P.Settings.Return;In.ApproachRate=P.Settings.Approach;
-    if(!SingleWheelCase.IsEmpty())FParse::Value(FCommandLine::Get(),TEXT("FactoryWheelCandidateRank="),In.CandidateRank);
-    const FVector WheelAxis=Hub.InverseTransformVectorNoScale(In.Outward);
-    for(double Roll:{0.,-15.,15.})
+    if(!J.PendingAssembly)
     {
-        auto Grip=P.TCPInPart;const FQuat Rotation(WheelAxis,FMath::DegreesToRadians(Roll));
-        Grip.SetLocation(In.PartCentre+Rotation.RotateVector(Grip.GetLocation()-In.PartCentre));
-        Grip.SetRotation((Rotation*Grip.GetRotation()).GetNormalized());
-        In.Grasps.Add(Grip);
+        J.PlanStartWall=FPlatformTime::Seconds();J.PlanRequestedUtc=FDateTime::UtcNow();
+        In.Pickup=P.Vision.Pickup.ObjectWorld;In.Mount=Hub;In.Outward=Out.GetSafeNormal();
+        In.PartCentre=P.Rigid->ShapeInVisual.GetLocation();In.RadiusM=P.WheelRadiusM;In.MassKg=P.Rigid->MassKg;
+        In.Gravity=FMath::Abs(GetWorld()->GetGravityZ())*.01;
+        In.CapacityN=P.Settings.GripN*P.Settings.Friction*(MechanicalGripCapacityN/1500.);
+        In.MomentArmM=.15; // same force-to-torque limit as the physical jaw constraint
+        const double Pad=100.*Arm.WheelJaw.PadRadiusM;
+        In.Insertion=100.*P.WheelWidthM+2.*Pad;In.Withdrawal=In.Insertion+2.*Pad;
+        In.Lift=100.*In.RadiusM;In.Entry=In.Insertion+In.Lift;
+        In.PickupClearance=In.Insertion;
+        In.TravelRate=P.Settings.Travel;In.ReturnRate=P.Settings.Return;In.ApproachRate=P.Settings.Approach;
+        if(!SingleWheelCase.IsEmpty())FParse::Value(FCommandLine::Get(),TEXT("FactoryWheelCandidateRank="),In.CandidateRank);
+        const FVector WheelAxis=Hub.InverseTransformVectorNoScale(In.Outward);
+        for(double Roll:{0.,-15.,15.})
+        {
+            auto Grip=P.TCPInPart;const FQuat Rotation(WheelAxis,FMath::DegreesToRadians(Roll));
+            Grip.SetLocation(In.PartCentre+Rotation.RotateVector(Grip.GetLocation()-In.PartCentre));
+            Grip.SetRotation((Rotation*Grip.GetRotation()).GetNormalized());
+            In.Grasps.Add(Grip);
+        }
+        const FString Directory=SingleWheelCase.IsEmpty()?FPaths::ProjectSavedDir()/TEXT("FactoryAssemblyRoutes"):
+            FPaths::ProjectSavedDir()/TEXT("FactoryWheelCases")/ProductId.ToString(EGuidFormats::Digits);
+        J.PathCache=FPaths::ConvertRelativePathToFull(Directory/(J.Task.Id+TEXT(".assemblyroute")));
+        UE_LOG(LogTemp,Display,TEXT("ASSEMBLY_PLAN planner=reverse_assembly task=%s pickup=%s hub=%s cache=%s"),
+            *J.Task.Id,*In.Pickup.ToString(),*Hub.ToString(),*J.PathCache);
+        J.PendingAssembly=FactoryAssemblyPathPlanner::Begin(Arm,*P.Rigid->Visual.Get(),In,J.PathCache);
     }
-    const FString Directory=SingleWheelCase.IsEmpty()?FPaths::ProjectSavedDir()/TEXT("FactoryAssemblyRoutes"):
-        FPaths::ProjectSavedDir()/TEXT("FactoryWheelCases")/ProductId.ToString(EGuidFormats::Digits);
-    J.PathCache=FPaths::ConvertRelativePathToFull(Directory/(J.Task.Id+TEXT(".assemblyroute")));
     auto Path=MakeShared<FAssemblyPath>();FString Why;
-    UE_LOG(LogTemp,Display,TEXT("ASSEMBLY_PLAN planner=reverse_assembly task=%s pickup=%s hub=%s cache=%s"),
-        *J.Task.Id,*In.Pickup.ToString(),*Hub.ToString(),*J.PathCache);
-    const bool OK=FactoryAssemblyPathPlanner::Plan(Arm,*P.Rigid->Visual.Get(),In,J.PathCache,*Path,Why);
+    const auto State=J.PendingAssembly->Advance(*Path,Why);
+    if(State==FactoryAssemblyPathPlanner::EProgress::Pending)return false;
+    J.PendingAssembly.Reset();
+    const bool OK=State==FactoryAssemblyPathPlanner::EProgress::Ready;
     J.SearchWall=FPlatformTime::Seconds()-J.PlanStartWall;
     if(!OK){Fault(TEXT("휠 조립 경로 탐색 실패 · ")+Why,&J);return false;}
     if(!Path->ApproachBlocker.IsEmpty()){++P.TravelDetours;++Arm.WristCamera->Detours;Arm.WristCamera->AvoidanceState=Path->ApproachBlocker;}

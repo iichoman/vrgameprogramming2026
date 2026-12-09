@@ -5,6 +5,8 @@
     [switch]$SkipBuild,
     [switch]$BuildAlongsideEditor,
     [switch]$WheelsOnly,
+    [switch]$SafetyWorker,
+    [switch]$DoorLaser,
     [switch]$EditorPIE,
     [Alias('AutomaticPaths')][switch]$AutoWheelCycle,
     [ValidateSet('wheel_fl')][string]$WheelCase,
@@ -31,11 +33,14 @@
     [string]$ModuleCase,
     [string[]]$ModuleCases,
     [ValidatePattern('^[A-Za-z0-9_]{1,32}$')][string]$ReportTag,
-    [ValidateSet('None','ImpulseRecovery','BrokenGrip','ZeroGripSetting')][string]$Disturbance='None',
+    [ValidateSet('None','ImpulseRecovery','BrokenGrip','ZeroGripSetting','WeakGripRecovery')][string]$Disturbance='None',
     [string]$EngineRoot='C:\Program Files\Epic Games\UE_5.8',
     [ValidateSet('factory_p1','factory_p2')][string]$Map='factory_p1'
 )
 $ErrorActionPreference='Stop'
+if($SafetyWorker -and ($Mode -ne 'Cycle' -or $TwoProducts -or $WheelCase -or $EditorPIE -or $Disturbance -ne 'None' -or $PSBoundParameters.ContainsKey('WheelSpeed'))){throw 'SafetyWorker runs a single production cycle or its wheel station.'}
+if($DoorLaser -and ($Mode -ne 'Doors' -or $ReportTag -or $BakeRoutes)){throw 'DoorLaser requires Doors mode and writes its own scan report.'}
+if($Disturbance -eq 'WeakGripRecovery' -and (!$WheelsOnly -or $AutoWheelCycle)){throw 'WeakGripRecovery runs the wheel station using its preset routes.'}
 if($EditorPIE -and ($Mode -ne 'Cycle' -or !$WheelsOnly -or $ShowGame -or $Disturbance -ne 'None')){throw 'EditorPIE requires a wheel station Cycle test with no injected disturbance.'}
 if(!$WheelCase -and ($PSBoundParameters.ContainsKey('WheelPathMode') -or $StockWheelSupply -or $SwitchWheelModeAfterGrip)){
     throw 'WheelPathMode, StockWheelSupply and SwitchWheelModeAfterGrip require -WheelCase.'
@@ -118,6 +123,9 @@ $tagSuffix=if($ReportTag){'_'+$ReportTag}else{''}
 $wheelSuffix=if($WheelCase){'_'+$WheelCase+$(if($WheelPathMode -eq 'Preset'){'_Preset'})+$(if($StockWheelSupply){'_Stock'})}elseif($WheelsOnly){if($EditorPIE){'_WheelsPIE'}else{'_Wheels'}}else{''}
 $mapSuffix=if($Map -eq 'factory_p2' -and $TwoProducts){'_P2Pipeline'}elseif($Map -eq 'factory_p2' -and $Mode -ne 'Cabin'){'_P2'}else{''}
 $logName='FactoryChaos'+$Mode+$mapSuffix+$(if($ModuleCases){'_batch'}else{$wheelSuffix})+$comparisonSuffix+$tagSuffix+'.log'
+if($SafetyWorker){$logName=$logName.Replace('.log','_SafetyWorker.log')}
+if($DoorLaser){$logName=$logName.Replace('.log','_Laser.log')}
+if($Disturbance -eq 'WeakGripRecovery'){$logName=$logName.Replace('.log','_WeakGrip.log')}
 $arguments=@((Join-Path $project 'test1.uproject'),"/Game/DigitalTwin/Maps/$Map",'-game',('-'+$flags[$Mode]),"-FactoryChaosHz=$ControlHz",'-unattended','-nosplash','-nosound','-NoSourceControl',('-log='+$logName))
 $windowStyle='Hidden'
 if($WheelCase){
@@ -142,6 +150,11 @@ if($AutoWheelCycle){
 }
 if(($WheelsOnly -or $Disturbance -ne 'None') -and $Mode -ne 'Cycle'){throw 'WheelsOnly and Disturbance require -Mode Cycle.'}
 if($WheelsOnly){$arguments+='-FactoryChaosWheelsOnly'}
+if($DoorLaser){$arguments+='-FactoryDoorLaserTest';$reports.Doors='FactoryDoorLaserReport.json'}
+if($SafetyWorker){
+    $arguments+='-FactorySafetyWorkerCheck'
+    $reports.Cycle=if($WheelsOnly){'FactorySafetyWorkerWheels.json'}else{'FactorySafetyWorkerCycle.json'}
+}
 if($PlanSeatIngress){$arguments+='-FactoryPlanSeatIngress'}
 if($PSBoundParameters.ContainsKey('SeatFixtureRank')){$arguments+="-FactorySeatFixtureRank=$SeatFixtureRank"}
 if($SeatRepeatStart){$arguments+='-FactorySeatRepeatStart'}
@@ -192,6 +205,7 @@ if($ReportTag){
 }
 if($Disturbance -eq 'ImpulseRecovery'){$arguments+='-FactoryChaosRecoveryTest'}
 if($Disturbance -eq 'BrokenGrip'){$arguments+='-FactoryChaosBreakGripTest'}
+if($Disturbance -eq 'WeakGripRecovery'){$arguments+='-FactoryWeakGripRecovery';$reports.Cycle='FactoryWeakGripReplacement.json'}
 if($Disturbance -eq 'ZeroGripSetting'){$arguments+='-FactoryNoGripTest';$reports.Cycle='FactoryZeroGripReport.json'}
 if($PSBoundParameters.ContainsKey('WheelSpeed')){
     if($Mode -ne 'Cycle' -or !$WheelsOnly -or $Disturbance -ne 'None'){throw 'WheelSpeed requires Cycle -WheelsOnly with no disturbance.'}

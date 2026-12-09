@@ -15,7 +15,9 @@
 
 namespace
 {
-const FVector Pivot(-20.5,0.,8.);
+// Centre of the lower upholstery seam in the scaled cushion frame. Both
+// split backrests and the cushion were exported in the same donor coordinates.
+const FVector Pivot(-18.8,0.,1.35);
 constexpr double BackMassKg=9., TransportDeg=24., OpenDeg=102.;
 // One physical upholstery size for all three donor meshes.
 constexpr double UpholsteryScale=.78;
@@ -43,7 +45,7 @@ UStaticMesh* Upholstery(const TCHAR* Name)
 {
     return LoadObject<UStaticMesh>(nullptr,*(FString(TEXT("/Game/DigitalTwin/Camry/ProcessModules/Meshes/RearSeat/SM_"))+Name+TEXT("_Seat")));
 }
-bool PlaceBacks(USceneComponent* Hinge)
+bool PlaceBacks(USceneComponent* Hinge,const FTransform& CushionPose)
 {
     // Both halves share the donor vehicle coordinates. Fit the spine axis in
     // XZ using the actual vertices; the thickness, bolsters and split stay intact.
@@ -67,9 +69,8 @@ bool PlaceBacks(USceneComponent* Hinge)
     const FQuat Flat(FVector::RightVector,.5*FMath::Atan2(2.*XZ,XX-ZZ));
     // Choose the principal direction pointing from the hinge to the headrest.
     const FQuat IntoFrame=Flat.RotateVector(FVector::UpVector).X<0. ? FQuat(FVector::RightVector,PI)*Flat : Flat;
-    FBox Bounds(ForceInit);
-    for(const FVector& P:Points)Bounds+=IntoFrame.RotateVector(P)*UpholsteryScale;
-    const FVector Offset(-Bounds.Min.X,-Bounds.GetCenter().Y,-Bounds.Min.Z);
+    const FVector SeamInDonor=CushionPose.InverseTransformPosition(Pivot);
+    const FVector Offset=-IntoFrame.RotateVector(SeamInDonor)*UpholsteryScale;
     for(auto* Mesh:Backs)Mesh->SetRelativeTransform(FTransform(IntoFrame,Offset,FVector(UpholsteryScale)));
     return true;
 }
@@ -146,11 +147,12 @@ bool AFactoryFoldingBench::PrepareFoldedStock()
         }
     }
     const auto Bounds=Cushion->GetBoundingBox();
+    const FTransform CushionPose(FQuat::Identity,FVector(0,0,-5.5+Bounds.GetExtent().Z*UpholsteryScale)-
+        Bounds.GetCenter()*UpholsteryScale,FVector(UpholsteryScale));
     for(USceneComponent* C:Base->GetAttachChildren())if(auto* Mesh=Cast<UStaticMeshComponent>(C);Mesh&&Mesh->GetStaticMesh()==Cushion)
-        Mesh->SetRelativeTransform(FTransform(FQuat::Identity,FVector(0,0,-5.5+Bounds.GetExtent().Z*UpholsteryScale)-
-            Bounds.GetCenter()*UpholsteryScale,FVector(UpholsteryScale)));
+        Mesh->SetRelativeTransform(CushionPose);
     BackVisual->SetRelativeTransform(TransportHinge());
-    return PlaceBacks(BackVisual);
+    return PlaceBacks(BackVisual,CushionPose);
 }
 void AFactoryFoldingBench::PostRegisterAllComponents()
 {

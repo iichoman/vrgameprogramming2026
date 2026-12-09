@@ -9,6 +9,10 @@
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/SphereComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
+#include "ProceduralMeshComponent.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Materials/MaterialInterface.h"
 #include "UObject/ConstructorHelpers.h"
 #include "Engine/World.h"
 #include "DrawDebugHelpers.h"
@@ -124,6 +128,21 @@ AWheelAssemblyCell::AWheelAssemblyCell()
 	FrontLeftHubProxy->SetCollisionResponseToAllChannels(ECR_Ignore);
 	FrontLeftHubProxy->SetCollisionResponseToChannel(ECC_Visibility,ECR_Block);
 	FrontLeftHubProxy->SetHiddenInGame(true);
+	LaserSheet = CreateDefaultSubobject<UProceduralMeshComponent>(TEXT("LaserScanSheet"));
+	LaserSheet->SetupAttachment(CellRoot);
+	LaserSheet->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	LaserSheet->SetCastShadow(false);
+	LaserSheet->bUseAsyncCooking=false;
+	LaserContour = CreateDefaultSubobject<UProceduralMeshComponent>(TEXT("LaserSurfaceContour"));
+	LaserContour->SetupAttachment(CellRoot);
+	LaserContour->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	LaserContour->SetCastShadow(false);
+	LaserPointCloud = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("LaserScanSamples"));
+	LaserPointCloud->SetupAttachment(CellRoot);
+	LaserPointCloud->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	LaserPointCloud->SetCastShadow(false);
+	static ConstructorHelpers::FObjectFinder<UStaticMesh> ScanPointSphere(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+	if(ScanPointSphere.Succeeded())LaserPointCloud->SetStaticMesh(ScanPointSphere.Object);
 	DroppedWheelCollision = CreateDefaultSubobject<USphereComponent>(TEXT("DroppedWheelCollision"));
 	DroppedWheelCollision->SetupAttachment(CellRoot);
 	DroppedWheelCollision->SetMobility(EComponentMobility::Movable);
@@ -365,6 +384,212 @@ bool AWheelAssemblyCell::ScanFrontLeftHub(bool bScanWheel)
 	OpenIncident(TEXT("laser_scan_failed"),0,Lanes[0].Stage,TEXT("레이저 측정 시도"),TEXT("회"),
 		MaxAttempts,MaxAttempts,TEXT("측정 무효 · 작업 차단: ")+Reading.FailureReason);
 	return false;
+}
+
+void AWheelAssemblyCell::ClearLaserVisualization()
+{
+    if(LaserSheet)LaserSheet->ClearAllMeshSections();
+    if(LaserContour)LaserContour->ClearAllMeshSections();
+    if(LaserPointCloud)LaserPointCloud->ClearInstances();
+}
+
+void AWheelAssemblyCell::UpdateLaserVisualization()
+{
+    if(!GetWorld()||!GetWorld()->IsGameWorld()||!IsValid(Assembly)||!Assembly->GetBodyFrame()
+        ||!IsValid(FrontLeftHubProxy)||!IsValid(LaserSheet)||!IsValid(LaserContour)||!IsValid(LaserPointCloud))return;
+
+    if(!LaserCoreMaterial)
+    {
+        // Runtime engine material: no editor-generated material graph or project asset required.
+        UMaterialInterface* Core=LoadObject<UMaterialInterface>(nullptr,TEXT("/Engine/VREditor/LaserPointer/M_LaserPointer-Core.M_LaserPointer-Core"));
+        UMaterialInterface* Sheet=LoadObject<UMaterialInterface>(nullptr,TEXT("/Engine/VREditor/LaserPointer/M_LaserPointer-Outer.M_LaserPointer-Outer"));
+        if(!Core)Core=LoadObject<UMaterialInterface>(nullptr,TEXT("/Engine/EngineMaterials/EmissiveMeshMaterial.EmissiveMeshMaterial"));
+        if(!Core)Core=LoadObject<UMaterialInterface>(nullptr,TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+        if(!Sheet)Sheet=Core;
+        if(Core)
+        {
+            LaserCoreMaterial=UMaterialInstanceDynamic::Create(Core,this);
+            LaserCoreMaterial->SetVectorParameterValue(TEXT("UserColor"),FLinearColor(1.f,.9f,.78f,1.f));
+            LaserCoreMaterial->SetScalarParameterValue(TEXT("Glow"),2.f);
+            LaserCoreMaterial->SetVectorParameterValue(TEXT("Color"),FLinearColor(12.f,10.f,9.f));
+            LaserCoreMaterial->SetVectorParameterValue(TEXT("Tint"),FLinearColor(1.f,.92f,.84f));
+            LaserContour->SetMaterial(0,LaserCoreMaterial);
+            LaserPointCloud->SetMaterial(0,LaserCoreMaterial);
+        }
+        if(Sheet)
+        {
+            LaserSheetMaterial=UMaterialInstanceDynamic::Create(Sheet,this);
+            LaserSheetMaterial->SetVectorParameterValue(TEXT("UserColor"),FLinearColor(1.f,.012f,.006f,.2f));
+            LaserSheetMaterial->SetScalarParameterValue(TEXT("Glow"),.5f);
+            LaserSheet->SetMaterial(0,LaserSheetMaterial);
+			LaserTrailMaterial=UMaterialInstanceDynamic::Create(Sheet,this);
+			LaserTrailMaterial->SetVectorParameterValue(TEXT("UserColor"),FLinearColor(1.f,.012f,.006f,.045f));
+			LaserTrailMaterial->SetScalarParameterValue(TEXT("Glow"),.15f);
+			LaserSheet->SetMaterial(1,LaserTrailMaterial);
+        }
+    }
+
+    const bool bFinal=Lanes[0].Stage==EWheelStage::ScanFinal;
+    const FQuat Body=Assembly->GetBodyFrame()->GetComponentQuat();
+    const FVector Right=Body.RotateVector(FVector(1,0,0));
+    const FVector Up=Body.RotateVector(FVector(0,0,1));
+    const FVector Forward=Body.RotateVector(FVector(0,-1,0));
+    const FWheelHubScanReading& Reading=bFinal?FrontLeftFinalWheelScan:FrontLeftHubScan;
+    FVector Origin=Reading.ScanOriginWorld;
+    if(FVector::Dist(Origin,ScanNominalCenter)<25)Origin=ScanNominalCenter+Forward*60;
+
+    // The team vehicle meshes are normally NoCollision. Enable query tracing only
+    // for the scan call and restore every component and actor immediately afterward.
+    AActor* TargetActor=Assembly.Get();
+    if(bFinal)
+        for(TActorIterator<AVehicleProcessModule> It(GetWorld());It;++It)
+            if(It->VehicleFrame==Assembly&&It->ModuleId==TEXT("Wheel_FL")){TargetActor=*It;break;}
+    TArray<UStaticMeshComponent*> TargetMeshes;
+    TargetActor->GetComponents(TargetMeshes);
+    struct FCollisionRestore { UStaticMeshComponent* Mesh; ECollisionEnabled::Type Mode; ECollisionResponse Response; };
+    TArray<FCollisionRestore> Restore;
+    const bool bActorCollision=TargetActor->GetActorEnableCollision();
+    TargetActor->SetActorEnableCollision(true);
+    for(UStaticMeshComponent* Mesh:TargetMeshes)
+    {
+        if(!IsValid(Mesh)||!Mesh->GetStaticMesh()||!Mesh->IsVisible()
+            ||FVector::Dist(Mesh->Bounds.Origin,ScanNominalCenter)>350)continue;
+        Restore.Add({Mesh,Mesh->GetCollisionEnabled(),Mesh->GetCollisionResponseToChannel(ECC_Visibility)});
+        Mesh->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+        Mesh->SetCollisionResponseToChannel(ECC_Visibility,ECR_Block);
+    }
+
+    TArray<FVector> Surface;
+    Surface.Reserve(41);
+    const double Progress=FMath::Clamp((ScanRayIndex+ScanRayElapsed/.4)/5.,0.,1.);
+    const double X=-26.+52.*Progress;
+    for(int32 I=0;I<41;++I)
+    {
+        const double Z=-30.+60.*I/40.;
+        const FVector Aim=ScanNominalCenter+Right*X+Up*Z;
+        const FVector Direction=(Aim-Origin).GetSafeNormal();
+        const FVector End=Aim+Direction*65;
+        FHitResult Hit;
+        FCollisionQueryParams Params(SCENE_QUERY_STAT(WheelLaserVisual),false);
+        Params.AddIgnoredActor(this);
+        if(IsValid(RobotForWheel(0)))Params.AddIgnoredActor(RobotForWheel(0));
+        const bool bMeshHit=GetWorld()->LineTraceSingleByChannel(Hit,Origin,End,ECC_Visibility,Params)
+            &&Hit.GetActor()==TargetActor;
+        if(bMeshHit)Surface.Add(Hit.ImpactPoint+Hit.ImpactNormal*.25);
+        else
+        {
+            // The invisible proxy supplies center hits; outside it, use the
+            // nominal scan plane as a visual guide, never as an inspection result.
+            FHitResult ProxyHit;
+            Surface.Add(FrontLeftHubProxy->LineTraceComponent(ProxyHit,Origin,End,
+                FCollisionQueryParams(SCENE_QUERY_STAT(WheelLaserVisualFallback),false))
+                ?ProxyHit.ImpactPoint: Aim);
+        }
+    }
+    for(const FCollisionRestore& Old:Restore)
+    {
+        Old.Mesh->SetCollisionResponseToChannel(ECC_Visibility,Old.Response);
+        Old.Mesh->SetCollisionEnabled(Old.Mode);
+    }
+    TargetActor->SetActorEnableCollision(bActorCollision);
+
+    const FTransform Root=CellRoot->GetComponentTransform();
+    auto Local=[&](const FVector& P){return Root.InverseTransformPosition(P);};
+    TArray<FVector> SheetVertices,ContourVertices;
+    TArray<int32> SheetTriangles,ContourTriangles;
+    SheetVertices.Add(Local(Origin));
+    for(int32 I=0;I<Surface.Num();++I)
+    {
+        SheetVertices.Add(Local(Surface[I]));
+        const FVector Facing=(Origin-Surface[I]).GetSafeNormal();
+        ContourVertices.Add(Local(Surface[I]-Facing*.7));
+        ContourVertices.Add(Local(Surface[I]+Facing*.7));
+        if(I==0)continue;
+        SheetTriangles.Append({0,I,I+1});
+        const int32 A=(I-1)*2,B=I*2;
+        ContourTriangles.Append({A,A+1,B,B,A+1,B+1});
+    }
+    LaserSheet->ClearAllMeshSections();LaserContour->ClearAllMeshSections();
+    LaserPointCloud->ClearInstances();
+    if(Surface.IsValidIndex(Surface.Num()/2))
+        LaserPointCloud->AddInstance(FTransform(FQuat::Identity,Local(Surface[Surface.Num()/2]),FVector(.026)));
+    const TArray<FVector> Normals;
+    const TArray<FVector2D> UVs;
+    const TArray<FLinearColor> Colors;
+    const TArray<FProcMeshTangent> Tangents;
+    LaserSheet->CreateMeshSection_LinearColor(0,SheetVertices,SheetTriangles,Normals,UVs,Colors,Tangents,false);
+    // A short, soft afterimage follows the continuously moving light sheet.
+    TArray<FVector> TrailVertices=SheetVertices;
+    for(int32 I=1;I<TrailVertices.Num();++I)TrailVertices[I]-=Root.InverseTransformVectorNoScale(Right*3.5);
+    LaserSheet->CreateMeshSection_LinearColor(1,TrailVertices,SheetTriangles,Normals,UVs,Colors,Tangents,false);
+    LaserContour->CreateMeshSection_LinearColor(0,ContourVertices,ContourTriangles,Normals,UVs,Colors,Tangents,false);
+}
+
+void AWheelAssemblyCell::StartProgressiveScan(EWheelStage Stage)
+{
+    ScanRayIndex=0;ScanRayElapsed=0;LaserVisualElapsed=0;ScanCenterSamples.Reset();
+    ClearLaserVisualization();
+    const bool bFinal=Stage==EWheelStage::ScanFinal;
+    FWheelHubScanReading& Reading=bFinal?FrontLeftFinalWheelScan:FrontLeftHubScan;
+    Reading=FWheelHubScanReading();
+    Reading.TargetPort=bFinal?TEXT("wheel_fl_seated"):TEXT("hub_fl");
+    ScanNominalCenter=bFinal?FrontLeftPreMountScan.MeasuredWorld.GetLocation():
+        (FTransform(FQuat::Identity,MountCentersCm.Num()==4?MountCentersCm[0]:FVector(FrontXcm,-HubHalfTrackCm,HubHeightCm))*DockBodyWorld).GetLocation();
+    Reading.ScanOriginWorld=bFinal?ScanNominalCenter+BodyAtStart.TransformVectorNoScale(FVector(0,-60,0)):
+        RobotForWheel(0)->GetTCPWorld().GetLocation();
+    FrontLeftHubProxy->SetSphereRadius(8.0);
+    FrontLeftHubProxy->SetWorldLocation(bFinal?GetWheelWorld(0).GetLocation():GetMountWorld(0).GetLocation());
+    SetStage(0,Stage,TEXT("레이저가 표면을 순차 측정 중"));
+    UpdateLaserVisualization();
+}
+
+void AWheelAssemblyCell::AdvanceProgressiveScan(double Dt)
+{
+    const EWheelStage Stage=Lanes[0].Stage;
+    const bool bFinal=Stage==EWheelStage::ScanFinal;
+    FWheelHubScanReading& Reading=bFinal?FrontLeftFinalWheelScan:FrontLeftHubScan;
+    ScanRayElapsed+=Dt;
+    if(ScanRayElapsed<.4)return;
+    ScanRayElapsed=0;
+    const FVector2D Offsets[]={{-3,0},{-1.5,0},{0,0},{1.5,0},{3,0}};
+    const FVector2D Offset=Offsets[ScanRayIndex];
+    const FVector Origin=Reading.ScanOriginWorld;
+    const FVector Direction=(ScanNominalCenter+FVector(Offset.X,0,Offset.Y)-Origin).GetSafeNormal();
+    const FVector End=Origin+Direction*1500;
+    FHitResult Hit;
+    const bool bHit=!bBlockFrontLeftLaser&&FrontLeftHubProxy->LineTraceComponent(Hit,Origin,End,
+        FCollisionQueryParams(SCENE_QUERY_STAT(HubLaserScan),false));
+    const FVector Point=bHit?Hit.ImpactPoint+Direction*(ScanRayIndex==2?LaserOutlierMm/10:0):End;
+    Reading.RayEndsWorld.Add(Point);
+    if(bHit)
+    {
+        Reading.HitPointsWorld.Add(Point);
+        ScanCenterSamples.Add(Point-Hit.ImpactNormal*8.0);
+    }
+    Reading.HitCount=Reading.HitPointsWorld.Num();
+    ++ScanRayIndex;
+    if(ScanRayIndex<5)UpdateLaserVisualization();
+    if(ScanRayIndex<5)return;
+    ClearLaserVisualization();
+    Reading.MeasuredAt=SimulationTimeSeconds;
+    Reading.Attempts=1;
+    Reading.Confidence=double(Reading.HitCount)/5;
+    if(Reading.HitCount<3){Reading.FailureReason=TEXT("광선 명중 3개 미만");Fail(TEXT("레이저 스캔 실패 · ")+Reading.FailureReason);return;}
+    FVector Estimated=FVector::ZeroVector;
+    for(const FVector& Sample:ScanCenterSamples)Estimated+=Sample;
+    Estimated/=Reading.HitCount;
+    double Error=0;
+    for(const FVector& Sample:ScanCenterSamples)Error+=FVector::DistSquared(Sample,Estimated);
+    Reading.ResidualMm=10*FMath::Sqrt(Error/Reading.HitCount);
+    if(Reading.ResidualMm>1){Reading.FailureReason=TEXT("측정 중심 잔차 1mm 초과");Fail(TEXT("레이저 스캔 실패 · ")+Reading.FailureReason);return;}
+    Reading.MeasuredWorld=FTransform(BodyAtStart.GetRotation(),Estimated);
+    Reading.bValid=true;
+    if(Stage==EWheelStage::ScanDock)
+    {FrontLeftDockScan=Reading;bDockScanReady=true;BeginWheel(0);}
+    else if(Stage==EWheelStage::ScanPreMount)
+    {bPreMountScanReady=true;SetStage(0,EWheelStage::Transfer,TEXT("허브 스캔 완료"));}
+    else
+    {bFinalScanReady=true;SetStage(0,EWheelStage::Release,TEXT("장착 후 스캔 완료"));}
 }
 
 bool AWheelAssemblyCell::ScanFrontLeftHubOnce(bool bScanWheel)
@@ -636,6 +861,7 @@ bool AWheelAssemblyCell::ResetCycle()
 	for(int32 Side=0;Side<LaneCount();++Side)if(IsValid(RobotFor(Side)))RobotFor(Side)->SetDroppedWheelCollision(false);
 	FrontLeftHubScan = FWheelHubScanReading();
 	FrontLeftDockScan = FrontLeftPreMountScan = FrontLeftFinalWheelScan = FWheelHubScanReading();
+	bDockScanReady=bPreMountScanReady=bFinalScanReady=false;ScanRayIndex=0;ScanRayElapsed=0;ScanCenterSamples.Reset();
 	bDemoChassisShiftApplied=false; HubRecheckCount=0; DockToPreMountShiftMm=0;
     bHubRecheckPending=false;PendingChassisShift=FVector::ZeroVector;
 	CarriageAfterDemoShift=CarriageAtStation;
@@ -722,9 +948,8 @@ bool AWheelAssemblyCell::BeginWheel(int32 Side)
 	FWheelLane& Lane = Lanes[Side];
     if(!LaneEnabled(Side)){Lane.Stage=EWheelStage::Complete;return true;}
     Lane.WheelIndex = UsesTaskBindings()?TaskQueue[Side][Lane.Completed]:Side * 2 + Lane.Completed;
-    if (Lane.WheelIndex == 0 && bLaserScanFrontLeftHub && !ScanFrontLeftHub())
-    { Fail(TEXT("왼쪽 앞 허브 레이저 스캔 실패 · ")+FrontLeftHubScan.FailureReason); return false; }
-    if (Lane.WheelIndex == 0 && bLaserScanFrontLeftHub) FrontLeftDockScan=FrontLeftHubScan;
+    if (Lane.WheelIndex == 0 && bLaserScanFrontLeftHub && !bDockScanReady)
+    {StartProgressiveScan(EWheelStage::ScanDock);return true;}
     auto* Sensors=SensorsFor(Side);
     // Rear calibration is an IK seed, not a mandatory physical detour.
     RobotFor(Side)->PreferredIKSeedDegrees=Lane.WheelIndex%2==1
@@ -995,6 +1220,8 @@ void AWheelAssemblyCell::StepLane(int32 Side, double Dt)
     TGuardValue<int32> DiagnosticLane(EvaluatingLane,Side);
 	FWheelLane& Lane = Lanes[Side];
 	if (!LaneEnabled(Side)||Lane.Stage == EWheelStage::Complete) return;
+	if(Side==0&&(Lane.Stage==EWheelStage::ScanDock||Lane.Stage==EWheelStage::ScanPreMount||Lane.Stage==EWheelStage::ScanFinal))
+	{AdvanceProgressiveScan(Dt);return;}
 	ARobotArm* Robot = RobotFor(Side);
 	const bool SensorDriven = SensorDrivenLane(Side);
     auto* Sensors=SensorsFor(Side);
@@ -1125,7 +1352,7 @@ void AWheelAssemblyCell::StepLane(int32 Side, double Dt)
         Robot->ToolReactionForceN=Robot->ToolReactionTorqueNm=FVector::ZeroVector;
 		if (Lane.WheelIndex==0 && bLaserScanFrontLeftHub)
 		{
-			if (!ScanFrontLeftHub(true)) { Fail(TEXT("장착 후 휠 레이저 검증 실패 · ")+FrontLeftFinalWheelScan.FailureReason); return; }
+			if(!bFinalScanReady){StartProgressiveScan(EWheelStage::ScanFinal);return;}
 			const double ErrorMm=FVector::Distance(FrontLeftFinalWheelScan.MeasuredWorld.GetLocation(),
 				FrontLeftPreMountScan.MeasuredWorld.GetLocation())*10;
 			if (ErrorMm>QualityToleranceMm)
@@ -1211,8 +1438,9 @@ void AWheelAssemblyCell::StepLane(int32 Side, double Dt)
 				if(IsValid(TransportCarriage))CarriageAfterDemoShift=TransportCarriage->GetActorTransform();
 				bDemoChassisShiftApplied=true;
 			}
+			if(!bPreMountScanReady){StartProgressiveScan(EWheelStage::ScanPreMount);break;}
 			const FVector DockCenter=FrontLeftDockScan.MeasuredWorld.GetLocation();
-			if (!ScanFrontLeftHub()) { Fail(TEXT("장착 직전 허브 재스캔 실패 · ")+FrontLeftHubScan.FailureReason); break; }
+			if(!FrontLeftHubScan.bValid){Fail(TEXT("장착 직전 허브 스캔 실패"));break;}
 			DockToPreMountShiftMm=FVector::Distance(DockCenter,FrontLeftHubScan.MeasuredWorld.GetLocation())*10;
             PendingChassisShift=FrontLeftHubScan.MeasuredWorld.GetLocation()-DockCenter;
 			if(DockToPreMountShiftMm>5)
@@ -1622,6 +1850,14 @@ void AWheelAssemblyCell::BeginPlay() { Super::BeginPlay(); if (!bExternallyDrive
 void AWheelAssemblyCell::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+    if(bLaserScanFrontLeftHub&&GetWorld()&&GetWorld()->IsGameWorld()
+        &&(Lanes[0].Stage==EWheelStage::ScanDock||Lanes[0].Stage==EWheelStage::ScanPreMount
+            ||Lanes[0].Stage==EWheelStage::ScanFinal))
+    {
+        LaserVisualElapsed+=DeltaSeconds;
+        if(LaserVisualElapsed>=.05){LaserVisualElapsed=0;UpdateLaserVisualization();}
+    }
+    else if(LaserSheet&&LaserSheet->GetNumSections()>0)ClearLaserVisualization();
     if(GetWorld()&&(GetWorld()->WorldType==EWorldType::PIE||GetWorld()->WorldType==EWorldType::Game))
         for(const auto& Part:PartPhysics)AssemblyDebugVisualization::Damage(GetWorld(),Part);
 
@@ -1669,8 +1905,9 @@ void AWheelAssemblyCell::Tick(float DeltaSeconds)
 		if(FrontLeftWheelMeasuredDiameterCm>0&&!bFrontLeftWheelSizePassed)
 		{
 			const FVector Center=GetWheelWorld(0).GetLocation();
-			AssemblyDebugVisualization::SensorSphere(GetWorld(),Center,33,24,FColor::Green);
-			AssemblyDebugVisualization::SensorSphere(GetWorld(),Center,33*FrontLeftWheelSizeScale,24,FColor::Red);
+			const FVector Axis=BodyAtStart.TransformVectorNoScale(FVector(0,1,0));
+			DrawDebugLine(GetWorld(),Center-Axis*33*FrontLeftWheelSizeScale,
+				Center+Axis*33*FrontLeftWheelSizeScale,FColor::Red,false,0.f,SDPG_Foreground,2.f);
 			DrawDebugString(GetWorld(),Center+FVector(0,0,120),
 				FString::Printf(TEXT("SIZE REJECT: %.1f cm / 66.0 +/- 1.0 cm"),FrontLeftWheelMeasuredDiameterCm),
 				nullptr,FColor::Red,0.08f,false,1.f);

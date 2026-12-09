@@ -1,7 +1,7 @@
+#include "FactoryWristCamera.h"
 #include "RobotArm.h"
 #include "RobotChaosPhysics.h"
 #include "DrawDebugHelpers.h"
-#include "FactoryWristCamera.h"
 #include "FactoryPhysicsBody.h"
 #include "Components/BoxComponent.h"
 #include "Engine/StaticMesh.h"
@@ -180,8 +180,7 @@ bool UFactoryWristCamera::Expose(AFactoryPhysicsBody& Target,const FVector& Nomi
         return false;
     }
     const double Focal=640./FMath::Tan(.5*FMath::DegreesToRadians(FMath::Clamp(HorizontalFovDeg,15.,140.)));
-    if((Target.PartId.StartsWith(TEXT("vehicle_")) || Target.PartId.StartsWith(TEXT("module:Seat_"))) &&
-        !Target.PrepareOpticalLandmarks(16,FPlatformTime::Seconds()+.002))
+    if(!Target.PrepareOpticalLandmarks(24,FPlatformTime::Seconds()+.002))
     {R.Reason=TEXT("부품 표면 기준점 준비 중");return false;}
     const auto& Markers=Target.OpticalLandmarks();
     FCollisionQueryParams Query(SCENE_QUERY_STAT(FactoryWristDepth),false);

@@ -22,8 +22,12 @@ class SFactoryViewport;
 class ACameraActor;
 class SWidget;
 class SScrollBox;
+class SBorder;
 class USceneComponent;
 class UStaticMeshComponent;
+class USceneCaptureComponent2D;
+class UTextureRenderTarget2D;
+struct FSlateBrush;
 
 USTRUCT()
 struct FFactoryVisualOverride
@@ -36,6 +40,13 @@ struct FFactoryVisualOverride
 
 enum class EFactoryRunState : uint8 { Editing, Approach, Pickup, Lift, Transfer, Align, Verify, Complete, Stopped, Fault };
 
+// Read-only presentation snapshot; the cell owns the inspection decision.
+struct FFactoryWheelScanView
+{
+    FString State=TEXT("대기"),Evidence=TEXT("미측정"),Detail;
+    FLinearColor Color=FLinearColor(.55f,.60f,.65f);
+};
+
 /** Play-mode layout editing and one wheel transfer. Native C++ only. */
 UCLASS(NotBlueprintable)
 class TEST1_API AFactoryRuntime : public AActor
@@ -45,6 +56,10 @@ public:
     AFactoryRuntime();
     // Explicit test-cell binding. Does not search the world or replace standalone demos.
     UPROPERTY(EditAnywhere, Category="Factory|Integration") bool bUseAssemblyIntegration = false;
+    UPROPERTY(EditAnywhere, Category="Factory|Integration") bool bDoorOnlyPreview = false;
+    bool bDoorPreviewStarted=false;
+    bool bCloseupDoorMode=false;
+    bool IsDoorCloseup() const {return bDoorOnlyPreview||bCloseupDoorMode;}
     UPROPERTY(EditInstanceOnly, Category="Factory|Production") bool bAssembleRearSeatAsRow = false;
     UPROPERTY(EditInstanceOnly, Category="Factory|Integration") TObjectPtr<AAutonomousAssemblyLine> TestAssemblyLine;
     UFUNCTION() bool RunAssemblyIntegrationChecks();
@@ -174,6 +189,7 @@ public:
     bool bCreateZone = false;
     bool bDirty = false;
     bool bTopView = true;
+    bool bProgressDetailsOpen=false;
     EFactoryRunState RunState = EFactoryRunState::Editing;
     double SimulationSeconds = 0;
     double TravelCm = 0;
@@ -182,6 +198,25 @@ public:
     bool bNeedsPanel = false;
     uint64 PanelGeneration = 0;
     void CreatePanel();
+    void ToggleWheelCloseup();
+    void UpdateWheelCloseup(float DeltaSeconds);
+    int32 WheelCloseupActiveIndex() const;
+    FString WheelCloseupStatus() const;
+    FFactoryWheelScanView WheelCloseupInspection(int32 Step) const;
+    float WheelCloseupScanProgress() const;
+    bool WheelCloseupScanFrame(FVector2D& Center,FVector2D& Across,FVector2D& Up,int32& Samples) const;
+    int32 WheelCloseupScanStep() const;
+    bool bExperimentPanelOpen=false;
+    int32 ExperimentCategory=0;
+    TSharedRef<SWidget> CreateExperimentPanel();
+    FString ExperimentRobotId;
+    TMap<FString,FFactoryRobotSettings> RobotExperimentBaseline;
+    TMap<FString,TArray<FVector>> RobotSpeedHistory;
+    bool SetExperimentRobotValue(const FString& Id,double FFactoryRobotSettings::*Member,double Value,double Min,double Max);
+    void PinRobotBaseline();
+    bool RestoreRobotBaseline(const FString& Id);
+    FString RobotDifferenceText(const FString& Id) const;
+    void SampleRobotSpeeds();
     FFactoryInspectionModel& Inspection();
     FString CurrentObjectId() const;
     FString ObjectName(const FString& Id) const;
@@ -287,6 +322,32 @@ private:
     UPROPERTY() TObjectPtr<USceneComponent> VehicleRoot;
     UPROPERTY() TObjectPtr<USceneComponent> WheelRoot;
     UPROPERTY() TObjectPtr<ACameraActor> ViewCamera;
+    UPROPERTY(Transient) TObjectPtr<USceneCaptureComponent2D> WheelCloseupCapture;
+    UPROPERTY(Transient) TObjectPtr<UTextureRenderTarget2D> WheelCloseupTarget;
+    TSharedPtr<FSlateBrush> WheelCloseupBrush;
+    bool bWheelCloseupVisible=false;
+    bool bWheelCloseupCompact=true;
+    bool bWheelCloseupControls=false,bWheelCloseupEvidence=false;
+    int32 WheelCloseupIndex=INDEX_NONE; // INDEX_NONE follows the active wheel task.
+    float WheelCloseupCaptureDelay=0;
+    FVector2D WheelCloseupWindowOffset=FVector2D::ZeroVector;
+    bool bWheelCloseupDragging=false;
+    TSharedPtr<SBorder> WheelCloseupDragHandle;
+    float WheelCloseupYawDeg=0;
+    float WheelCloseupPitchDeg=0;
+    float WheelCloseupDistanceCm=165;
+    FVector WheelCloseupFocus=FVector::ZeroVector;
+    int32 WheelCloseupFocusIndex=INDEX_NONE;
+    bool bWheelCloseupFocusReady=false;
+    FString WheelCloseupFocusLabel;
+    int32 DoorCloseupViewSlot=0;
+    bool bDoorInspectionMarkers=true;
+    int32 CloseupQuality=1;
+    double CloseupNextCaptureReal=0,CloseupStatsWall=0,CloseupStatsSim=0;
+    int32 CloseupStatsFrames=0,CloseupStatsCaptures=0;
+    double CloseupMeasuredFps=0,CloseupMeasuredRate=0,CloseupMeasuredCaptures=0;
+    void SetCloseupQuality(int32 Quality);
+    FString CloseupPerformanceSummary() const;
     TSharedPtr<SWidget> Panel;
     TSharedPtr<FFactoryInspectionModel> InspectionState;
     TSharedPtr<SScrollBox> PanelScroll;

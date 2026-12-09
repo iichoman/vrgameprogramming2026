@@ -176,11 +176,43 @@ bool FFactorySeatClearance::FBody::Intersects(const FTransform& Box,FVector Exte
     return false;
 }
 
+FFactorySeatClearance::FBoxQuery FFactorySeatClearance::FreezeBoxQuery(const UBodySetup* Shape,const FTransform& Frame)
+{
+    if(!Shape || !Frame.GetScale3D().Equals(FVector::OneVector))return {};
+    FBody Body;
+    Body.Frame=Frame;Body.Geometry=FCad::Read(Shape);
+    if(Body.Geometry)
+    {
+        Body.WorldBounds=Body.Geometry->Tree[0].Bounds.TransformBy(Frame);
+        return [Body=MoveTemp(Body)](const FTransform& Box,const FVector& Extent)
+        {return Body.Intersects(Box,Extent,FBox(-Extent,Extent).TransformBy(Box));};
+    }
+    if(Shape->AggGeom.GetElementCount()!=1 || Shape->AggGeom.BoxElems.Num()!=1)return {};
+    const auto& Element=Shape->AggGeom.BoxElems[0];
+    const FVector FixedExtent=.5*FVector(Element.X,Element.Y,Element.Z);
+    const FTransform Fixed=Element.GetTransform()*Frame;
+    return [Fixed,FixedExtent](const FTransform& Box,const FVector& Extent)
+    {
+        const auto Local=Box.GetRelativeTransform(Fixed);
+        return Chaos::GJKIntersection(Chaos::TBox<Chaos::FReal,3>(-FixedExtent,FixedExtent),
+            Chaos::TBox<Chaos::FReal,3>(-Extent,Extent),Chaos::FRigidTransform3(Local.GetLocation(),Local.GetRotation()));
+    };
+}
+
 bool FFactorySeatClearance::HitsPart(const FTransform& Box,FVector Extent,const FTransform& PartPose) const
 {
     if(!Bodies.IsValidIndex(Payload))return true;
     const auto AtRack=Box.GetRelativeTransform(PartPose)*Rack;
     return Bodies[Payload].Intersects(AtRack,Extent,FBox(-Extent,Extent).TransformBy(AtRack));
+}
+
+FFactorySeatClearance::FPairQuery FFactorySeatClearance::FreezeHullPair(const UBodySetup* Fixed,const UBodySetup* Moving)
+{
+    FBody A,B;A.Geometry=FCad::Read(Fixed);B.Geometry=FCad::Read(Moving);
+    if(!A.Geometry || !B.Geometry)return {};
+    A.Frame=B.Frame=FTransform::Identity;
+    return [A=MoveTemp(A),B=MoveTemp(B)](const FTransform& Relative,double Margin)
+    {return A.IntersectsBody(B,Relative,Margin);};
 }
 
 bool FFactorySeatClearance::FBody::IntersectsBody(const FBody& Moving,const FTransform& MovedFrame,double ClearanceCm,FString* Contact,double SupportBandCm,bool* Supported) const

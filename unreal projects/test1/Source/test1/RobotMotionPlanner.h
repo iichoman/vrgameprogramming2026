@@ -16,7 +16,7 @@ struct TEST1_API FRobotMotionPlanner
     static bool ClosestEquivalent(const FRobotJointDefinition& Joint,double Near,double& Angle);
     static bool Edge(const TArray<double>& A,const TArray<double>& B,const FStateCheck& Clear);
     static bool Plan(const TArray<FRobotJointDefinition>& Joints,const TArray<double>& Start,
-        const TArray<double>& Goal,const FStateCheck& Clear,TArray<TArray<double>>& Path);
+        const TArray<double>& Goal,const FStateCheck& Clear,TArray<TArray<double>>& Path,TFunction<double()> ActiveClock={});
 };
 
 struct FRobotMotionShape
@@ -42,6 +42,11 @@ struct TEST1_API FRobotMotionScene
     bool RefreshTransforms();
     bool IsGeometryReady() const;
     bool PrepareGeometry(bool Wait=false) const;
+    // A conclusive result uses immutable CAD on the planner thread. An empty
+    // result requests the exact live Chaos query for an overlapping engine volume.
+    using FFrozenCheck=TFunction<TOptional<bool>(const TArray<double>&,bool,bool,FString&)>;
+    TSharedPtr<const FFrozenCheck,ESPMode::ThreadSafe> PlanningGeometry;
+    void FreezeForPlanning(const ARobotArm& Arm);
     struct FObstacle
     {
         TWeakObjectPtr<UStaticMeshComponent> Component;
