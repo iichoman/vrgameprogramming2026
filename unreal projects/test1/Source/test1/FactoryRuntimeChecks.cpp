@@ -1,4 +1,6 @@
 #include "FactoryRuntime.h"
+#include "FactoryP2Line.h"
+#include "AutonomousAssemblyLine.h"
 #include "FactoryChaosSimulation.h"
 #include "FactoryEquipment.h"
 #include "FactoryMotionController.h"
@@ -187,6 +189,32 @@ void AFactoryRuntime::RunChecks()
 void AFactoryRuntime::CaptureRuntime(float Dt)
 {
     CaptureClock+=Dt;
+    if(FParse::Param(FCommandLine::Get(),TEXT("FactoryLineOverviewCapture")))
+    {
+        // Capture idle stock only. No task dispatch, layout edits or saved slots.
+        const FString Dir=FPaths::ProjectSavedDir()/TEXT("FactoryRuntimePreview");
+        const FString Line=Dir/TEXT("P2_Line.png"),Drive=Dir/TEXT("P2_Drive.png");
+        if(!TestAssemblyLine || Layout.P2PitchCm<=0.){FPlatformMisc::RequestExitWithStatus(false,1);return;}
+        if(CaptureStage==0 && CaptureClock>2.)
+        {
+            IFileManager::Get().MakeDirectory(*Dir,true);
+            FScreenshotRequest::RequestScreenshot(Line,true,false);CaptureStage=1;
+        }
+        else if(CaptureStage==1 && CaptureClock>3.)
+        {
+            const auto Door=TestAssemblyLine->WheelStationPose().GetLocation()+TestAssemblyLine->DoorStationOffsetCm;
+            CameraCentre=FVector2D(Door)+FVector2D(FactoryP2Line::ExitTravelCm+225.,-48.);
+            CameraWidth=220.;CameraYaw=105.;CameraPitch=-36.;UpdateCamera();CaptureStage=2;
+        }
+        else if(CaptureStage==2 && CaptureClock>4.5)
+        {FScreenshotRequest::RequestScreenshot(Drive,false,false);CaptureStage=3;}
+        else if(CaptureStage==3 && CaptureClock>5.5)
+        {
+            const bool Ok=IFileManager::Get().FileSize(*Line)>0 && IFileManager::Get().FileSize(*Drive)>0;
+            FPlatformMisc::RequestExitWithStatus(false,Ok?0:1);
+        }
+        return;
+    }
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryRobotSpeedCapture")))
     {
         const FString Folder=FPaths::ProjectSavedDir()/TEXT("FactoryRobotSpeedPreview");IFileManager::Get().MakeDirectory(*Folder,true);

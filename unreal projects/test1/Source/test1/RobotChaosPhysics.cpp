@@ -160,31 +160,37 @@ void URobotChaosPhysics::TickComponent(float Dt,ELevelTick Type,FActorComponentT
     // An energized position servo must keep evaluating small errors and the
     // gravity/integral bias. Solver sleep would freeze a residual pose error
     // even though the controller is still commanding a correction.
-    for(auto B:Links)if(IsValid(B))B->Body->WakeAllRigidBodies();
+    for(auto B:Links)if(IsValid(B) && !B->Body->IsAnyRigidBodyAwake())B->Body->WakeAllRigidBodies();
     const double Step=FMath::Clamp(double(Dt),1.e-4,double(UPhysicsSettings::Get()->MaxPhysicsDeltaTime));
     TArray<double> Q,V;ReadState(Q,V);auto* R=Arm.Get();
+    // Capture each rigid body's measured properties once for this controller sample.
+    // Downstream links contribute the same inertia and gravity to all upstream joints.
+    struct FMeasuredLink { FVector Centre,Principal; FQuat Rotation; };
+    auto Measure=[](UPrimitiveComponent* Body)->FMeasuredLink
+    {
+        return {Body->GetCenterOfMass(),Body->GetInertiaTensor()/10000.,Body->GetComponentQuat()};
+    };
+    FMeasuredLink Measured[6];FVector NetTorque[6];
+    for(int32 K=0;K<6;++K){Measured[K]=Measure(Links[K]->Body.Get());NetTorque[K]=FVector::ZeroVector;}
+    TOptional<FMeasuredLink> Held;
+    if(auto* Load=Payload.Get())Held=Measure(Load);
+    const FVector GravityMps2(0,0,GetWorld()->GetGravityZ()/100.);
+    const double SpringScale=FMath::Max(Chaos::ConstraintSettings::AngularDriveStiffnessScale(),1.e-6);
+    const double DampingScale=FMath::Max(Chaos::ConstraintSettings::AngularDriveDampingScale(),1.e-6);
     for(int I=0;I<6;++I)
     {
         const auto Zero=R->Joints[I].HomeLocalCm*(I?Links[I-1]->VisualPose():R->GetActorTransform());
         const FVector Axis=Zero.TransformVectorNoScale(R->Joints[I].AxisLocal).GetSafeNormal();
         double Gravity=0,Inertia=.05;
-        for(int K=I;K<6;++K)
+        auto AddLoad=[&](const FMeasuredLink& Link,double Mass)
         {
-            const FVector Lever=(Links[K]->Body->GetCenterOfMass()-Zero.GetLocation())/100;
-            const FVector GravityForce(0,0,GetWorld()->GetGravityZ()/100*Links[K]->MassKg);
-            Gravity+=FVector::DotProduct(Axis,FVector::CrossProduct(Lever,GravityForce));
-            Inertia+=Links[K]->MassKg*FVector::CrossProduct(Lever,Axis).SizeSquared();
-            const FVector LocalAxis=Links[K]->Body->GetComponentQuat().UnrotateVector(Axis);
-            const FVector Principal=Links[K]->Body->GetInertiaTensor()/10000;
-            Inertia+=FVector::DotProduct(LocalAxis*LocalAxis,Principal);
-        }
-        if(Payload.IsValid())
-        {
-            const FVector Lever=(Payload->GetCenterOfMass()-Zero.GetLocation())/100;
-            Gravity+=FVector::DotProduct(Axis,FVector::CrossProduct(Lever,FVector(0,0,GetWorld()->GetGravityZ()/100*PayloadMassKg)));
-            const FVector LocalAxis=Payload->GetComponentQuat().UnrotateVector(Axis);
-            Inertia+=PayloadMassKg*FVector::CrossProduct(Lever,Axis).SizeSquared()+FVector::DotProduct(LocalAxis*LocalAxis,Payload->GetInertiaTensor()/10000);
-        }
+            const FVector Lever=(Link.Centre-Zero.GetLocation())/100.;
+            const FVector LocalAxis=Link.Rotation.UnrotateVector(Axis);
+            Gravity+=FVector::DotProduct(Axis,FVector::CrossProduct(Lever,GravityMps2*Mass));
+            Inertia+=Mass*FVector::CrossProduct(Lever,Axis).SizeSquared()+FVector::DotProduct(LocalAxis*LocalAxis,Link.Principal);
+        };
+        for(int32 K=I;K<6;++K)AddLoad(Measured[K],Links[K]->MassKg);
+        if(Held.IsSet())AddLoad(Held.GetValue(),PayloadMassKg);
         const double Error=Reference[I]-Q[I],PreviousIntegral=Integral[I];Integral[I]=FMath::Clamp(Integral[I]+Error*Step,-.25,.25);
         const double DesiredVelocity=FMath::Clamp(Feed[I],-R->GetDefinitions()[I].MaxVelocityRadians,R->GetDefinitions()[I].MaxVelocityRadians);
         const double Limit=R->JointDriveLimitNm.IsValidIndex(I)?R->JointDriveLimitNm[I]*R->TorqueLimitScale:0;
@@ -216,15 +222,16 @@ void URobotChaosPhysics::TickComponent(float Dt,ELevelTick Type,FActorComponentT
         // Controller demand estimate; NOT a measured solver/motor torque sensor.
         TorqueNm[I]=FeedTorque+FMath::Clamp(Spring*Error+Damping*(DesiredVelocity-V[I]),-DriveBudget,DriveBudget);
         const double Mid=FMath::DegreesToRadians((R->Joints[I].MinimumDegrees+R->Joints[I].MaximumDegrees)*.5);
-        const double SpringScale=Chaos::ConstraintSettings::AngularDriveStiffnessScale();
-        const double DampingScale=Chaos::ConstraintSettings::AngularDriveDampingScale();
-        Joints[I]->SetAngularDriveParams(Spring*10000/FMath::Max(SpringScale,1.e-6),Damping*10000/FMath::Max(DampingScale,1.e-6),DriveBudget*10000);
+        Joints[I]->SetAngularDriveParams(Spring*10000/SpringScale,Damping*10000/DampingScale,DriveBudget*10000);
         // Roll in FRotator uses the opposite sign to an axis-angle quaternion.
         // Send the connector-space twist directly to avoid reversing the motor.
         Joints[I]->ConstraintInstance.SetAngularOrientationTarget(FQuat(FVector::ForwardVector,Reference[I]-Mid));
         Joints[I]->SetAngularVelocityTarget(FVector(DesiredVelocity/(2*PI),0,0));
-        Links[I]->Body->AddTorqueInRadians(Axis*(FeedTorque*10000));
-        if(I>0)Links[I-1]->Body->AddTorqueInRadians(-Axis*(FeedTorque*10000));
+        const FVector Applied=Axis*(FeedTorque*10000.);
+        NetTorque[I]+=Applied;
+        if(I>0)NetTorque[I-1]-=Applied;
     }
+    // The solver sees the sum of motor torque and its equal-and-opposite reactions.
+    for(int32 I=0;I<6;++I)if(!NetTorque[I].IsZero())Links[I]->Body->AddTorqueInRadians(NetTorque[I]);
 }
 void URobotChaosPhysics::EndPlay(const EEndPlayReason::Type Reason){Clear();Super::EndPlay(Reason);}

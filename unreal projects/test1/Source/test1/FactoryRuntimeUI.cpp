@@ -1,6 +1,9 @@
 #include "FactoryCabinArm.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "FactorySensorChart.h"
 #include "FactoryRuntime.h"
+#include "FactoryFastCycle.h"
 #include "FactoryChaosSimulation.h"
 #include "FactoryExperimentSettings.h"
 #include "FactoryAssemblyEquipment.h"
@@ -318,7 +321,7 @@ void AFactoryRuntime::CreatePanel()
                                 }
                             })];
                     }
-                    Label(TEXT("왕복 기록이 있으면 다음 부품부터 재사용합니다. 기록은 에디터를 다시 열어도 유지됩니다."));
+                    Label(TEXT("고속 모드는 경로와 하중 여유가 확인된 구간에서만 적용합니다. 파지와 장착 상태는 센서로 확인합니다."));
                     Label(TEXT("로봇 설정"),true);
                     auto Setting=[&](const TCHAR* Text,double FFactoryRobotSettings::*Member,double Min,double Max)
                     {
@@ -580,7 +583,12 @@ void AFactoryRuntime::CreatePanel()
         ModeButton(TEXT("수동 공급"),ESupplyMode::Manual);
         ModeButton(TEXT("주기 자동 공급"),ESupplyMode::Periodic);
         ModeButton(TEXT("완성차 반출 후 공급"),ESupplyMode::OnCompletion);
-        if(bAssembleRearSeatAsRow)ModeButton(TEXT("휠 공정이 비면 자동 공급"),ESupplyMode::WhenWheelFree);
+        if(bAssembleRearSeatAsRow)
+        {
+            const bool Paced=Layout.P2PitchCm<=0. && FParse::Param(FCommandLine::Get(),TEXT("FactoryP2Performance")) &&
+                !FParse::Param(FCommandLine::Get(),TEXT("FactoryImmediateSupply"));
+            ModeButton(Paced?TEXT("연속 공급 · 앞차 시트 완료 후 투입"):TEXT("휠 공정이 비면 자동 공급"),ESupplyMode::WhenWheelFree);
+        }
         Number(TEXT("자동 공급 주기 (초)"),[this](){return SupplyPeriod;},[this](double V){SupplyPeriod=FMath::Clamp(V,1.,3600.);NextSupply=SupplyClock+SupplyPeriod;},1,3600);
         Dynamic([this](){return FString::Printf(TEXT("%s · 대기 %d대 · 반출 %d대"),SupplyMode==ESupplyMode::Manual?TEXT("수동"):SupplyMode==ESupplyMode::Periodic?TEXT("주기 자동"):SupplyMode==ESupplyMode::WhenWheelFree?TEXT("연속 공급"):TEXT("완성 후 공급"),PendingVehicles,ExitedVehicles);});
         Label(TEXT("기본 생산라인"),true);
@@ -637,6 +645,23 @@ void AFactoryRuntime::CreatePanel()
             [this](){SetAutoPathPlanningEnabled(!IsAutoPathPlanningEnabled());});
         PathPlanning->SetToolTipText(FText::FromString(TEXT("휠·도어·시트·유리의 다음 작업부터 적용합니다. 켜면 담당 로봇이 경로를 탐색하고, 끄면 공정별 기준 경로를 우선 사용합니다.")));
         Chip->AddSlot().AutoHeight().Padding(0,5,0,0)[PathPlanning];
+        if(bAssembleRearSeatAsRow && FixedProduction())
+        {
+            const auto Selection=FactoryFastCycle::Assigned(*this);
+            if(Selection.Total>0)
+            {
+                auto FastToggle=Button(FString::Printf(TEXT("전체 고속 모드 · %d/%d 켜짐"),Selection.Enabled,Selection.Total),
+                    [this](){
+                        if(!CanEdit())return;
+                        const bool Enable=!FactoryFastCycle::Assigned(*this).All();
+                        BeginEdit();
+                        FactoryFastCycle::Assigned(*this,Enable);
+                        FinishDiscreteEdit();bNeedsPanel=true;
+                    },TAttribute<bool>::CreateLambda([this](){return CanEdit();}));
+                FastToggle->SetToolTipText(FText::FromString(TEXT("시작 전 배정된 부품의 고속 모드를 한 번에 켜거나 끕니다. 자동 경로와 배속은 그대로 유지됩니다.")));
+                Chip->AddSlot().AutoHeight().Padding(0,4,0,0)[FastToggle];
+            }
+        }
         Chip->AddSlot().AutoHeight().Padding(0,5)[Button(TEXT("공정 상세"),[this](){OpenDetails(EFactoryDetailTab::Process);})];
     }
     else if(bUseAssemblyIntegration)

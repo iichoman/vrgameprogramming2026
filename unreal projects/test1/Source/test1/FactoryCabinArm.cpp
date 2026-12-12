@@ -8,6 +8,7 @@
 #include "Engine/OverlapResult.h"
 #include "FactoryPhysicsBody.h"
 #include "FactorySeatClearance.h"
+#include "PhysicsEngine/BodySetup.h"
 #include "Materials/MaterialInstanceDynamic.h"
 
 namespace
@@ -328,7 +329,44 @@ bool AFactoryCabinArm::CheckLinks(const FVector& A,const FVector& B,const FVecto
 {
     FCollisionQueryParams Query(SCENE_QUERY_STAT(CabinArmLinks),false,this);
     Query.AddIgnoredActor(Wrist);
+    // The acceptance test below only considers PhysicsBody blockers.
+    // Filter overlap-only triggers and optical sensors before narrow phase.
+    Query.bIgnoreTouches=true;
     if(ProjectedPart)Query.AddIgnoredActor(ProjectedPart);
+    // Seat and glass links repeatedly query the same compound chassis. Use its
+    // cooked hull tree to reject clear boxes before the live Chaos overlap.
+    struct FCompound
+    {
+        UPrimitiveComponent* Body;
+        FFactorySeatClearance::FBoxQuery Near;
+        AFactoryPhysicsBody* Owner;
+    };
+    TArray<FCompound,TInlineAllocator<32>> Compounds;
+    // The seat moves with the gripper. Freeze its compound hull index once
+    // per probe and transform only the link boxes into the live rack frame.
+    FFactorySeatClearance::FBoxQuery NearPayload;
+    if(!Scene && ProjectedPart && ProjectedPose)
+    {
+        const auto* Setup=ProjectedPart->Body->GetBodySetup();
+        if(Setup && Setup->AggGeom.ConvexElems.Num()>=64 &&
+            Setup->AggGeom.ConvexElems.Num()==Setup->AggGeom.GetElementCount())
+            NearPayload=FFactorySeatClearance::FreezeBoxQuery(Setup,ProjectedPart->Body->GetComponentTransform());
+    }
+    if(!Scene)
+        for(TActorIterator<AFactoryPhysicsBody> It(GetWorld());It;++It)
+        {
+            auto* Body=It->Body.Get();
+            if(*It==Wrist || *It==ProjectedPart || !Body || !Body->IsRegistered() ||
+                !Body->IsPhysicsCollisionEnabled() || !Body->IsQueryCollisionEnabled() ||
+                Body->GetCollisionResponseToChannel(ECC_PhysicsBody)!=ECR_Block)continue;
+            const auto* Setup=Body->GetBodySetup();
+            if(!Setup || Setup->AggGeom.ConvexElems.Num()<128 ||
+                Setup->AggGeom.ConvexElems.Num()!=Setup->AggGeom.GetElementCount())continue;
+            auto Near=FFactorySeatClearance::FreezeBoxQuery(Setup,Body->GetComponentTransform());
+            if(!Near)continue;
+            Query.AddIgnoredComponent(Body);
+            Compounds.Add({Body,MoveTemp(Near),*It});
+        }
     auto Clear=[&](FVector Start,FVector End,double Width,const TCHAR* Name)
     {
         if(Side)
@@ -373,12 +411,22 @@ bool AFactoryCabinArm::CheckLinks(const FVector& A,const FVector& B,const FVecto
             // Query the real cooked workpiece in its current rack frame using
             // the link pose relative to the proposed carried/installed pose.
             const FTransform AtRack=LinkWorld.GetRelativeTransform(*ProjectedPose)*ProjectedPart->VisualPose();
-            if(ProjectedPart->Body->OverlapComponent(AtRack.GetLocation(),AtRack.GetRotation(),Shape))
+            if((!NearPayload || NearPayload(AtRack,Shape.GetBox()+FVector(1.))) &&
+                ProjectedPart->Body->OverlapComponent(AtRack.GetLocation(),AtRack.GetRotation(),Shape))
             {Blocker=FString(Name)+TEXT(" · ")+ProjectedPart->PartId;return false;}
         }
+        const FVector Extent=Shape.GetBox();
+        for(const auto& Item:Compounds)
+        {
+            if(Item.Near(LinkWorld,Extent+FVector(1.)) &&
+                Item.Body->OverlapComponent(LinkWorld.GetLocation(),LinkWorld.GetRotation(),Shape))
+            {
+                Blocker=FString(Name)+TEXT(" · ")+Item.Owner->PartId;return false;
+            }
+        }
         TArray<FOverlapResult> Hits;
-        GetWorld()->OverlapMultiByObjectType(Hits,LinkWorld.GetLocation(),LinkWorld.GetRotation(),
-            FCollisionObjectQueryParams::AllObjects,Shape,Query);
+        GetWorld()->OverlapMultiByChannel(Hits,LinkWorld.GetLocation(),LinkWorld.GetRotation(),
+            ECC_PhysicsBody,Shape,Query);
         for(const auto& Hit:Hits)
         {
             const auto* Comp=Hit.GetComponent();

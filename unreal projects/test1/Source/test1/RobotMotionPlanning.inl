@@ -1,5 +1,69 @@
-// Included once by RobotArm.cpp. Planning owns no UObject and runs only on the
-// game thread; scene/physics queries are never sent to an unsafe worker thread.
+// The pose-lattice search returns irregularly spaced joint knots.
+// Reallocate time on the exact same chords, braking to zero at each corner.
+// The old duration is retained unless the analytic velocity and acceleration
+// bounds of the nested profile allow a shorter traversal.
+static bool RetimeEmptyPickup(FRobotMotionTrajectory& Path,const TArray<FRobotJointDefinition>& Joints)
+{
+    const int32 Count=Path.Samples.Num()-1;
+    if(Count<2 || Count>32 || Path.bLinear || Path.Duration<6. || Joints.Num()!=6)return false;
+    TArray<int32,TInlineAllocator<32>> Intervals;
+    int32 Total=0;
+    for(int32 K=0;K<Count;++K)
+    {
+        const auto& A=Path.Samples[K];const auto& B=Path.Samples[K+1];
+        if(A.Num()!=6 || B.Num()!=6)return false;
+        double Seconds=.05;
+        for(int32 J=0;J<6;++J)
+        {
+            const double V=Joints[J].MaxVelocityRadians,Acc=Joints[J].MaxAccelerationRadians;
+            const double D=FMath::Abs(B[J]-A[J]);
+            if(!(V>0.) || !(Acc>0.) || !FMath::IsFinite(D))return false;
+            Seconds=FMath::Max3(Seconds,1.5*D/V,FMath::Sqrt(6.*D/Acc));
+        }
+        if(!FMath::IsFinite(Seconds) || Seconds>=Path.Duration)return false;
+        const int32 N=FMath::Clamp(FMath::CeilToInt(Seconds*160.),12,640);
+        Intervals.Add(N);Total+=N;
+        if(Total>2048)return false;
+    }
+    constexpr double Peak=4./3.,RampAccel=16./3.;
+    double Duration=.5;
+    for(int32 K=0;K<Count;++K)
+    {
+        const double Scale=double(Total)/Intervals[K];
+        // Smoothstep has maximum slope 1.5, maximum second derivative 6.
+        // Chain rule includes the acceleration of the global ramp as well.
+        for(int32 J=0;J<6;++J)
+        {
+            const double D=FMath::Abs(Path.Samples[K+1][J]-Path.Samples[K][J]);
+            const double Speed=1.5*D*Scale*Peak;
+            const double Accel=D*(6.*FMath::Square(Scale*Peak)+1.5*Scale*RampAccel);
+            Duration=FMath::Max3(Duration,Speed/Joints[J].MaxVelocityRadians,
+                FMath::Sqrt(Accel/Joints[J].MaxAccelerationRadians));
+        }
+    }
+    Duration*=1.08;
+    if(!FMath::IsFinite(Duration) || Duration>=Path.Duration*.96)return false;
+    TArray<TArray<double>> Refined;
+    Refined.Reserve(Total+1);Refined.Add(Path.Samples[0]);
+    for(int32 K=0;K<Count;++K)
+    {
+        const auto& A=Path.Samples[K];const auto& B=Path.Samples[K+1];
+        for(int32 Step=1;Step<Intervals[K];++Step)
+        {
+            const double T=double(Step)/Intervals[K],U=T*T*(3.-2.*T);
+            auto& Q=Refined.Add_GetRef(A);
+            for(int32 J=0;J<6;++J)Q[J]=FMath::Lerp(A[J],B[J],U);
+        }
+        Refined.Add(B);
+    }
+    UE_LOG(LogTemp,Display,TEXT("FAST_EMPTY_LATTICE edges=%d samples=%d from_s=%.3f to_s=%.3f"),
+        Count,Refined.Num(),Path.Duration,Duration);
+    Path.Samples=MoveTemp(Refined);Path.Duration=Duration;Path.bCruiseProfile=true;Path.bSmoothStroke=false;
+    return true;
+}
+
+// Included once by RobotArm.cpp. Only immutable geometry and joint arrays
+// cross the worker boundary. Live queries and commands stay on the game thread.
 bool ARobotArm::QueueTCPMotion(const FTransform& World,bool bLinear)
 {
     if(!bInitialized||!World.IsValid()||!World.GetScale3D().Equals(FVector::OneVector,1.e-6))
@@ -19,6 +83,7 @@ bool ARobotArm::QueueTCPMotion(const FTransform& World,bool bLinear)
     if(bLinear&&FMath::RadiansToDegrees(From.GetRotation().AngularDistance(World.GetRotation()))>.5)
     {LastStatus=TEXT("직선 삽입 차단 · 장착 바깥에서 먼저 각도를 맞추세요.");return false;}
     PendingMotion=MakeShared<FRobotMotionRequest>();auto& R=*PendingMotion;
+    R.RequestedWall=FPlatformTime::Seconds();
     R.Base=GetActorTransform();R.From=From;R.Goal=World;R.Start=Angles;R.bLinear=bLinear;
     // Preserve the TCP attitude/IK branch on transfers as well as short moves.
     // The wheelbase exceeds the old 220 cm cutoff: a joint chord could flip
@@ -44,7 +109,7 @@ bool ARobotArm::QueueTCPMotion(const FTransform& World,bool bLinear)
     LastStatus=bLinear?TEXT("자세 유지 직선 경로 계산 중"):TEXT("현재 자세 기준 이동 경로 계산 중");
     return true; // Request accepted; IsAtJointTarget stays false until execution settles.
 }
-bool ARobotArm::CommandUnloadedRetreat(const FTransform& World,double PeakSpeedCmPerSecond)
+bool ARobotArm::CommandUnloadedRetreat(const FTransform& World,double PeakSpeedCmPerSecond,bool OpenEnd)
 {
     if(!ChaosPhysics || !ChaosPhysics->Active())return CommandLinearTCPWorld(World,PeakSpeedCmPerSecond);
     const FTransform Actual=GetTCPWorld();
@@ -61,6 +126,7 @@ bool ARobotArm::CommandUnloadedRetreat(const FTransform& World,double PeakSpeedC
     if(SensorInFK.GetTranslation().Size()>1. || SensorInFK.GetRotation().AngularDistance(FQuat::Identity)>FMath::DegreesToRadians(2.))
     {LastStatus=TEXT("무부하 TCP 실측과 관절 모델의 편차가 보정 범위를 벗어났습니다.");return false;}
     if(!CommandLinearTCPWorld(SensorInFK.Inverse()*World,PeakSpeedCmPerSecond))return false;
+    PendingMotion->bOpenWithdrawalEnd=OpenEnd;
     PendingMotion->MeasuredFrom=Actual;
     PendingMotion->MeasuredGoal=World;
     return true;
@@ -73,32 +139,18 @@ bool ARobotArm::CommandLinearTCPWorld(const FTransform& World,double PeakSpeedCm
     if(!QueueTCPMotion(World,true))return false;
     PendingMotion->LinearPeakSpeedCmPerSecond=PeakSpeedCmPerSecond;return true;
 }
-bool ARobotArm::CommandAssemblyTrajectory(const FRobotMotionTrajectory& Leg,const FTransform& Goal,bool UnloadedRetreat)
+bool ARobotArm::CommandAssemblyTrajectory(const FRobotMotionTrajectory& Leg,const FTransform& Goal,bool UnloadedRetreat,bool OpenEnd)
 {
     if(Leg.Samples.Num()<2)return false;
     const double LinearPeak=Leg.bLinear?1.875*FVector::Distance(Leg.StartTCP.GetLocation(),Leg.GoalTCP.GetLocation())/FMath::Max(.001,Leg.Duration):5.;
-    if(!(UnloadedRetreat?CommandUnloadedRetreat(Goal,FMath::Max(.01,LinearPeak)):QueueTCPMotion(Goal,Leg.bLinear)))return false;
+    if(!(UnloadedRetreat?CommandUnloadedRetreat(Goal,FMath::Max(.01,LinearPeak),OpenEnd):QueueTCPMotion(Goal,Leg.bLinear)))return false;
     auto& R=*PendingMotion;
     if(Leg.bLinear)R.LinearPeakSpeedCmPerSecond=FMath::Max(.01,LinearPeak);
     R.bAssemblyPath=true;R.bTriedTaughtRoute=true;R.AssemblyDuration=Leg.Duration;
-    R.Trial=Leg;R.Trial.bAssemblyPath=true;R.Trial.StartTCP=R.From;R.Trial.GoalTCP=R.Goal;
-    FRobotIKSettings IK;IK.MaxRestarts=0;IK.MaxIterations=100;IK.PositionToleranceCm=.005;IK.OrientationToleranceRadians=.0001;
-    auto RejectCorrection=[&](){LastStatus=TEXT("실측과 생성 경로의 연결 자세 불일치");PendingMotion.Reset();return false;};
-    const int32 Last=Leg.Samples.Num()-1;
-    for(int32 I=0;I<6;++I)
-        if(FMath::Abs(R.Start[I]-Leg.Samples[0][I])>FMath::DegreesToRadians(5.))return RejectCorrection();
-    R.Trial.Samples[0]=R.Start;
-    for(int32 I=1;I<=Last;++I)
+    R.Trial=Leg;R.Trial.bAssemblyPath=true;
+    if(!FactoryTaughtRoute::FitToMeasurement(R.Trial,R,Definitions,ToolInLastJointCm))
     {
-        if(!Leg.bLinear&&I!=Last)continue;
-        FTransform Target=R.Goal;
-        if(Leg.bLinear)Target.Blend(R.From,R.Goal,double(I)/Last);
-        auto Sol=FRobotKinematics::SolveInverseKinematics(Definitions,ToolInLastJointCm,Target.GetRelativeTransform(R.Base),Leg.Samples[I],IK);
-        if(!Sol.IsSuccess())return RejectCorrection();
-        for(int32 J=0;J<6;++J)
-            if(!FRobotMotionPlanner::ClosestEquivalent(Definitions[J],Leg.Samples[I][J],Sol.JointRadians[J])
-                ||FMath::Abs(Sol.JointRadians[J]-Leg.Samples[I][J])>FMath::DegreesToRadians(5.))return RejectCorrection();
-        R.Trial.Samples[I]=MoveTemp(Sol.JointRadians);
+        LastStatus=TEXT("실측과 생성 경로의 연결 자세 불일치");PendingMotion.Reset();return false;
     }
     R.Phase=FRobotMotionRequest::EPhase::Check;
     return true;
@@ -118,6 +170,15 @@ bool ARobotArm::TryKnownMotion(const FRobotMotionTrajectory& Motion,const FTrans
     R.AssemblyDuration=Motion.Duration;R.Trial=Motion;R.Trial.bAssemblyPath=true;
     R.Trial.Samples[0]=R.Start;R.Trial.StartTCP=R.From;R.Phase=FRobotMotionRequest::EPhase::Check;
     return true;
+}
+
+void ARobotArm::MonitorFastTransit(const FFactoryTransportLoad& Load)
+{
+    if(PendingMotion && ChaosPhysics && ChaosPhysics->Active())
+    {
+        PendingMotion->bMonitorFastTransit=true;
+        PendingMotion->TransitLoad=Load;
+    }
 }
 
 bool ARobotArm::AtFactoryHome() const
@@ -142,14 +203,27 @@ bool ARobotArm::PlanJointMove(const TArray<double>& Goal)
 bool ARobotArm::AdvanceMotionPlanning()
 {
     if(!PendingMotion)return true;
-    // Fixed-step catch-up must not multiply planning cost in a slow render
-    // frame. Share a 4 ms soft budget across arms, with 1.5 ms per work slice.
+    // Share a bounded search budget between all arms. A low frame rate
+    // should not turn a few milliseconds of geometry work into seconds of waits.
     // Commandlet/manual pre-BeginPlay tests have no rendering frame to yield to.
     static uint64 BudgetFrame=MAX_uint64;static double FrameUsed=0;
     const bool LimitFrame=!FRobotMotionRequest::UsesFixedWorkSlices()&&GetWorld()&&GetWorld()->HasBegunPlay();
     if(LimitFrame&&BudgetFrame!=GFrameCounter){BudgetFrame=GFrameCounter;FrameUsed=0;}
-    if(LimitFrame&&FrameUsed>=.004)return true;
-    const double Begin=FPlatformTime::Seconds(),BudgetEnd=Begin+(LimitFrame?FMath::Min(.0015,.004-FrameUsed):.0015);
+    // Looking up an existing program is not online search. A different arm's
+    // unfinished search must not starve this one-shot admission check.
+    // A candidate that is already built has finite edges and a finite
+    // preview. Drain more than one or two CAD samples per rendered frame
+    // on the factory arms, without enlarging the budget for IK searches.
+    const bool Validating=ChaosPhysics && ChaosPhysics->Active() &&
+        (PendingMotion->Phase==FRobotMotionRequest::EPhase::Check ||
+         PendingMotion->Phase==FRobotMotionRequest::EPhase::Preview);
+    const bool EmptyApproach=Validating && !bWheelTool && !bMotionHolding && bGuardApproach;
+    const double FrameBudget=EmptyApproach?FMath::Clamp(.52*FApp::GetDeltaTime(),.014,.028):
+        Validating?FMath::Clamp(.36*FApp::GetDeltaTime(),.007,.018):
+        FMath::Clamp(.20*FApp::GetDeltaTime(),.004,.012);
+    if(LimitFrame && FrameUsed>=FrameBudget && !PendingMotion->bMonitorFastTransit)return true;
+    const double Begin=FPlatformTime::Seconds();
+    const double BudgetEnd=Begin+(LimitFrame?FMath::Min((Validating?.50:.45)*FrameBudget,FMath::Max(0.,FrameBudget-FrameUsed)):.0015);
     ON_SCOPE_EXIT{if(LimitFrame)FrameUsed+=FPlatformTime::Seconds()-Begin;};
     auto& R=*PendingMotion;
     auto Install=[&]()
@@ -161,6 +235,8 @@ bool ARobotArm::AdvanceMotionPlanning()
             ++TaughtRouteHits;
         }
         ActiveTrajectory=MoveTemp(R.Trial);
+        ActiveTrajectory.bOpenWithdrawalEnd=R.bOpenWithdrawalEnd;
+        TrackingDeviationSeconds=-1.;
         if(R.MeasuredGoal.IsSet())
         {
             ActiveTrajectory.bMeasuredRetreat=true;
@@ -174,33 +250,124 @@ bool ARobotArm::AdvanceMotionPlanning()
         if(!bTorqueDynamics)for(auto& Controller:Controllers)Controller.IntegralErrorSeconds=0;
         bMotionBlocked=false;
     };
+    auto AdmitFastTransit=[&](const FString& Program,bool Shipped)
+    {
+        if(!R.bMonitorFastTransit)return false;
+        R.bMonitorFastTransit=false;
+        if(R.Trial.bLinear!=R.bLinear || R.Trial.Samples.Num()<2 || !R.Base.Equals(GetActorTransform(),1.e-6))return false;
+        TArray<double> Actual,Velocity;
+        ChaosPhysics->ReadState(Actual,Velocity);
+        if(Actual.Num()!=6 || R.Trial.Samples[0].Num()!=6)return false;
+        for(int32 I=0;I<6;++I)
+            if(FMath::Abs(Actual[I]-R.Trial.Samples[0][I])>FMath::DegreesToRadians(.5))return false;
+
+        FRobotMotionTrajectory Candidate=R.Trial;
+        Candidate.Samples[0]=Actual;
+        if(R.bLinear)
+        {
+            // Refit changed measured starts. Check the complete tool line at the
+            // planner's original angular resolution without repeating the CAD/PID rehearsal.
+            int32 Remaining=4096;TArray<double> Q;Q.SetNumUninitialized(6);
+            for(int32 E=0;E+1<Candidate.Samples.Num();++E)
+            {
+                const auto& A=Candidate.Samples[E];const auto& B=Candidate.Samples[E+1];
+                if(A.Num()!=6 || B.Num()!=6)return false;
+                double Travel=0.;for(int32 J=0;J<6;++J)Travel+=FMath::Abs(B[J]-A[J]);
+                const int32 Steps=FMath::Max(1,FMath::CeilToInt(Travel/FMath::DegreesToRadians(.25)));
+                if(Steps+1>Remaining)return false;
+                Remaining-=Steps+1;
+                for(int32 K=0;K<=Steps;++K)
+                {
+                    for(int32 J=0;J<6;++J)Q[J]=FMath::Lerp(A[J],B[J],double(K)/Steps);
+                    FTransform TCP;
+                    if(!FRobotKinematics::ForwardKinematics(Definitions,Q,ToolInLastJointCm,TCP) ||
+                       !Candidate.InCorridor(TCP*R.Base,.05,.5))return false;
+                }
+            }
+        }
+        Candidate.SetDuration(Definitions,R.bLinear?R.LinearPeakSpeedCmPerSecond:10.);
+        const double Recorded=FMath::Max(R.Trial.Duration,R.AssemblyDuration);
+        // Old .route files contain the teaching speed as well as the geometry.
+        // A freshly checked linear stroke follows the CURRENT sensor-rate and
+        // joint limits. Preserve the minimum duration set by an online planner.
+        const double NominalDuration=FMath::Max(Candidate.Duration,Recorded);
+        if(!R.bLinear || !Shipped)Candidate.Duration=NominalDuration;
+        double GripUse=-1.;
+        const bool OpenTravel=!R.bLinear && !bGuardApproach &&
+            FVector::DistSquared(R.From.GetLocation(),R.Goal.GetLocation())>FMath::Square(50.);
+        // Retime the same knots, never a shortcut through them. For a multi-
+        // segment curve bound both the ramp and slope changes. A sharp corner
+        // must also fit one 60 Hz servo update or the slower profile wins.
+        if(OpenTravel && Candidate.Samples.Num()==2)Candidate.SetCruiseDuration(Definitions);
+        else if(OpenTravel && Candidate.Samples.Num()>2)
+        {
+            constexpr double Rate=4./3., RampAccel=16./3.;
+            const int32 N=Candidate.Samples.Num()-1;
+            double Seconds=.25;
+            for(int32 K=0;K<N;++K)
+            {
+                const auto& A=Candidate.Samples[K];const auto& B=Candidate.Samples[K+1];
+                if(A.Num()!=6 || B.Num()!=6)return false;
+                for(int32 J=0;J<6;++J)
+                {
+                    const double V=Definitions[J].MaxVelocityRadians,Acc=Definitions[J].MaxAccelerationRadians;
+                    if(!(V>0. && Acc>0.))return false;
+                    const double Slope=FMath::Abs(B[J]-A[J])*N;
+                    Seconds=FMath::Max3(Seconds,Rate*Slope/V,FMath::Sqrt(RampAccel*Slope/Acc));
+                    if(K>0)
+                    {
+                        const double Jump=FMath::Abs(B[J]-2.*A[J]+Candidate.Samples[K-1][J])*N;
+                        const double Delta=60.*Rate*Jump;
+                        Seconds=FMath::Max(Seconds,(Delta+FMath::Sqrt(Delta*Delta+4.*Acc*RampAccel*Slope))/(2.*Acc));
+                    }
+                }
+            }
+            if(FMath::IsFinite(Seconds) && Seconds<Candidate.Duration)
+            {Candidate.Duration=Seconds;Candidate.bCruiseProfile=true;}
+        }
+        if(bWheelTool && bGuardApproach && !bMotionHolding && !R.bLinear &&
+            !Shipped && R.bAssemblyPath && R.TransitLoad.MassKg==0. &&
+            FVector::Distance(R.From.GetLocation(),R.Goal.GetLocation())>50.)
+            RetimeEmptyPickup(Candidate,Definitions);
+        if(Candidate.Duration<NominalDuration && R.TransitLoad.MassKg!=0.)
+        {
+            GripUse=Candidate.CruiseGripUse(Definitions,ToolInLastJointCm,R.Base,R.TransitLoad,FactorySpeedFraction);
+            if(!FMath::IsFinite(GripUse) || GripUse>1.){Candidate.bCruiseProfile=false;Candidate.Duration=NominalDuration;}
+        }
+        TArray<double> Ahead,Feed;
+        Candidate.Reference(FMath::Min(.15,Candidate.Duration),Ahead,Feed);
+        FString Blocker;
+        if(!MotionScene.Clear(*this,Actual,Blocker) || !MotionScene.Clear(*this,Ahead,Blocker) ||
+           !MotionScene.Clear(*this,Candidate.Samples.Last(),Blocker))
+        {
+            UE_LOG(LogTemp,Display,TEXT("FAST_TRANSIT_FALLBACK robot=%s route=%s obstacle=%s"),*GetName(),*Program,*Blocker);
+            return false;
+        }
+        Candidate.bAssemblyPath=true; // Check measured links and the next command during motion.
+        R.Trial=MoveTemp(Candidate);R.bVerifiedReplay=true;
+        const bool CountShipped=Shipped && !R.bRecheckingTaughtRoute;
+        const double RequestedWall=R.RequestedWall;
+        Install();
+        if(CountShipped){bFollowingTaughtRoute=true;++TaughtRouteHits;}
+        UE_LOG(LogTemp,Display,TEXT("FAST_TRANSIT_READY robot=%s route=%s wait_wall_ms=%.2f duration_s=%.3f cruise=%d grip_use=%.3f"),
+            *GetName(),*Program,1000.*(FPlatformTime::Seconds()-RequestedWall),SegmentDuration,ActiveTrajectory.bCruiseProfile,GripUse);
+        LastStatus=TEXT("고속 이송 · 실측 경로 감시");PendingMotion.Reset();return true;
+    };
+    if(R.bTriedTaughtRoute && R.bAssemblyPath && R.Phase==FRobotMotionRequest::EPhase::Check &&
+       AdmitFastTransit(TEXT("verified"),false))return true;
     if(!R.bTriedTaughtRoute)
     {
         R.bTriedTaughtRoute=true;
-        auto SafeInCurrentScene=[&]()
-        {
-            if(!bGuardApproach)return true;
-            FString Hit;
-            for(int32 I=1;I<R.Trial.Samples.Num();++I)
-                if(!FRobotMotionPlanner::Edge(R.Trial.Samples[I-1],R.Trial.Samples[I],
-                    [&](const TArray<double>& Q){return MotionScene.Clear(*this,Q,Hit);}))
-                {
-                    WristCamera->AvoidanceState=Hit;++WristCamera->Detours;R.Trial={};
-                    UE_LOG(LogTemp,Display,TEXT("DEPTH_REPLAN robot=%s preset=%s obstacle=%s"),*GetName(),*FactoryRouteId,*Hit);
-                    return false;
-                }
-            return true;
-        };
         TArray<double> ApproachPosture;
         const bool GuardedPickup=bGuardApproach && !R.bLinear && !R.bJointOnly;
         FString TaughtId=FactoryRouteId;
-        bool Taught=FactoryTaughtRoute::Load(TaughtId,R,Definitions,GuardedPickup?&ApproachPosture:nullptr);
+        bool Taught=FactoryTaughtRoute::Load(TaughtId,R,Definitions,ToolInLastJointCm,GuardedPickup?&ApproachPosture:nullptr);
         if(!Taught && GuardedPickup && !TaughtId.IsEmpty())
         {
             // The previous operation can release at the hub or finish at home.
             // Both programs must match the measured base, target, TCP and six joints.
             TaughtId+=TEXT("_from_home");
-            Taught=FactoryTaughtRoute::Load(TaughtId,R,Definitions,nullptr,true);
+            Taught=FactoryTaughtRoute::Load(TaughtId,R,Definitions,ToolInLastJointCm,nullptr,true);
         }
         if(Taught && GuardedPickup)
         {
@@ -209,10 +376,20 @@ bool ARobotArm::AdvanceMotionPlanning()
             R.Trial.SetDuration(Definitions);
             R.Trial.Duration=FMath::Max(RecordedDuration,R.Trial.Duration);
         }
-        if(Taught && SafeInCurrentScene())
+        if(Taught)
         {
-            if(R.bRecheckingTaughtRoute)
+            if(R.bMonitorFastTransit)
             {
+                if(AdmitFastTransit(TaughtId,true))return true;
+                R.bRecheckingTaughtRoute=true;
+            }
+            if(R.bRecheckingTaughtRoute || bGuardApproach)
+            {
+                // The same 0.25 degree edge samples are already serviced by Check.
+                // Rechecking them synchronously first stalled the entire frame.
+                R.bPresetEdgesOnly=!R.bRecheckingTaughtRoute;
+                R.bRecheckingTaughtRoute=true;
+                if(!ApproachPosture.IsEmpty())R.Seeds.Insert(MoveTemp(ApproachPosture),0);
                 R.bAssemblyPath=true;R.AssemblyDuration=R.Trial.Duration;
                 R.Trial.bAssemblyPath=true;R.Phase=FRobotMotionRequest::EPhase::Check;
                 return true;
@@ -221,7 +398,7 @@ bool ARobotArm::AdvanceMotionPlanning()
             UE_LOG(LogTemp,Display,TEXT("FACTORY_TAUGHT_ROUTE %s"),*TaughtId);
             PendingMotion.Reset();LastStatus=TEXT("검증 경로 · PID 추종");return true;
         }
-        R.bRecheckingTaughtRoute=false;
+        R.bMonitorFastTransit=false;R.bRecheckingTaughtRoute=false;
         if(!ApproachPosture.IsEmpty())R.Seeds.Insert(MoveTemp(ApproachPosture),0);
         ++PlannedRouteCount;
     }
@@ -250,7 +427,9 @@ bool ARobotArm::AdvanceMotionPlanning()
             if(R.bRecheckingTaughtRoute)
             {
                 UE_LOG(LogTemp,Display,TEXT("FACTORY_PRESET_REPLAN robot=%s route=%s reason=%s"),*GetName(),*FactoryRouteId,*R.Failure);
+                if(bGuardApproach && WristCamera){WristCamera->AvoidanceState=R.Failure;++WristCamera->Detours;}
                 ++PlannedRouteCount;
+                R.bPresetEdgesOnly=false;
                 R.bRecheckingTaughtRoute=false;
             }
             R.bVerifiedReplay=false;R.bAssemblyPath=false;R.bTriedTaughtRoute=true;
@@ -269,7 +448,44 @@ bool ARobotArm::AdvanceMotionPlanning()
         R.Trial.Duration=R.NominalDuration*FMath::Pow(1.5,R.Scale);
         R.Phase=FRobotMotionRequest::EPhase::Preview;
     };
-    // Each iteration performs one IK solve, collision sample or servo step.
+    // A single frame-local snapshot for both joint-edge checks and 120 Hz
+    // prediction. Never retain it across a frame, scene change or new job.
+    constexpr int32 BatchWidth=10;
+    using FSampleBatch=TArray<TArray<double>,TInlineAllocator<BatchWidth>>;
+    const bool BatchDoor=LimitFrame && !bWheelTool && ChaosPhysics && ChaosPhysics->Active() &&
+        FPlatformMisc::NumberOfCores()>=4 && !MotionScene.DepthObstacle.IsValid() &&
+        MotionScene.IsGeometryReady();
+    // Preserve the optical survey of the pickup. Guarded legs prohibit tool
+    // contact even with the selected load. Workers own no scene objects.
+    const bool CheckPickup=MotionScene.bGuardApproach;
+    TSharedPtr<const FRobotMotionScene::FFrozenCheck,ESPMode::ThreadSafe> Frozen;
+    auto CheckBatch=[&](const FSampleBatch& Qs)
+    {
+        const int32 Count=Qs.Num();
+        if(!BatchDoor || Count<3)
+        {
+            for(const auto& Q:Qs)if(!MotionScene.Clear(*this,Q,R.Failure))return false;
+            return true;
+        }
+        if(!Frozen)
+        {
+            MotionScene.FreezeForPlanning(*this);
+            Frozen=MoveTemp(MotionScene.PlanningGeometry);
+        }
+        bool Passed[BatchWidth]={};
+        if(Frozen)ParallelFor(Count,[&](int32 Index)
+        {
+            FString LocalIssue;
+            const TOptional<bool> Verdict=(*Frozen)(Qs[Index],CheckPickup,!CheckPickup,LocalIssue);
+            Passed[Index]=Verdict.IsSet() && Verdict.GetValue();
+        },EParallelForFlags::Unbalanced);
+        // Reconcile uncertain volumes and potential contacts in order on
+        // the live scene. A blocked sample rejects the whole candidate.
+        for(int32 Index=0;Index<Count;++Index)
+            if(!Passed[Index] && !MotionScene.Clear(*this,Qs[Index],R.Failure))return false;
+        return true;
+    };
+    // Each iteration performs one IK solve or a bounded group of samples.
     // A single geometry query can exceed the soft slice; no multi-second nested
     // search or complete 120 Hz simulation runs inside an EnterMove call.
     do
@@ -386,10 +602,21 @@ bool ARobotArm::AdvanceMotionPlanning()
             if(R.Edge+1>=R.Trial.Samples.Num())
             {
                 R.Trial.SetDuration(Definitions,R.bLinear?R.LinearPeakSpeedCmPerSecond:10.);
-                // A measured assembly/withdrawal uses a conservative 50 mm/s
-                // peak TCP speed. Slower physical motion, unchanged tolerances.
+                // A single unloaded joint chord can coast between ramps. Its
+                // acceleration and velocity limits also apply on a return.
+                // Preserve any recorded/planner floor and all guarded strokes.
+                if(!R.bLinear && !bMotionHolding && !bGuardApproach && !R.bAssemblyPath &&
+                    ChaosPhysics && ChaosPhysics->Active() && R.Trial.Samples.Num()==2 &&
+                    FVector::DistSquared(R.From.GetLocation(),R.Goal.GetLocation())>FMath::Square(50.))
+                    R.Trial.SetCruiseDuration(Definitions);
+                // Linear strokes keep the measured task-specific TCP cap.
                 if(R.bLinear&&ChaosPhysics&&ChaosPhysics->Active())
                     R.Trial.Duration=FMath::Max(R.Trial.Duration,1.875*FVector::Distance(R.From.GetLocation(),R.Goal.GetLocation())/R.LinearPeakSpeedCmPerSecond);
+                if(R.bPresetEdgesOnly)
+                {
+                    R.Trial.Duration=FMath::Max(R.Trial.Duration,R.AssemblyDuration);
+                    Install();PendingMotion.Reset();LastStatus=TEXT("검증 경로 · PID 추종");return true;
+                }
                 if(R.bVerifiedReplay)
                 {
                     // All edges have cleared the current CAD scene. Keep the proven
@@ -397,26 +624,55 @@ bool ARobotArm::AdvanceMotionPlanning()
                     R.Trial.Duration=FMath::Max(R.Trial.Duration,R.AssemblyDuration);
                     Install();PendingMotion.Reset();LastStatus=TEXT("왕복 검증 구간 재사용");return true;
                 }
+                // Time the final loaded approach before rehearsal. Leave
+                // headroom for the controller to settle across frame changes.
+                if(!R.bLinear && bMotionHolding && !bWheelTool && !R.bAssemblyPath &&
+                    ChaosPhysics && ChaosPhysics->Active())
+                {
+                    const double PadArc=FVector::Dist(R.From.GetLocation(),R.Goal.GetLocation())+
+                        25.*R.From.GetRotation().AngularDistance(R.Goal.GetRotation());
+                    if(PadArc>5. && PadArc<55.)
+                        R.Trial.Duration=FMath::Max(R.Trial.Duration,1.875*PadArc/21.);
+                }
+                if(R.bLinear && !bWheelTool && !R.bAssemblyPath && FactoryRouteId.IsEmpty() &&
+                    ChaosPhysics && ChaosPhysics->Active() && (bMotionHolding || R.bOpenWithdrawalEnd))
+                {
+                    // Short pad release, correction and recovery strokes keep
+                    // their original profiles. Rehearse the retimed path.
+                    if(R.LinearPeakSpeedCmPerSecond>=5. && R.Trial.RetimeDoorStroke(Definitions,R.LinearPeakSpeedCmPerSecond))
+                        UE_LOG(LogTemp,Display,TEXT("DOOR_SMOOTH_STROKE held=%d duration=%.3f peak_cm_s=%.2f"),
+                            bMotionHolding,R.Trial.Duration,R.LinearPeakSpeedCmPerSecond);
+                }
                 R.NominalDuration=FMath::Max(R.Trial.Duration,R.AssemblyDuration);R.Scale=0;StartPreview();continue;
             }
             const auto& A=R.Trial.Samples[R.Edge];const auto& B=R.Trial.Samples[R.Edge+1];
             if(!R.EdgeSteps)
             {double Travel=0;for(int J=0;J<6;++J)Travel+=FMath::Abs(B[J]-A[J]);R.EdgeSteps=FMath::Max(1,FMath::CeilToInt(Travel/FMath::DegreesToRadians(.25)));}
-            auto Q=A;for(int J=0;J<6;++J)Q[J]=FMath::Lerp(A[J],B[J],double(R.EdgeSample)/R.EdgeSteps);
-            if(R.bLinear)
+            FSampleBatch Samples;
+            bool InBounds=true;
+            const int32 Count=BatchDoor?FMath::Min3(BatchWidth,R.EdgeSteps-R.EdgeSample+1,
+                int32(FRobotMotionRequest::MaxRequestOperations-R.PlanningOperations+1)):1;
+            for(int32 N=0;N<Count;++N)
             {
-                FTransform TCP;FRobotKinematics::ForwardKinematics(Definitions,Q,ToolInLastJointCm,TCP);
-                const FTransform WorldTCP=TCP*R.Base;
-                if(!R.Trial.InCorridor(WorldTCP,.05,ChaosPhysics&&ChaosPhysics->Active()?.5:.1))
+                if(N){++SliceOperations;++R.PlanningOperations;}
+                auto Q=A;for(int J=0;J<6;++J)Q[J]=FMath::Lerp(A[J],B[J],double(R.EdgeSample)/R.EdgeSteps);
+                if(R.bLinear)
                 {
-                    const double OffsetMm=10.*FMath::PointDistToSegment(WorldTCP.GetLocation(),R.From.GetLocation(),R.Goal.GetLocation());
-                    const double AngleDeg=FMath::RadiansToDegrees(WorldTCP.GetRotation().AngularDistance(R.Goal.GetRotation()));
-                    R.Failure=FString::Printf(TEXT("직선/자세 유지 오차 초과 · 구간 %d 표본 %d/%d · %.3fmm / %.3f도"),R.Edge,R.EdgeSample,R.EdgeSteps,OffsetMm,AngleDeg);
-                    NextCandidate();continue;
+                    FTransform TCP;FRobotKinematics::ForwardKinematics(Definitions,Q,ToolInLastJointCm,TCP);
+                    const FTransform WorldTCP=TCP*R.Base;
+                    if(!R.Trial.InCorridor(WorldTCP,.05,ChaosPhysics&&ChaosPhysics->Active()?.5:.1))
+                    {
+                        const double OffsetMm=10.*FMath::PointDistToSegment(WorldTCP.GetLocation(),R.From.GetLocation(),R.Goal.GetLocation());
+                        const double AngleDeg=FMath::RadiansToDegrees(WorldTCP.GetRotation().AngularDistance(R.Goal.GetRotation()));
+                        R.Failure=FString::Printf(TEXT("직선/자세 유지 오차 초과 · 구간 %d 표본 %d/%d · %.3fmm / %.3f도"),R.Edge,R.EdgeSample,R.EdgeSteps,OffsetMm,AngleDeg);
+                        InBounds=false;break;
+                    }
                 }
+                Samples.Add(MoveTemp(Q));
+                ++R.EdgeSample;
             }
-            if(!MotionScene.Clear(*this,Q,R.Failure)){NextCandidate();continue;}
-            if(++R.EdgeSample>R.EdgeSteps){++R.Edge;R.EdgeSample=R.EdgeSteps=0;}
+            if(!InBounds || !CheckBatch(Samples)){NextCandidate();continue;}
+            if(R.EdgeSample>R.EdgeSteps){++R.Edge;R.EdgeSample=1;R.EdgeSteps=0;}
             continue;
         }
         if(R.Phase==FRobotMotionRequest::EPhase::Preview)
@@ -452,7 +708,11 @@ bool ARobotArm::AdvanceMotionPlanning()
             }
             FRobotKinematics::ForwardKinematics(Definitions,Q,ToolInLastJointCm,TCP);
             if(!R.Trial.InCorridor(TCP*R.Base)){Safe=false;R.Failure=TEXT("PID 예측에서 삽입 각도/직선 허용 오차 초과");}
-            if(Safe)
+            // In the Chaos branch Q is exactly Ref. All joint edges were
+            // swept in Check, and live tracking checks both command and actual
+            // in an assembly. Keep FK/line checks; avoid a second mesh sweep.
+            const bool SweptReference=R.bAssemblyPath && ChaosPhysics && ChaosPhysics->Active();
+            if(Safe && !SweptReference)
             {
                 // Do not repeat expensive CAD intersection tests at effectively
                 // identical settling poses. Servo/corridor checks still run at
@@ -464,8 +724,31 @@ bool ARobotArm::AdvanceMotionPlanning()
                 if(R.PreviewGeometryAngles.IsEmpty()||Settled||Travel>=FMath::DegreesToRadians(.1)
                     ||FVector::Distance(WorldTCP.GetLocation(),R.PreviewGeometryTCP.GetLocation())>=.1)
                 {
-                    Safe=MotionScene.Clear(*this,Q,R.Failure);
+                    FSampleBatch Samples;
+                    Samples.Add(Q);
                     R.PreviewGeometryAngles=Q;R.PreviewGeometryTCP=WorldTCP;
+                    // Chaos previews exactly the reference. Collect the same
+                    // samples in order; every 120 Hz TCP corridor test remains.
+                    for(int32 K=1;BatchDoor && !Settled && K<24 && Samples.Num()<BatchWidth &&
+                        R.PlanningOperations<FRobotMotionRequest::MaxRequestOperations;++K)
+                    {
+                        ++SliceOperations;++R.PlanningOperations;R.PreviewTime+=Dt;
+                        R.Trial.Reference(R.PreviewTime,Ref,Feed);
+                        FTransform Ahead;
+                        if(!FRobotKinematics::ForwardKinematics(Definitions,Ref,ToolInLastJointCm,Ahead) ||
+                            !R.Trial.InCorridor(Ahead*R.Base))
+                        {R.Failure=TEXT("PID 예측에서 삽입 각도/직선 허용 오차 초과");Safe=false;break;}
+                        Settled=R.PreviewTime>=R.Trial.Duration;
+                        double Arc=0.;
+                        for(int32 J=0;J<6;++J)Arc+=FMath::Abs(Ref[J]-R.PreviewGeometryAngles[J]);
+                        const FTransform At=Ahead*R.Base;
+                        if(Settled || Arc>=FMath::DegreesToRadians(.1) ||
+                           FVector::Dist(At.GetLocation(),R.PreviewGeometryTCP.GetLocation())>=.1)
+                        {
+                            Samples.Add(Ref);R.PreviewGeometryAngles=Ref;R.PreviewGeometryTCP=At;
+                        }
+                    }
+                    Safe=Safe && CheckBatch(Samples);
                 }
             }
             if(!Safe||(!Settled&&R.PreviewTime>R.Trial.Duration+3))

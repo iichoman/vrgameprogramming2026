@@ -152,6 +152,16 @@ FQuat SmallRotationQuat(const FVector& Vector)
     return FQuat(Vector.X*K,Vector.Y*K,Vector.Z*K,FMath::Cos(.5*Angle));
 }
 
+// Speed in cm/s or rad/s given usable distance, worst-case reaction time
+// and available deceleration. The same inequality is used for a loaded
+// interval and for a transition to a non-zero speed at its far end.
+double TravelSpeedBeforeStop(double Room,double Brake,double Delay,double Exit=0.)
+{
+    if(!(Room>0.) || !(Brake>0.) || !(Delay>=0.) || !(Exit>=0.))return 0.;
+    const double Reaction=Brake*Delay;
+    return FMath::Sqrt(Reaction*Reaction+Exit*Exit+2.*Brake*Room)-Reaction;
+}
+
 // Parameterize translation and rotation on the same rigid-body interval. The
 // farthest point travels at most Length cm over it. Bound the reference lead
 // against the measured pose even when two successive intervals share a tangent.
@@ -193,7 +203,7 @@ struct FSeatRouteSpan
         if(Length<UE_KINDA_SMALL_NUMBER){Feed=0.;return 1.;}
         const double Remaining=Length*(1.-Fraction);
         // Leave one command interval for braking at the end of a short span.
-        const double Brake=FMath::Sqrt(FMath::Square(Accel*Dt)+FMath::Square(EndFeed)+2.*Accel*Remaining)-Accel*Dt;
+        const double Brake=TravelSpeedBeforeStop(Remaining,Accel,Dt,EndFeed);
         const double AngularLimit=TurnRadians>UE_SMALL_NUMBER?FMath::DegreesToRadians(TurnLimitDegS)*Length/TurnRadians:Cruise;
         Feed=FMath::Min3(Feed+Accel*Dt,FMath::Min(Cruise,AngularLimit),Brake);
         const double Next=FMath::Clamp(FMath::Min(Fraction+Feed*Dt/Length,MeasuredFraction+LeadCm/Length),Fraction,1.);
@@ -1463,9 +1473,13 @@ bool FFactoryModuleStation::Handles(const FString& Id)
 
 namespace
 {
-FString P2SeatRoute(const FString& Id)
+FString P2SeatRoute(const FString& Id,bool WithFrontSeats=true)
 {
-    return FPaths::ProjectContentDir()/TEXT("DigitalTwin/Routes/P2")/(TEXT("seat_")+FPaths::MakeValidFileName(Id.RightChop(7))+TEXT(".route"));
+    FString Directory=FPaths::ProjectContentDir()/TEXT("DigitalTwin/Routes/P2");
+    // Commissioned with both measured front seats in place. The original
+    // route remains an independently checkable alternative for other setups.
+    if(WithFrontSeats && Id==AFactoryFoldingBench::PartId)Directory/=TEXT("InstalledFrontSeats");
+    return Directory/(TEXT("seat_")+FPaths::MakeValidFileName(Id.RightChop(7))+TEXT(".route"));
 }
 
 bool CommissionFrontSeat()
@@ -1558,7 +1572,7 @@ bool ReadWriteSeatSetup(FArchive& Ar,const FFactoryChaosPart& Part,const FTransf
     const double Expected[]={S.Travel,S.Approach,S.Return,S.PositionMm,S.AngleDeg,S.Friction,S.GripN,S.VacuumPa,LoadKg};
     Ar<<Format<<Geometry;
     if(Format!=0x53454137)return false;
-    if(Geometry!=ExpectedGeometry)
+    if(!UFactoryCollisionShape::MatchesSourceGeometry(ExpectedGeometry,Geometry))
     {
         // Keep only the car-relative seed after a new collision cook.
         // The current body, grip, neighbours and connected IK are replanned.
@@ -1588,8 +1602,10 @@ bool ReadWriteSeatSetup(FArchive& Ar,const FFactoryChaosPart& Part,const FTransf
         if(!FMath::IsFinite(V))return false;
         if(!FMath::IsNearlyEqual(V,Setting,1.e-8))
         {
-            if(!SettingsMatch)return false;
-            *SettingsMatch=false;
+            if(!StartMatch)return false;
+            // Revalidate the stored geometric corridor and solve the approach
+            // for the current load, drive rate and grip settings.
+            *StartMatch=false;
         }
     }
     return !Ar.IsError();
@@ -1624,7 +1640,11 @@ bool FFactoryModuleStation::ResumeCheckpoint(bool Replacement,FString& Why)
     {
         const auto At=FaultPhase.GetValue();FaultPhase.Reset();Next(At);
     }
-    bHoldingStop=false;Error.Reset();Stable=Elapsed=NoProgressSeconds=0.;
+    bReplanAfterPause=Phase==EPhase::Traverse && bTimedSeatRoute && SeatWaypoint>0 &&
+        (PartId==TEXT("module:Seat_Front_L") || PartId==TEXT("module:Seat_Front_R"));
+    bHoldingStop=false;Error.Reset();Stable=Elapsed=NoProgressSeconds=MountDeviationSeconds=0.;
+    BestGoalDistanceCm=TNumericLimits<double>::Max();
+    DepthHoldStarted=-1.;DepthVia.Reset();
     SeatReplan.Reset();ReplansAtKnot=0;LastReplanClock=-1.;
     DampingAttempts=0;ContactRetries=0;LastLinkTime=-1.;
     if(Tool.IsValid())Reference=Tool->Body->GetComponentTransform();
@@ -1752,6 +1772,26 @@ bool LoadSeatProgram(const FString& File,const FFactoryChaosPart& Part,const FTr
 
 #include "FactoryFrontSeatPlanning.inl"
 
+// Verify a short correction from the sensed workpiece pose. Include the carried
+// hulls, wrist shoe and arm links over translation and rotation.
+static bool ClearMeasuredSeatStroke(const FFactorySeatClearance& Scene,const AFactoryCabinArm& Arm,
+    const AFactoryPhysicsBody& Load,const AFactoryPhysicsBody& Wrist,const FTransform& Grip,
+    const FTransform& From,const FTransform& To,const FVector& Centre,double Radius,double Gap,FString& Blocker)
+{
+    if(!Scene.HasTransitGap(From,To,Centre,Gap,Blocker))return false;
+    const double Arc=FVector::Dist(From.TransformPosition(Centre),To.TransformPosition(Centre))+
+        Radius*From.GetRotation().AngularDistance(To.GetRotation());
+    const int32 Steps=FMath::Max(1,FMath::CeilToInt(Arc/.75));
+    for(int32 Sample=0;Sample<=Steps;++Sample)
+    {
+        const FTransform Pose=BlendAtCenter(From,To,Centre,double(Sample)/Steps);
+        const FTransform Shoe=Grip*Pose;
+        if(!Arm.LoadPathClear(Shoe,&Wrist,Blocker,&Load,&Pose) ||
+            Scene.Blocked(FTransform(FVector(0,0,14))*Shoe,FVector(3.,3.,13.),nullptr,Blocker))return false;
+    }
+    return true;
+}
+
 // Reconnect the actual held seat to its next datum. The solver keeps the
 // original grip and tries a direct edge before translation / attitude detours.
 // Only advance a small slice per frame: scene queries access live UE objects.
@@ -1760,7 +1800,9 @@ struct FFactorySeatReplan
     FFactorySeatClearance Scene;
     FTransform From,To,Grip,Car,HoldPose;
     FVector Centre;
-    double Radius,MinimumGap,HoldSeconds=0.;
+    double Radius,MinimumGap,UnsettledSeconds=0.;
+    double ClearBrakeSeconds=0.,LastBrakeSample=-1.;
+    int32 MeasuredRestarts=0;
     bool bSampledStart=false;
     int32 GoalIndex=INDEX_NONE;
     int32 Candidate=0,Edge=0,Sample=0,Steps=0;
@@ -1778,12 +1820,13 @@ struct FFactorySeatReplan
         Via.Reset();
         Gaps[0]=Gaps[1]=0.;
         bSampledStart=false;
+        ClearBrakeSeconds=0.;LastBrakeSample=-1.;
     }
 
     enum class EResult { Pending, Found, Blocked };
     EResult Advance(const AFactoryCabinArm& Arm,const AFactoryPhysicsBody& Load,const AFactoryPhysicsBody& Wrist)
     {
-        const double Deadline=FPlatformTime::Seconds()+.0015;
+        int32 RemainingProbes=12;
         do
         {
             if(Candidate>=19)return EResult::Blocked;
@@ -1821,7 +1864,7 @@ struct FFactorySeatReplan
                 if(Edge==1 || !Via.IsSet())return EResult::Found;
                 ++Edge;Sample=0;
             }
-        }while(FPlatformTime::Seconds()<Deadline);
+        }while(--RemainingProbes>0);
         return EResult::Pending;
     }
 };
@@ -1874,6 +1917,24 @@ struct FFactorySeatDockPlan
 namespace
 {
 constexpr double SeatClearanceBands[]={24.,12.,8.,4.,2.,1.2,.8};
+// Larger required clearances contain every smaller margin. Only return an
+// explicitly tested band; keep the full continuous sweep at the chosen margin.
+double LargestSeatClearance(double Cap, TFunctionRef<bool(double)> Clear)
+{
+    int32 First=0, Last=UE_ARRAY_COUNT(SeatClearanceBands)-1;
+    while(First<=Last && SeatClearanceBands[First]>Cap) ++First;
+    if(First>Last) return 0.;
+    if(Clear(SeatClearanceBands[First])) return SeatClearanceBands[First];
+    ++First;
+    double Result=0.;
+    while(First<=Last)
+    {
+        const int32 Mid=(First+Last)/2;
+        if(Clear(SeatClearanceBands[Mid])) { Result=SeatClearanceBands[Mid]; Last=Mid-1; }
+        else First=Mid+1;
+    }
+    return Result;
+}
 }
 
 void FFactoryModuleStation::PrepareAtDock(FFactoryChaosPart& Part,const FTransform& Dock,AFactoryCabinArm& Robot,
@@ -1897,7 +1958,7 @@ void FFactoryModuleStation::PrepareAtDock(FFactoryChaosPart& Part,const FTransfo
     Plan->Dock=Dock;Plan->Rack=Part.SupplyDatum;Plan->ArmBase=Robot.WorkFrame();
     Plan->Scene=MakeShared<FFactorySeatClearance>(*Part.Rigid.Get(),Part.SupplyDatum,Part.MountInVehicle*Dock,BodyFrames);
     const FVector Centre=Part.Rigid->ShapeInVisual.GetLocation();
-    const bool Smooth=AllowRepair && Part.Id.StartsWith(TEXT("module:Seat_Front_"));
+    const bool Smooth=AllowRepair && Program.Samples.IsEmpty() && Part.Id.StartsWith(TEXT("module:Seat_Front_"));
     Plan->Pending=Async(EAsyncExecution::ThreadPool,[Scene=Plan->Scene,Path=Program.Ingress,Dock,Centre,AllowRepair,Smooth]()
     {
         FFactorySeatDockPlan::FResult Result;
@@ -1936,9 +1997,9 @@ void FFactoryModuleStation::PrepareAtDock(FFactoryChaosPart& Part,const FTransfo
         for(int32 I=1;I<Result.Path.Num()-1;++I)
         {
             FString Obstacle;
-            for(double Gap:SeatClearanceBands)
-                if(Scene->HasTransitGap(Result.Path[I-1]*Dock,Result.Path[I]*Dock,Centre,Gap+FFactorySeatDockPlan::PoseReserveCm,Obstacle))
-                {Result.Gaps[I]=Gap;break;}
+            const FTransform From=Result.Path[I-1]*Dock, To=Result.Path[I]*Dock;
+            Result.Gaps[I]=LargestSeatClearance(SeatClearanceBands[0],[&](double Gap)
+                {return Scene->HasTransitGap(From,To,Centre,Gap+FFactorySeatDockPlan::PoseReserveCm,Obstacle);});
         }
         Result.Seconds=FPlatformTime::Seconds()-Start;
         return Result;
@@ -2063,17 +2124,24 @@ bool FFactoryModuleStation::ReadRoute(const FFactoryChaosPart& Part,const AFacto
             }
         Previous=Next;
     }
-    // Commission the right-hand opening with the 3->4 attitude change
+    // Commission the door opening with the 3->4 attitude change
     // performed outboard. Derive the angle from the stored seat programme.
     // Replacing an in-door turn changes the swept load AND every robot link.
-    if(Proven && Part.Id==TEXT("module:Seat_Front_R") && Ingress.Num()>4 &&
-        FParse::Param(FCommandLine::Get(),TEXT("FactorySeatSurvey")) &&
+    const bool LeftStudy=Part.Id==TEXT("module:Seat_Front_L") &&
+        FParse::Param(FCommandLine::Get(),TEXT("FactoryModuleStationTest")) &&
+        FParse::Param(FCommandLine::Get(),TEXT("FactoryTeachLeftOpening"));
+    if(Proven && (Part.Id==TEXT("module:Seat_Front_R") || LeftStudy) && Ingress.Num()>8 &&
+        (LeftStudy || FParse::Param(FCommandLine::Get(),TEXT("FactorySeatSurvey"))) &&
         Ingress[3].GetRotation().AngularDistance(Ingress[4].GetRotation())>FMath::DegreesToRadians(3.))
     {
         TArray<AFactoryCabinArm::FElbowSample> Hints;
         Hints.SetNum(Ingress.Num()+1);
         for(const auto& S:Samples)if(Hints.IsValidIndex(S.Leg-100))Hints[S.Leg-100]=S;
         const FFactorySeatClearance SearchScene(*Part.Rigid.Get(),Tool.Get(),Part.MountInVehicle*PlanningVehicle);
+        const TArray<double> Fractions=LeftStudy?TArray<double>{1.,.75,.5}:TArray<double>{1.};
+        const TArray<double> Shifts=LeftStudy?TArray<double>{.8,1.6,0.}:TArray<double>{0.};
+        for(double Roll:Fractions)
+        for(double Shift:Shifts)
         for(double ExtraOut:{0.,6.,12.})
         {
             auto Ahead=Ingress;
@@ -2081,23 +2149,29 @@ bool FFactoryModuleStation::ReadRoute(const FFactoryChaosPart& Part,const AFacto
             {
                 FVector Anchor=Ingress[J].TransformPosition(Centre);
                 if(J==3)Anchor.Y+=SeatSide(Part.Id)*ExtraOut;
-                Ahead[J].SetRotation(Ingress[4].GetRotation());
+                Ahead[J].SetRotation(FQuat::Slerp(Ingress[J].GetRotation(),Ingress[4].GetRotation(),Roll).GetNormalized());
                 Ahead[J].SetLocation(Anchor-Ahead[J].TransformVector(Centre));
             }
             bool Clear=true;
-            for(int32 J=2;J<=4 && Clear;++J)
-                Clear=SearchScene.HasTransitGap(Ahead[J-1]*PlanningVehicle,Ahead[J]*PlanningVehicle,Centre,.8,Obstacle);
+            if(LeftStudy)
+            {
+                constexpr double Blend[]={.5,1.,1.,1.,.6,.25};
+                for(int32 J=2;J<=7;++J)Ahead[J].AddToTranslation(FVector(-Shift*Blend[J-2],0.,0.));
+            }
+            for(int32 J=2;J<=(LeftStudy?8:4) && Clear;++J)
+                Clear=SearchScene.HasTransitGap(Ahead[J-1]*PlanningVehicle,Ahead[J]*PlanningVehicle,Centre,LeftStudy?1.05:.8,Obstacle);
             FSeatObstruction FirstHit;
             TArray<FTransform> RevisedExit;
             if(Clear && SeatWristClears(*Part.Rigid.Get(),Vehicle,FinalInVehicle*PlanningVehicle,Contact,Tool.Get(),*Arm.Get(),
-                Obstacle,FirstHit,SearchScene,RevisedExit,Ahead,Hints))
+                Obstacle,FirstHit,SearchScene,RevisedExit,Ahead,Hints,INDEX_NONE,LeftStudy?&Samples:nullptr))
             {
                 IngressInVehicle=MoveTemp(Ahead);ExitInVehicle=MoveTemp(RevisedExit);Surface=Contact;
-                UE_LOG(LogTemp,Display,TEXT("SEAT_OUTBOARD_TURN %s out_cm=%.1f"),*Part.Id,ExtraOut);
+                UE_LOG(LogTemp,Display,TEXT("SEAT_OUTBOARD_TURN %s out_cm=%.1f advance=%.2f rear_cm=%.2f"),*Part.Id,ExtraOut,Roll,Shift);
                 return true;
             }
         }
         UE_LOG(LogTemp,Display,TEXT("SEAT_OUTBOARD_TURN_REJECTED %s obstacle=%s"),*Part.Id,*Obstacle);
+        if(LeftStudy)return false;
     }
     if(!StartMatch)
     {
@@ -2144,6 +2218,57 @@ bool FFactoryModuleStation::ReadRoute(const FFactoryChaosPart& Part,const AFacto
     return true;
 }
 
+AFactoryPhysicsBody* FFactoryModuleStation::CreateParkedTool(AActor* Owner, AFactoryCabinArm& Arm, const FTransform& DriveBase)
+{
+    FActorSpawnParameters Spawn;
+    Spawn.Owner = Owner;
+    Spawn.ObjectFlags |= RF_Transient;
+    Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    auto* Tool = Owner->GetWorld()->SpawnActor<AFactoryPhysicsBody>(Spawn);
+    if (!Tool) return nullptr;
+    Tool->PartId = TEXT("module_station/tool");
+    // The wrist origin is at the shoe center; the symmetric box is only its broad-phase envelope.
+    const FVector DomeCentre=Arm.WristCamera->LensInWristCm;
+    const double DomeRadius=50.*Arm.WristCamera->GetRelativeScale3D().GetAbsMax();
+    const FVector ToolExtent=FVector(6,6,27).ComponentMax(DomeCentre.GetAbs()+FVector(DomeRadius));
+    Tool->ConfigureBox(DriveBase, ToolExtent, 12., false);
+    auto* Shape = Cast<UFactoryCollisionShape>(Tool->Body.Get());
+    auto* MeshAsset = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
+    if (!Shape || !MeshAsset) { Tool->Destroy(); return nullptr; }
+    auto AddCylinder = [&](const FName Name, double Diameter, double Length, double CenterZ)
+    {
+        auto* Mesh = NewObject<UStaticMeshComponent>(Tool,Name,RF_Transient);
+        Tool->AddInstanceComponent(Mesh);
+        Mesh->SetMobility(EComponentMobility::Movable);
+        Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        Mesh->SetupAttachment(Tool->Body);
+        Mesh->SetStaticMesh(MeshAsset);
+        Mesh->SetRelativeScale3D(FVector(Diameter,Diameter,Length)/100.);
+        Mesh->SetRelativeLocation(FVector(0,0,CenterZ));
+        Mesh->RegisterComponent();
+    };
+    AddCylinder(TEXT("ContactShoe"),12.,2.,0.);
+    AddCylinder(TEXT("WristExtension"),6.,26.,14.);
+    // A recessed camera occupies material already represented by the spindle.
+    // Adding an overlapping volume would count its mass and inertia twice.
+    const bool InSpindle=DomeCentre.Size2D()+DomeRadius<=3. && DomeCentre.Z-DomeRadius>=1. && DomeCentre.Z+DomeRadius<=27.;
+    UStaticMeshComponent* CameraDome=nullptr;
+    if(!InSpindle)
+    {
+        CameraDome=NewObject<UStaticMeshComponent>(Tool,TEXT("CameraHousing"),RF_Transient);
+        Tool->AddInstanceComponent(CameraDome);CameraDome->SetupAttachment(Tool->Body);
+        CameraDome->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        CameraDome->SetStaticMesh(Arm.WristCamera->GetStaticMesh());
+        CameraDome->SetRelativeLocation(DomeCentre);
+        CameraDome->SetRelativeScale3D(Arm.WristCamera->GetRelativeScale3D());
+        CameraDome->RegisterComponent();
+    }
+    if (!Shape->UseComponentHulls(Tool->Body, FBox(-ToolExtent,ToolExtent))) { Tool->Destroy(); return nullptr; }
+    if(CameraDome)CameraDome->SetVisibility(false);
+    Tool->Body->SetMassOverrideInKg(NAME_None, 12., true);
+    return Tool;
+}
+
 bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehicle, FFactoryChaosPart& Part)
 {
     bSetupCompleted=false;
@@ -2154,6 +2279,7 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
     Arm=Factory->CabinArmFor(Part.Id);
     if(!Arm.IsValid()){Error=TEXT("담당 로봇 설비 누락");return false;}
     PartId = Part.Id;
+    TransitGapsCm.Reset();
     CushionOffsetInVehicle.Reset();
     CushionPitchDegrees=0.;
     const bool FrontSeat=PartId.Contains(TEXT("Seat_Front_")) && !PartId.EndsWith(TEXT("_Row"));
@@ -2208,8 +2334,16 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
             // installed neighbours and wrist. A newly assigned arm receives a new pickup.
             if(PlannedFront || Part.FoldingSeat.IsValid())
                 Found=ReadRoute(Part,Vehicle,Surface,P2SeatRoute(Part.Id),Search.PriorIngress,&Part.bUsedSeatRoute,PlannedFront);
+            if(Part.FoldingSeat.IsValid())
+            {
+                if(Found){UE_LOG(LogTemp,Display,TEXT("SEAT_BENCH_PROGRAM installed_front_seats part=%s"),*Part.Id);}
+                else Found=ReadRoute(Part,Vehicle,Surface,P2SeatRoute(Part.Id,false),Search.PriorIngress,&Part.bUsedSeatRoute);
+            }
             if(!Found)Found=ReadRoute(Part,Vehicle,Surface,Legacy,Search.PriorIngress,&Part.bUsedSeatRoute);
         }
+        if(!Found && PlannedFront && FParse::Param(FCommandLine::Get(),TEXT("FactoryModuleStationTest")) &&
+            FParse::Param(FCommandLine::Get(),TEXT("FactoryTeachLeftOpening")))
+        {Error=TEXT("외측 회전 시운전 · 차체와 로봇 링크의 연속 경로를 확인할 수 없습니다.");return false;}
         if(!Found && Automatic)
         {
             FStoredSeatProgram Seed;
@@ -2329,10 +2463,10 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
                     TransitGapsCm[I]=I<IngressInVehicle.Num()-3?.8:0.;
                     const double Prepared=Remaining.IsSet() && Part.DockMatchedBodies>0 ? Plan->Result.Gaps[I] : 0.;
                     if(Prepared>0.)++Part.DockPlannedSpans;
-                    for(double Gap:SeatClearanceBands)
-                        if((bTimedSeatRoute || Gap<=2.) && (Prepared<=0. || Gap<=Prepared) &&
-                            (Prepared>0.?Remaining.GetValue():Scene).HasTransitGap(From,To,Centre,Gap,Obstacle))
-                        {TransitGapsCm[I]=Gap;break;}
+                    const double Cap=FMath::Min(bTimedSeatRoute?SeatClearanceBands[0]:2.,Prepared>0.?Prepared:SeatClearanceBands[0]);
+                    const auto& Obstacles=Prepared>0.?Remaining.GetValue():Scene;
+                    const double Verified=LargestSeatClearance(Cap,[&](double Gap){return Obstacles.HasTransitGap(From,To,Centre,Gap,Obstacle);});
+                    if(Verified>0.) TransitGapsCm[I]=Verified;
                 }
                 else TransitGapsCm[I]=Scene.TransitGapCm(From,To,Centre);
                 if(I>First && (PartId.Contains(TEXT("Seat_Rear_Back_")) || (Bolster && TransitGapsCm[I]>0.)))
@@ -2405,53 +2539,8 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
     RackDistanceCm=FVector::Dist(PreviousToolPosition,PickupStandoff.GetLocation());
     Reference = DriveBase;
 
-    FActorSpawnParameters Spawn;
-    Spawn.Owner = Owner;
-    Spawn.ObjectFlags |= RF_Transient;
-    Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-    Tool = Owner->GetWorld()->SpawnActor<AFactoryPhysicsBody>(Spawn);
+    Tool = CreateParkedTool(Owner, *Arm.Get(), DriveBase);
     if (!Tool.IsValid()) return false;
-    Tool->PartId = TEXT("module_station/tool");
-    // Keep the component origin at the shoe center. Both shapes are cooked
-    // below, the symmetric extent is only the broad-phase component envelope.
-    const FVector DomeCentre=Arm->WristCamera->LensInWristCm;
-    const double DomeRadius=50.*Arm->WristCamera->GetRelativeScale3D().GetAbsMax();
-    const FVector ToolExtent=FVector(6,6,27).ComponentMax(DomeCentre.GetAbs()+FVector(DomeRadius));
-    Tool->ConfigureBox(DriveBase, ToolExtent, 12., false);
-    auto* Shape = Cast<UFactoryCollisionShape>(Tool->Body.Get());
-    auto* MeshAsset = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
-    if (!Shape || !MeshAsset) return false;
-    auto AddCylinder = [&](const FName Name, double Diameter, double Length, double CenterZ)
-    {
-        auto* Mesh = NewObject<UStaticMeshComponent>(Tool.Get(),Name,RF_Transient);
-        Tool->AddInstanceComponent(Mesh);
-        Mesh->SetMobility(EComponentMobility::Movable);
-        Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-        Mesh->SetupAttachment(Tool->Body);
-        Mesh->SetStaticMesh(MeshAsset);
-        Mesh->SetRelativeScale3D(FVector(Diameter,Diameter,Length)/100.);
-        Mesh->SetRelativeLocation(FVector(0,0,CenterZ));
-        Mesh->RegisterComponent();
-    };
-    AddCylinder(TEXT("ContactShoe"),12.,2.,0.);
-    AddCylinder(TEXT("WristExtension"),6.,26.,14.);
-    // A recessed camera occupies material already represented by the spindle.
-    // Adding an overlapping volume would count its mass and inertia twice.
-    const bool InSpindle=DomeCentre.Size2D()+DomeRadius<=3. && DomeCentre.Z-DomeRadius>=1. && DomeCentre.Z+DomeRadius<=27.;
-    UStaticMeshComponent* CameraDome=nullptr;
-    if(!InSpindle)
-    {
-        CameraDome=NewObject<UStaticMeshComponent>(Tool.Get(),TEXT("CameraHousing"),RF_Transient);
-        Tool->AddInstanceComponent(CameraDome);CameraDome->SetupAttachment(Tool->Body);
-        CameraDome->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-        CameraDome->SetStaticMesh(Arm->WristCamera->GetStaticMesh());
-        CameraDome->SetRelativeLocation(DomeCentre);
-        CameraDome->SetRelativeScale3D(Arm->WristCamera->GetRelativeScale3D());
-        CameraDome->RegisterComponent();
-    }
-    if (!Shape->UseComponentHulls(Tool->Body, FBox(-ToolExtent,ToolExtent))) return false;
-    if(CameraDome)CameraDome->SetVisibility(false);
-    Tool->Body->SetMassOverrideInKg(NAME_None, 12., true);
     Tool->EnableDynamics(true);
     Axes = AFactoryPhysicsBody::Connect(Owner, Tool->Body, nullptr, DriveBase);
     if (!Axes.IsValid()) return false;
@@ -2481,10 +2570,11 @@ bool FFactoryModuleStation::Initialize(AActor* Owner, AFactoryPhysicsBody& Vehic
 void FFactoryModuleStation::Next(EPhase NewPhase)
 {
     Phase = NewPhase;
+    MeasuredSeatQuarter=0;LastSeatQuarterSeconds=0.;
     bEmptyStrokeStarted=false;
     EmptyStrokeFraction=0.;
     RouteFeedCmS=0.;
-    Elapsed = Stable = 0;
+    Elapsed = Stable = MountDeviationSeconds = 0;
     BestGoalDistanceCm=TNumericLimits<double>::Max();
     NoProgressSeconds=0;
     static const TCHAR* Steps[] = {TEXT("빈 공구 상승"),TEXT("다음 공급대 상부로 이동"),TEXT("공급 대기점 하강"),
@@ -2513,10 +2603,40 @@ void FFactoryModuleStation::Drive(const FTransform& Goal, double Speed, double D
     // Limit command lead so a blocked tool cannot charge the spring over the
     // entire path. The solver transmits motor force/contact to its payload.
     const FVector Step = (Goal.GetLocation()-Reference.GetLocation()).GetClampedToMaxSize(Speed*Rate*Dt);
-    Reference.SetLocation(Actual.GetLocation() +
-        (Reference.GetLocation()+Step-Actual.GetLocation()).GetClampedToMaxSize(bSeatServo?.45:2.));
-    const double Angle = Reference.GetRotation().AngularDistance(Goal.GetRotation());
     const bool Timed=PreviousGuide && NextGuide && Dt>0.;
+    const FVector Requested=Reference.GetLocation()+Step-Actual.GetLocation();
+    FVector Limited=Requested.GetClampedToMaxSize(bSeatServo?.45:2.);
+    // A measured, nearly straight interior span can carry part of its
+    // forward velocity across the next command. Stop before a shared
+    // crossing and retain the original lead for corners and final docking.
+    const bool OpenSpan=Timed && bSeatServo && bTimedSeatRoute && Phase==EPhase::Traverse &&
+        SeatWaypoint>0 && SeatWaypoint+3<IngressInVehicle.Num() && SeatWaypoint+1!=FrontStopBefore &&
+        !SeatReplan && !DetourInVehicle.IsSet() && GuideFraction<.93 &&
+        TransitGapsCm.IsValidIndex(SeatWaypoint) && TransitGapsCm[SeatWaypoint]>=1.5 &&
+        PreviousGuide->GetRotation().AngularDistance(NextGuide->GetRotation())<FMath::DegreesToRadians(.08);
+    if(Timed && bSeatServo && (Phase==EPhase::Entry || OpenSpan) && Requested.SizeSquared()>.45*.45)
+    {
+        // The held wrist has a 4.5 mm spring limit. Account for motion that
+        // is already happening during this sample on an open transfer.
+        // A stationary/blocked wrist, lateral error, detour or reversal
+        // earns no extra travel. The actual motor force cap remains active.
+        const FVector Nominal=NextGuide->GetLocation()-PreviousGuide->GetLocation();
+        const FVector Axis=Nominal.GetSafeNormal();
+        const FVector Vel=Tool->Body->GetPhysicsLinearVelocity();
+        const double Along=Vel.Dot(Axis);
+        const double Demand=Requested.Dot(Axis);
+        const FVector SideError=Requested-Axis*Demand;
+        if(Along>0. && Along<60. && Demand>0. && SideError.SizeSquared()<.15*.15 &&
+            (Vel-Axis*Along).SizeSquared()<16. && !DepthVia.IsSet() && DepthHoldStarted<0.)
+        {
+            const double Coasting=OpenSpan?FMath::Min3(.15,.25*Along*Dt,.25*Nominal.Size()):
+                FMath::Min3(.70,.55*Along*Dt,.55*Nominal.Size());
+            const double Spring=FMath::Sqrt(FMath::Max(0.,.45*.45-SideError.SizeSquared()));
+            Limited=SideError+Axis*FMath::Min(Demand,Spring+Coasting);
+        }
+    }
+    Reference.SetLocation(Actual.GetLocation()+Limited);
+    const double Angle = Reference.GetRotation().AngularDistance(Goal.GetRotation());
     const double TurnSpeed=Timed?(bSeatServo?65.:110.):(bSeatServo?8.:28.);
     const double Alpha = Angle > UE_SMALL_NUMBER ? FMath::Min(1.,FMath::DegreesToRadians(TurnSpeed)*Rate*Dt/Angle) : 1.;
     Reference.SetRotation(FQuat::Slerp(Reference.GetRotation(),Goal.GetRotation(),Alpha).GetNormalized());
@@ -2536,6 +2656,39 @@ void FFactoryModuleStation::Drive(const FTransform& Goal, double Speed, double D
         Axes->SetAngularVelocityTarget(DriveBase.InverseTransformVectorNoScale(Turn)/(2.*PI));
     }
     Tool->Body->WakeAllRigidBodies();
+}
+
+bool FFactorySeatDwell::Sample(const AFactoryPhysicsBody& Load,const AFactoryPhysicsBody& Wrist,
+    double Clock,double Dt,double BudgetCm)
+{
+    const auto* Settings=UPhysicsSettings::Get();
+    const double Step=FMath::Min(Dt,double(Settings->MaxSubstepDeltaTime));
+    const double Interval=Clock-LastClock;
+    bool Quiet=LastClock>=0. && Interval>0. && Interval<=1.5*Dt && Dt>0. && Settings->bSubstepping &&
+        Dt<=Settings->MaxSubsteps*Settings->MaxSubstepDeltaTime+.0001;
+    LastClock=Clock;UnobservedCm=ObservedEdgeCmS=0.;
+    const AFactoryPhysicsBody* Bodies[]={&Load,&Wrist};
+    for(int32 I=0;I<2;++I)
+    {
+        const auto& Rigid=*Bodies[I]->Body;
+        const FVector Centre=Rigid.GetCenterOfMass();
+        const FQuat Rotation=Rigid.GetComponentQuat();
+        const double Radius=Rigid.GetScaledBoxExtent().Size()+FVector::Dist(Centre,Rigid.GetComponentLocation());
+        const double Speed=Rigid.GetPhysicsLinearVelocity().Size();
+        const double Spin=Rigid.GetPhysicsAngularVelocityInRadians().Size();
+        const double Edge=Speed+Radius*Spin;
+        const double Seen=FVector::Dist(PreviousCentres[I],Centre)+Radius*PreviousRotations[I].AngularDistance(Rotation);
+        PreviousCentres[I]=Centre;PreviousRotations[I]=Rotation;
+        ObservedEdgeCmS=FMath::Max(ObservedEdgeCmS,Seen/FMath::Max(.0001,Interval));
+        // A nearly static constrained body may retain a nonzero solver velocity
+        // at the last substep. Bound that motion separately from sampled travel.
+        const double SubstepTravel=Edge*Step+.5*FMath::Abs(Bodies[I]->GetWorld()->GetGravityZ())*Step*Step;
+        UnobservedCm=FMath::Max(UnobservedCm,SubstepTravel);
+        Quiet &= FMath::IsFinite(Edge) && FMath::IsFinite(Seen) && Speed<=1. && Spin<=.035 && Edge<=3.;
+    }
+    Quiet &= ObservedEdgeCmS<=.30 && UnobservedCm<=BudgetCm;
+    Duration=Quiet?Duration+Interval:0.;
+    return Duration>=.40;
 }
 
 void FFactoryModuleStation::SetLoadVelocityServo(bool Enable)
@@ -2578,11 +2731,27 @@ void FFactoryModuleStation::DriveLoadVelocity(const FFactoryChaosPart& Part,cons
     // At a settled sub-millimetre guide a five-per-second command only asks
     // for about 1 Nm at 0.013 degrees. Ramp feedback on the measured load
     // while keeping the configured joint force, torque and speed limits.
+    if(SeatReplan && !PreviousGoal)
+    {
+        // The gripped load can oscillate while the wrist encoder holds still.
+        // Dampen its measured twist through the wrist's finite motor drives.
+        LinearFeed-=.25*Load.Body->GetPhysicsLinearVelocityAtPoint(Centre);
+        AngularFeed-=.25*Load.Body->GetPhysicsAngularVelocityInRadians();
+    }
     const double P=FMath::Lerp(5.,20.,FineCorrection);
     const double I=FMath::Lerp(1.5,6.,FineCorrection);
-    const FVector Omega=(AngularFeed+P*Angle+I*LoadAngleIntegral).GetClampedToMaxSize(FMath::DegreesToRadians(4.));
+    // Let the damped wrist follow an already rate-limited feed. With
+    // a stationary guide the ordinary correction limits always apply.
+    const bool CruiseFeed=PreviousGoal && bTimedSeatRoute && Phase==EPhase::Traverse &&
+        Part.Settings.FastParts.Contains(Part.Id) && !Part.bInterrupted && !SeatReplan &&
+        !DepthVia.IsSet() && !DetourInVehicle.IsSet() && SeatWaypoint+1!=FrontStopBefore &&
+        TransitGapsCm.IsValidIndex(SeatWaypoint) && TransitGapsCm[SeatWaypoint]>=.8;
+    const double AngularLimit=FMath::DegreesToRadians(CruiseFeed?
+        FMath::Clamp(FMath::RadiansToDegrees(AngularFeed.Size()),4.,7.):4.);
+    const FVector Omega=(AngularFeed+P*Angle+I*LoadAngleIntegral).GetClampedToMaxSize(AngularLimit);
     const FVector Wrist=Tool->Body->GetComponentLocation();
-    const FVector Velocity=(LinearFeed+P*CentreError+I*LoadPositionIntegral+Omega.Cross(Wrist-Centre)).GetClampedToMaxSize(8.);
+    const double LinearLimit=CruiseFeed?FMath::Clamp((LinearFeed+AngularFeed.Cross(Wrist-Centre)).Size(),8.,15.):8.;
+    const FVector Velocity=(LinearFeed+P*CentreError+I*LoadPositionIntegral+Omega.Cross(Wrist-Centre)).GetClampedToMaxSize(LinearLimit);
     if(bTimedSeatRoute && TracksRigidSeat(PartId))
     {
         // Preserve a restoring torque between control samples, including when
@@ -2621,13 +2790,13 @@ void FFactoryModuleStation::Hold()
     Drive(Reference,0.,0.);
 }
 
-void FFactoryModuleStation::HoldForWorker(const FFactoryChaosPart& Part)
+void FFactoryModuleStation::HoldWithPayload(const FFactoryChaosPart& Part)
 {
     if(!Tool.IsValid() || !Axes.IsValid())return;
     Hold();
     bHoldingWorker=true;
     RouteFeedCmS=0.;
-    if(Part.Grip && !Part.Supply && Part.Rigid.IsValid())
+    if(Part.Id==PartId && !Part.Supply && Part.Rigid.IsValid() && !UFactoryPhysicsConstraint::Broken(Part.Grip))
     {
         const double Gravity=FMath::Abs(Tool->GetWorld()->GetGravityZ());
         Tool->Body->AddForce(FVector::UpVector*Tool->MassKg*Gravity);
@@ -2643,6 +2812,17 @@ uint32 FFactoryModuleStation::ToolInstanceId() const
 void FFactoryModuleStation::FinishJob()
 {
     check(Phase == EPhase::Done);
+    // The next product uses this same physical wrist. Hand over a parked
+    // position drive after release and verified retreat, with zero target twist.
+    if(Arm.IsValid() && Tool.IsValid() && Axes.IsValid())
+    {
+        SetLoadVelocityServo(false);
+        const FTransform Park=Arm->Home().GetRelativeTransform(DriveBase);
+        Axes->SetLinearPositionTarget(Park.GetLocation());
+        Axes->ConstraintInstance.SetAngularOrientationTarget(Park.GetRotation());
+        Axes->SetLinearVelocityTarget(FVector::ZeroVector);
+        Axes->SetAngularVelocityTarget(FVector::ZeroVector);
+    }
     FFactoryModuleStation NextJob;
     NextJob.Arm=Arm;
     NextJob.Tool = Tool;
@@ -2664,10 +2844,10 @@ void FFactoryModuleStation::Clear()
 
 EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBody& Vehicle,
     FFactoryChaosPart& Part, double Dt, double Clock, double MaxAge, double VacuumPa,
-    const FTransform& Dock,const FTransform& CarrierEncoder)
+    const FTransform& Dock,const FTransform& CarrierEncoder,bool PrepareOnly)
 {
     if(bHoldingWorker){bHoldingWorker=false;bHoldingStop=false;}
-    if(TracksRigidSeat(Part.Id) && FMath::IsFinite(Dt) && Dt>0. && Phase!=EPhase::Fault &&
+    if(!PrepareOnly && TracksRigidSeat(Part.Id) && FMath::IsFinite(Dt) && Dt>0. && Phase!=EPhase::Fault &&
         (Phase!=EPhase::Done || Part.FoldingSeat.IsValid()))Part.SeatStationSeconds+=Dt;
     if(Phase==EPhase::Traverse && TracksRigidSeat(Part.Id) && FMath::IsFinite(Dt) && Dt>0.)
         Part.SeatIngressSeconds+=Dt;
@@ -2698,6 +2878,7 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     }
     if (PartId != Part.Id || !Tool.IsValid() || !Axes.IsValid() || !Tool->HasFiniteState())
         return Fail(TEXT("작업 부품 또는 구동기 소실"));
+    if(PrepareOnly)return EFactoryModuleStep::Running;
     const auto MeasuredShoe=Tool->Body->GetComponentTransform();
     const auto& SeatRoute=IngressWaypoints(PartId);
     const int32 IngressCount=IngressInVehicle.IsEmpty()?SeatRoute.Num():IngressInVehicle.Num();
@@ -2788,21 +2969,24 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
         (Phase==EPhase::Approach||Phase==EPhase::Seat)?Part.Settings.Approach:Part.Settings.Travel;
     ActiveSpeedFraction=PhaseRate;
     double PhaseTimeout=PrecisionSeat?240.:45.;
+    double WaypointRemainingMm=-1.;
     if(Phase==EPhase::Traverse && TracksRigidSeat(PartId) &&
         IngressInVehicle.IsValidIndex(SeatWaypoint) && SeatWaypoint>0)
     {
-        const FTransform& From=IngressInVehicle[SeatWaypoint-1];
-        const FTransform& To=IngressInVehicle[SeatWaypoint];
+        const bool Repaired=MeasuredGuideStartInVehicle.IsSet() && RecheckedWaypoint==SeatWaypoint;
+        const FTransform& From=Repaired?MeasuredGuideStartInVehicle.GetValue():IngressInVehicle[SeatWaypoint-1];
+        const FTransform& To=DetourInVehicle.IsSet()?DetourInVehicle.GetValue():IngressInVehicle[SeatWaypoint];
         const double Roll=FMath::RadiansToDegrees(From.GetRotation().AngularDistance(To.GetRotation()));
         PhaseTimeout=FMath::Max(PhaseTimeout,10.+Roll/.6);
-        if(SeatWaypoint>=IngressCount-3)
+        if(Repaired || bLoadVelocityServo || SeatWaypoint>=IngressCount-3)
         {
             // The measured rail approach advances at most one precision step per
             // control sample. Budget that travel even when PIE renders slowly.
             // The independent no-progress and physical fit checks still run.
             const FVector Centre=Part.Rigid->ShapeInVisual.GetLocation();
             const double Travel=FVector::Dist(From.TransformPosition(Centre),To.TransformPosition(Centre));
-            const double Samples=FMath::Max(Travel/RailGuideStepCm,Roll/RailGuideStepDeg);
+            const bool Rail=SeatWaypoint>=IngressCount-3;
+            const double Samples=FMath::Max(Travel/(Rail?RailGuideStepCm:.12),Roll/(Rail?RailGuideStepDeg:.10));
             const double SamplePeriod=FMath::Max(Dt,double(UPhysicsSettings::Get()->MaxPhysicsDeltaTime));
             const double BudgetSeconds=10.+1.35*Samples*SamplePeriod;
             PhaseTimeout=FMath::Max(PhaseTimeout,BudgetSeconds*PhaseRate);
@@ -2811,10 +2995,22 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     if(Phase==EPhase::CrossAisle && bEmptyStrokeStarted)
         PhaseTimeout=FMath::Max(PhaseTimeout,6.+1.8*FVector::Dist(EmptyStrokeStart.GetLocation(),AboveSupply.GetLocation())/
             FMath::Min(40.,.4/Dt));
-    if (Elapsed > PhaseTimeout/PhaseRate)
-        return Fail(FString::Printf(TEXT("이동 시간 초과 · 경유점 %d · 가이드 %.1f%% · 오차 %.1f mm · 부품 접촉 %s · 툴 접촉 %s"),
-            SeatWaypoint,100.*GuideFraction,Part.ErrorMm,*ContactDetails(),*ToolContactDetails()));
+    const double WatchdogAge=Phase==EPhase::Traverse?Elapsed-LastSeatQuarterSeconds:Elapsed;
+    if (WatchdogAge > PhaseTimeout/PhaseRate)
+    {
+        if(Phase==EPhase::Traverse && IngressInVehicle.IsValidIndex(SeatWaypoint))
+        {
+            const FTransform& To=DetourInVehicle.IsSet()?DetourInVehicle.GetValue():IngressInVehicle[SeatWaypoint];
+            const FVector Centre=Part.Rigid->ShapeInVisual.GetLocation();
+            WaypointRemainingMm=10.*FVector::Dist(Part.Measured.TransformPosition(Centre),(To*Vehicle.VisualPose()).TransformPosition(Centre));
+        }
+        return Fail(FString::Printf(TEXT("이동 시간 초과 · 경유점 %d · 가이드 %.1f%% · 경과 %.1f s · 진행 확인 후 %.1f/%.1f s · 경유점까지 %.1f mm · 최종 장착점까지 %.1f mm · 부품 접촉 %s · 툴 접촉 %s"),
+            SeatWaypoint,100.*GuideFraction,Elapsed,WatchdogAge,PhaseTimeout/PhaseRate,WaypointRemainingMm,Part.ErrorMm,*ContactDetails(),*ToolContactDetails()));
+    }
     const bool Glass = IsGlass(PartId);
+    const bool FastCycle=Part.Settings.FastParts.Contains(Part.Id) && !Part.bInterrupted &&
+        !FreshWristObstacle && !DepthVia.IsSet() && !SeatReplan && !DetourInVehicle.IsSet() &&
+        ContactRetries==0 && Clock-Part.SampleTime<=MaxAge && Vision.Chassis.Valid();
     const bool SeatSet = PartId.EndsWith(TEXT("_Row")) || Part.FoldingSeat.IsValid();
     const bool LoadedSeatTransfer = TracksRigidSeat(PartId) && (Phase==EPhase::Lift || Phase==EPhase::Entry);
     const bool Held = Phase >= EPhase::Lift && Phase <= EPhase::Seat;
@@ -2834,7 +3030,8 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     const bool CertifiedTail=bTimedSeatRoute && Phase==EPhase::Traverse && SeatWaypoint>=IngressCount-3 &&
         TransitGapsCm.IsValidIndex(SeatWaypoint) && TransitGapsCm[SeatWaypoint]>=.8 &&
         FVector::Dist(IngressInVehicle[SeatWaypoint].TransformPosition(Part.Rigid->ShapeInVisual.GetLocation()),
-            Part.MountInVehicle.TransformPosition(Part.Rigid->ShapeInVisual.GetLocation()))>5.;
+            Part.MountInVehicle.TransformPosition(Part.Rigid->ShapeInVisual.GetLocation()))>
+            (FastCycle && SeatWaypoint+1<IngressCount?2.5:5.);
     const bool FrontDocking=Held && TracksRigidSeat(PartId) &&
         ((Phase==EPhase::Traverse && SeatWaypoint>=IngressCount-3 && !CertifiedTail) || Phase>=EPhase::Upright);
     const bool FrontTracking=Held && TracksRigidSeat(PartId) && Phase>=EPhase::Traverse;
@@ -3033,12 +3230,19 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     auto Chord=[&](double Deg){return 2.*RadiusCm*FMath::Sin(.5*FMath::DegreesToRadians(Deg));};
     // Include the distance the rigid part can travel before the next usable
     // sample. Reserve a further 15% of the measured geometric gap.
+    // Keep the current swept interval intact down to its endpoint.
+    // Switching into datum control in mid-turn discards the measured gap.
+    const bool SweptTail=FastCycle && bTimedSeatRoute && Phase==EPhase::Traverse && SeatWaypoint>0 &&
+        SeatWaypoint+1<IngressCount && TransitGapsCm.IsValidIndex(SeatWaypoint) &&
+        TransitGapsCm[SeatWaypoint]>=.8 && IngressInVehicle.IsValidIndex(SeatWaypoint) &&
+        FVector::Dist(IngressInVehicle[SeatWaypoint].TransformPosition(PartCenter),
+            Part.MountInVehicle.TransformPosition(PartCenter))>2.5;
     const bool TransferClearance=FrontTracking && !FrontDocking && Phase==EPhase::Traverse && SeatWaypoint>0 &&
-        FVector::Dist(Part.Measured.TransformPosition(PartCenter),Target.TransformPosition(PartCenter))>10.;
+        (SweptTail || FVector::Dist(Part.Measured.TransformPosition(PartCenter),Target.TransformPosition(PartCenter))>10.);
     const bool UseSweepBudget=TransferClearance||AuditedSeatSegment||CertifiedTransit||CertifiedDock;
-    const double FrontGap=TransitGapsCm.IsValidIndex(SeatWaypoint)?FMath::Max(.8,TransitGapsCm[SeatWaypoint]):.8;
+    const double FrontGap=TransitGapsCm.IsValidIndex(SeatWaypoint)?FMath::Max(0.,TransitGapsCm[SeatWaypoint]):.8;
     const double AvailableSweepCm=.85*(TransferClearance?FrontGap:GapCm);
-    const double SampleDrift=UseSweepBudget?(FMath::Max(0.,Clock-Part.SampleTime)+Dt)*
+    double SampleDrift=UseSweepBudget?(FMath::Max(0.,Clock-Part.SampleTime)+Dt)*
         (Part.Rigid->Body->GetPhysicsLinearVelocity().Size()+RadiusCm*Part.Rigid->Body->GetPhysicsAngularVelocityInRadians().Size()):0.;
     auto WithinGuide=[&](double CentreCm,double AngleDeg)
     {
@@ -3203,7 +3407,7 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
             bBackingOff=false;
             DockPositionIntegralCm=DockRotationIntegralRad=FVector::ZeroVector;
             if (GuidedBolster) BolsterDescentHeightCm=FMath::Max(AxialCm,0.);
-            if (GuidedPath) GuideFraction=0.;
+            if (GuidedPath){GuideFraction=0.;MeasuredSeatQuarter=0;LastSeatQuarterSeconds=0.;}
             Elapsed=Stable=NoProgressSeconds=0;
             BestGoalDistanceCm=TNumericLimits<double>::Max();
             UE_LOG(LogTemp,Display,TEXT("MODULE_BACKOFF_CLEARED %s travelled=%.1fmm segment=%.1fmm"),
@@ -3224,11 +3428,11 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     {
         const int32 StartIndex=Phase==EPhase::Seat?(RearPane?RearPaneApproach.Num():IngressCount)-1:SeatWaypoint-1;
         GuideStart=RearPane?SeatPose(RearPaneApproach[StartIndex],Vehicle.VisualPose(),Target,PartCenter,Side):SeatTarget(StartIndex);
-        if(Rejoined)GuideStart=MeasuredGuideStartInVehicle.GetValue()*Vehicle.VisualPose();
+        if(Rejoined)GuideStart=MeasuredGuideStartInVehicle.GetValue()*CameraVehicle;
     }
     const FTransform GuideTarget=FollowingGuide?BlendAtCenter(GuideStart,GuidedPartGoal,PartCenter,GuideFraction):GuidedPartGoal;
     const bool MovingFrontGuide=FrontTracking && !FrontDocking && FollowingGuide && Phase==EPhase::Traverse;
-    const bool TimedCarry=bTimedSeatRoute && MovingFrontGuide && TransferClearance && !bLoadVelocityServo;
+    bool TimedCarry=bTimedSeatRoute && MovingFrontGuide && TransferClearance && !bLoadVelocityServo;
     const double GuideTrackingCm=GuidedPath?FVector::Distance(Part.Measured.TransformPosition(PartCenter),GuideTarget.TransformPosition(PartCenter)):0.;
     const double GuideTrackingDeg=GuidedPath?FMath::RadiansToDegrees(Part.Measured.GetRotation().AngularDistance(GuideTarget.GetRotation())):0.;
     const bool SectionedGuide=CertifiedTransit && FollowingGuide &&
@@ -3242,8 +3446,24 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     if(BolsterGuide && !FreshWristObstacle && (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.2))
         BolsterFeed=FMath::Clamp(GapCm/.10,1.,5.);
     double CorridorCentreCm=GuideTrackingCm, CorridorAngleDeg=GuideTrackingDeg, LeadFractionLimit=1.;
+    FVector AcrossCentre=FVector::ZeroVector,AcrossRim=FVector::ZeroVector;
     TOptional<FSeatRouteSpan> GuideSpan;
     const bool CertifiedFrontGuide=MovingFrontGuide&&TransferClearance&&TransitGapsCm.IsValidIndex(SeatWaypoint);
+    // A sweep checked against the current car is sufficient at 1x. This
+    // does not authorize planner reuse, which remains a separate switch.
+    const bool CurrentSweep=bTimedSeatRoute && CertifiedFrontGuide && FrontGap>=.8 &&
+        !Part.bInterrupted && !Rejoined && !SeatReplan && !DetourInVehicle.IsSet() && !DepthVia.IsSet() &&
+        !FreshWristObstacle && Clock-Part.SampleTime<=MaxAge && ContactRetries==0 &&
+        (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.25);
+    const bool QuickPart=FastCycle && (Part.Verified.IsValid() || CurrentSweep);
+    const bool FreeCarry=QuickPart && CurrentSweep && SeatWaypoint+1!=FrontStopBefore &&
+        CapacityN>1.5*(Part.Rigid->MassKg*FMath::Abs(Owner->GetWorld()->GetGravityZ())*.01);
+    // After the load settles, recover the temporal feed under the same
+    // damped drive. Do not toggle the drive on and off at every sample.
+    if(FreeCarry && bLoadVelocityServo && Elapsed>.22 && GuideFraction<.98 &&
+        GuideTrackingCm+Chord(GuideTrackingDeg)<.24*FrontGap && SampleDrift<.30*FrontGap &&
+        NoProgressSeconds<.18)TimedCarry=true;
+    double CertifiedForwardRoom=0.,VerifiedLead=0.;
     if(CertifiedBackGuide || CertifiedFrontGuide)
     {
         // Servo lag along a swept interval does not consume its lateral clearance.
@@ -3257,7 +3477,9 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
             const int32 Section=FMath::Clamp(FMath::FloorToInt(GuideFraction*Count),0,Count-1);
             const double Fraction=FMath::Clamp(Span.MeasuredFraction,double(Section)/Count,double(Section+1)/Count);
             const auto Nearest=BlendAtCenter(GuideStart,GuidedPartGoal,PartCenter,Fraction);
-            const double NearCm=FVector::Dist(Part.Measured.TransformPosition(PartCenter),Nearest.TransformPosition(PartCenter));
+            AcrossCentre=Part.Measured.TransformPosition(PartCenter)-Nearest.TransformPosition(PartCenter);
+            AcrossRim=RadiusCm*SmallRotationVector(Part.Measured.GetRotation()*Nearest.GetRotation().Inverse());
+            const double NearCm=AcrossCentre.Size();
             const double NearDeg=FMath::RadiansToDegrees(Part.Measured.GetRotation().AngularDistance(Nearest.GetRotation()));
             if(NearCm+Chord(NearDeg)<CorridorCentreCm+Chord(CorridorAngleDeg))
             {
@@ -3267,7 +3489,56 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
             // A finite wrist can settle more than 0.8 mm behind the command.
             // Let the load servo take up the slack inside the same measured
             // corridor; the swept margin and measured speed are checked below.
-            const double LeadCm=CertifiedFrontGuide?FMath::Min(TimedCarry?1.5:.40,.4*FrontGap):.08;
+            // A validated sweep contains all configurations up to this knot.
+            // A forward displacement inside that sweep does not use its side clearance.
+            // Use the full velocity bound near either end and after any tracking disturbance.
+            // During Traverse the folded bench is a single rigid body. Its
+            // hinge is created only after it rests on the receiving jig.
+            const bool Bench=Part.FoldingSeat.IsValid();
+            const bool ResumeFeed=FreeCarry && bLoadVelocityServo && Elapsed>.22 &&
+                GuideFraction<.97 && NoProgressSeconds<.18 && GuideTrackingCm+Chord(GuideTrackingDeg)<FrontGap;
+            if((TimedCarry || ResumeFeed) && CurrentSweep && NearCm+Chord(NearDeg)<(Bench?.24:.36)*FrontGap)
+            {
+                const double Horizon=FMath::Max(0.,Clock-Part.SampleTime)+2.*Dt;
+                const FVector Velocity=Part.Rigid->Body->GetPhysicsLinearVelocityAtPoint(Part.Measured.TransformPosition(PartCenter));
+                const FVector Rim=RadiusCm*Part.Rigid->Body->GetPhysicsAngularVelocityInRadians();
+                const double Norm=Span.LinearPerCm.SizeSquared()+Span.TurnEdgePerCm.SizeSquared();
+                const double Along=(Velocity.Dot(Span.LinearPerCm)+Rim.Dot(Span.TurnEdgePerCm))/FMath::Max(UE_SMALL_NUMBER,Norm);
+                const double Mass=FMath::Max(1.,Part.Rigid->MassKg+Tool->MassKg);
+                const double Brake=FMath::Min3(80.,40.*SeatAxisLimitN/Mass,3500.*SeatTorqueLimitNm/(Mass*RadiusCm));
+                const double Remaining=(1.-FMath::Max(Fraction,GuideFraction))*Span.Length;
+                if(Along>=0. && Brake>0. && Remaining>1.5 && Along*(Horizon+Along/(2.*Brake))<.5*Remaining)
+                {
+                    const double Lateral=(Velocity-Along*Span.LinearPerCm).Size()+(Rim-Along*Span.TurnEdgePerCm).Size();
+                    const double LateralStop=Lateral*(Horizon+Lateral/(2.*Brake));
+                    if(NearCm+Chord(NearDeg)+LateralStop<.5*FrontGap)
+                    {
+                        if(ResumeFeed)TimedCarry=true;
+                        SampleDrift=FMath::Min(SampleDrift,Lateral*Horizon);
+                        // The route parameter includes the sweep of the outer rim.
+                        // During a turn the wrist travels less than the rim. Limit
+                        // actual wrist translation AND rotation, not the sum of
+                        // the two expressed at the farthest point of the load.
+                        const double WristRadius=(LoadedTCP.GetLocation()-PartCenter).Size();
+                        const double RadiansPerCm=Span.TurnRadians/Span.Length;
+                        const double WristPerCm=Span.LinearPerCm.Size()+WristRadius*RadiansPerCm;
+                        const double WristStep=(FreeCarry?(Bench?.42:.55):(Bench?.32:.44))/FMath::Max(.50,WristPerCm);
+                        const double AngularStep=FMath::DegreesToRadians(Bench?.45:.65)/FMath::Max(1.e-6,RadiansPerCm);
+                        const double ServoLead=FMath::Min3(WristStep,AngularStep,(FreeCarry?.65:Bench?.45:.60)*FrontGap);
+                        VerifiedLead=FMath::Min(ServoLead,.25*Remaining);
+                        // Keep one half of this certified span in reserve. More
+                        // longitudinal room is available on a clean straight
+                        // or constant-axis turn than in the normal direction.
+                        const bool Centred=NearCm+Chord(NearDeg)+LateralStop<.28*FrontGap;
+                        const bool Following=Centred && FreeCarry && Along>0. &&
+                            LateralStop<.12*FrontGap && GuideTrackingCm+Chord(GuideTrackingDeg)<FrontGap;
+                        const double Budget=Centred?(Following?10.:FreeCarry?6.:QuickPart?2.65:2.25):1.6;
+                        CertifiedForwardRoom=FMath::Min3(Budget*FrontGap,.5*Remaining,
+                            (Centred?(Following?14.:FreeCarry?9.:6.):4.)*ServoLead);
+                    }
+                }
+            }
+            const double LeadCm=CertifiedFrontGuide?FMath::Max(VerifiedLead,FMath::Min(TimedCarry?1.5:.40,.4*FrontGap)):.08;
             LeadFractionLimit=FMath::Min(1.,Fraction+LeadCm/Span.Length);
         }
     }
@@ -3298,8 +3569,83 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     // start before travelling towards its end. Measure that alignment against
     // the currently commanded guide. Each advance below requires an actual
     // fresh load measurement within both limits and has a bounded lookahead.
-    const bool InsideGuide=FollowingGuide && WithinGuide(CorridorCentreCm,CorridorAngleDeg);
+    // The first three glass spans are above the receiving flange. Prove
+    // clearance once per stroke, including the actual load and the arm.
+    // If proof is unavailable, use the fine contact approach unchanged.
+    const bool PaneCandidate=RearPane && Held && FollowingGuide && Phase==EPhase::Traverse &&
+        SeatWaypoint>0 && SeatWaypoint+1<RearPaneApproach.Num() && !Part.bInterrupted && !Rejoined &&
+        !DepthVia.IsSet() && !FreshWristObstacle && ContactRetries==0 && Clock-Part.SampleTime<=MaxAge &&
+        (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.25);
+    constexpr double PaneGapCm=.30;
+    if(PaneCandidate && !TransitGapsCm.IsValidIndex(SeatWaypoint))
+    {
+        TransitGapsCm.SetNumZeroed(SeatWaypoint+1);
+        const FFactorySeatClearance Scene(*Part.Rigid.Get(),Tool.Get(),Target);
+        FString Issue;
+        if(ClearMeasuredSeatStroke(Scene,*Arm.Get(),*Part.Rigid.Get(),*Tool.Get(),LoadedTCP,
+            GuideStart,GuidedPartGoal,PartCenter,RadiusCm,PaneGapCm,Issue))
+            TransitGapsCm[SeatWaypoint]=PaneGapCm;
+        else if(FastCycle)
+        {
+            // Try smaller positive clearance bands. Unproven segments keep
+            // a fine approach and never inherit another segment's clearance.
+            for(const double Band:{.18,.10})
+                if(ClearMeasuredSeatStroke(Scene,*Arm.Get(),*Part.Rigid.Get(),*Tool.Get(),LoadedTCP,
+                    GuideStart,GuidedPartGoal,PartCenter,RadiusCm,Band,Issue))
+                {TransitGapsCm[SeatWaypoint]=Band;break;}
+        }
+        UE_LOG(LogTemp,Display,TEXT("GLASS_SWEEP index=%d clearance_mm=%.1f %s"),SeatWaypoint,
+            10.*TransitGapsCm[SeatWaypoint],*Issue);
+    }
+    const double PaneRoom=PaneCandidate?TransitGapsCm[SeatWaypoint]:0.;
+    const bool ProfilePane=PaneCandidate && PaneRoom>=(FastCycle?.10:PaneGapCm) && !bLoadVelocityServo;
+    if(ProfilePane)
+    {
+        const auto& Span=GuideSpan.Emplace(GuideStart,GuidedPartGoal,Part.Measured,PartCenter,RadiusCm);
+        const auto Near=BlendAtCenter(GuideStart,GuidedPartGoal,PartCenter,Span.MeasuredFraction);
+        CorridorCentreCm=FVector::Dist(Near.TransformPosition(PartCenter),Part.Measured.TransformPosition(PartCenter));
+        CorridorAngleDeg=FMath::RadiansToDegrees(Near.GetRotation().AngularDistance(Part.Measured.GetRotation()));
+    }
+    bool InsideGuide=FollowingGuide && WithinGuide(CorridorCentreCm,CorridorAngleDeg);
+    double MeasuredStepEnd=GuideFraction;
+    if(!InsideGuide && Rejoined && CertifiedFrontGuide && bLoadVelocityServo && !Part.FoldingSeat.IsValid() &&
+        !SeatReplan && !FreshWristObstacle && (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.2) &&
+        GuideFraction<LeadFractionLimit && GuideSpan->Length>UE_KINDA_SMALL_NUMBER &&
+        GuideTrackingCm+Chord(GuideTrackingDeg)<=2. && Clock-LastBridgeCheckClock>=.12)
+    {
+        // The bounding-sphere gate can overestimate deviation during a loaded
+        // turn. Authorize just one measured, swept command and its braking room.
+        LastBridgeCheckClock=Clock;
+        const double Linear=Part.Rigid->Body->GetPhysicsLinearVelocityAtPoint(Part.Measured.TransformPosition(PartCenter)).Size();
+        const double EdgeSpeed=Linear+RadiusCm*Part.Rigid->Body->GetPhysicsAngularVelocityInRadians().Size();
+        const double Mass=FMath::Max(1.,Tool->MassKg+Part.Rigid->MassKg);
+        const double Brake=FMath::Max(.01,FMath::Min3(80.,40.*SeatAxisLimitN/Mass,3500.*SeatTorqueLimitNm/(Mass*RadiusCm)));
+        const double Travel=EdgeSpeed*(FMath::Max(0.,Clock-Part.SampleTime)+2.*Dt+EdgeSpeed/(2.*Brake));
+        const double Gap=FMath::Max(.8,Travel/.65);
+        const double End=FMath::Min(LeadFractionLimit,GuideFraction+FMath::Min(.35,4.*PhaseRate*Dt)/GuideSpan->Length);
+        const FTransform Next=BlendAtCenter(GuideStart,GuidedPartGoal,PartCenter,End);
+        const FFactorySeatClearance Scene(*Part.Rigid.Get(),Tool.Get(),Target);
+        if(ClearMeasuredSeatStroke(Scene,*Arm.Get(),*Part.Rigid.Get(),*Tool.Get(),LoadedTCP,
+            Part.Measured,GuideTarget,PartCenter,RadiusCm,Gap,Obstacle) &&
+            ClearMeasuredSeatStroke(Scene,*Arm.Get(),*Part.Rigid.Get(),*Tool.Get(),LoadedTCP,
+                GuideTarget,Next,PartCenter,RadiusCm,Gap,Obstacle))
+        {
+            InsideGuide=true;
+            MeasuredStepEnd=End;
+            LeadFractionLimit=End;
+            UE_LOG(LogTemp,Verbose,TEXT("SEAT_CLEAR_GUIDE_STEP %s waypoint=%d fraction=%.4f gap_cm=%.2f"),
+                *PartId,SeatWaypoint,End,Gap);
+        }
+    }
     const bool AdvancingGuide=InsideGuide && GuideFraction<LeadFractionLimit;
+    if(CertifiedFrontGuide && InsideGuide && !FreshWristObstacle &&
+        (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.2))
+    {
+        // Only measured travel inside the swept corridor earns another window.
+        // Three distinct checkpoints bound the whole stroke even with noisy feedback.
+        const int32 Quarter=FMath::Clamp(FMath::FloorToInt(4.*FMath::Min(GuideFraction,GuideSpan->MeasuredFraction)),0,3);
+        if(Quarter>MeasuredSeatQuarter){MeasuredSeatQuarter=Quarter;LastSeatQuarterSeconds=Elapsed;}
+    }
     const double ProgressDistance=FollowingGuide && GuideFraction<1.
         ?(CertifiedBackGuide?GoalDistance:GuideTrackingCm+RadiusCm*FMath::DegreesToRadians(GuideTrackingDeg)):GoalDistance;
     if(AdvancingGuide || CushionSupported || SupportingFoot!=INDEX_NONE || ProgressDistance<BestGoalDistanceCm-SignificantProgressCm)
@@ -3311,11 +3657,40 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     const double CorridorDeviation=CorridorCentreCm+Chord(CorridorAngleDeg);
     // Correct compliant-load lag while there is still braking clearance. Keep the
     // force and torque limits of the existing wrist drives and the physical stop.
-    if(!SeatReplan && CertifiedFrontGuide && !bLoadVelocityServo && NoProgressSeconds>.30 &&
-        CorridorDeviation+SampleDrift>.65*AvailableSweepCm && !FreshWristObstacle &&
+    double CrossTrackStoppingCm=0.;
+    // The front seat continues to rotate above the tunnel after its centre
+    // crosses the door. Its corners still need stopping room on those spans.
+    const bool FrontSeatTransit=CertifiedFrontGuide && !Part.FoldingSeat.IsValid();
+    const bool CheckStopping=FrontSeatTransit || (CertifiedFrontGuide && FMath::Abs(FVector::DotProduct(
+        GuideStart.TransformPosition(PartCenter)-Target.TransformPosition(PartCenter),CameraVehicle.GetUnitAxis(EAxis::Y)))>12.);
+    if(CheckStopping && !bLoadVelocityServo && GuideSpan->Length>UE_KINDA_SMALL_NUMBER)
+    {
+        // Project the measured twist onto the certified path tangent. Motion
+        // along it is already swept. Transverse translation and rotation must
+        // fit before the next measurement and a finite-force stop.
+        const FVector Vel=Part.Rigid->Body->GetPhysicsLinearVelocityAtPoint(Part.Measured.TransformPosition(PartCenter));
+        const FVector Rim=RadiusCm*Part.Rigid->Body->GetPhysicsAngularVelocityInRadians();
+        const FVector& Line=GuideSpan->LinearPerCm;
+        const FVector& Turn=GuideSpan->TurnEdgePerCm;
+        const double Rate=(Vel.Dot(Line)+Rim.Dot(Turn))/FMath::Max(UE_SMALL_NUMBER,Line.SizeSquared()+Turn.SizeSquared());
+        const FVector Lateral=Vel-Line*Rate,Rolling=Rim-Turn*Rate;
+        const double CrossSpeed=Lateral.Size()+Rolling.Size();
+        const double Mass=FMath::Max(1.,Tool->MassKg+Part.Rigid->MassKg);
+        const double Brake=FMath::Max(.01,FMath::Min3(80.,40.*SeatAxisLimitN/Mass,3500.*SeatTorqueLimitNm/(Mass*RadiusCm)));
+        const double StopTime=FMath::Max(0.,Clock-Part.SampleTime)+2.*Dt+CrossSpeed/(2.*Brake);
+        const double Predicted=(AcrossCentre+Lateral*StopTime).Size()+(AcrossRim+Rolling*StopTime).Size();
+        // A corrective velocity towards the centreline does not spend the
+        // same margin as an outward one. Include a possible overshoot.
+        CrossTrackStoppingCm=FMath::Max(0.,Predicted-AcrossCentre.Size()-AcrossRim.Size());
+    }
+    const bool NeedsLoadDamping=(FrontSeatTransit && CorridorDeviation>.65*AvailableSweepCm) ||
+        (CrossTrackStoppingCm>.12*AvailableSweepCm && CorridorDeviation+CrossTrackStoppingCm>.65*AvailableSweepCm) ||
+        (NoProgressSeconds>.30 && CorridorDeviation+SampleDrift>.65*AvailableSweepCm);
+    if(!SeatReplan && CertifiedFrontGuide && !bLoadVelocityServo && NeedsLoadDamping && !FreshWristObstacle &&
         (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.5))
     {
         SetLoadVelocityServo(true);
+        TimedCarry=false;RouteFeedCmS=0.;
         NoProgressSeconds=0.;BestGoalDistanceCm=TNumericLimits<double>::Max();
         UE_LOG(LogTemp,Display,TEXT("SEAT_WRIST_DAMPING part=%s waypoint=%d corridor_mm=%.2f reserve_mm=%.2f"),
             *PartId,SeatWaypoint,10.*CorridorDeviation,10.*(AvailableSweepCm-CorridorDeviation-SampleDrift));
@@ -3327,12 +3702,27 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     const bool LeadStalled=CertifiedFrontGuide && NoProgressSeconds>.9 &&
         !FreshWristObstacle && (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.5);
     const bool MissedKnot=GuideFraction>=.995 && CanSkipKnot && (LeadStalled || GuideTrackingCm>.40 || GuideTrackingDeg>.7);
+    // Give a freshly validated starting pose time to settle under feedback.
+    // InsideGuide still gates every forward command during this interval.
+    const bool AtRepairedStart=FrontSeatTransit && Rejoined && GuideFraction<=UE_KINDA_SMALL_NUMBER;
     const bool MissedCorridor=TransferClearance && FollowingGuide && NoProgressSeconds>.28 &&
+        (!AtRepairedStart || LeadStalled) &&
         (CorridorDeviation+SampleDrift>=AvailableSweepCm || MissedKnot || LeadStalled);
+    const bool FrontRail=FrontDocking && !Part.FoldingSeat.IsValid();
+    const bool ObservedRest=FrontRail && !FreshWristObstacle &&
+        RailDwell.Sample(*Part.Rigid.Get(),*Tool.Get(),Clock,Dt,FMath::Min(.025,DatumBudgetCm));
+    const bool LeadEndpoint=FrontRail && FollowingGuide && Phase==EPhase::Traverse &&
+        SeatWaypoint+1==IngressCount && Close(Actual,Goal,.05,.05) &&
+        FVector::Dist(Part.Measured.TransformPosition(PartCenter),GuidedPartGoal.TransformPosition(PartCenter))<=.025 &&
+        Part.Measured.GetRotation().AngularDistance(GuidedPartGoal.GetRotation())<=FMath::DegreesToRadians(.03) &&
+        FVector::Dist(GuideTarget.TransformPosition(PartCenter),GuidedPartGoal.TransformPosition(PartCenter))+
+            RadiusCm*GuideTarget.GetRotation().AngularDistance(GuidedPartGoal.GetRotation())<=.01;
     const bool StalledLeadIn=bTimedSeatRoute && FrontDocking && FollowingGuide && Phase==EPhase::Traverse &&
-        (!InsideGuide || GuideFraction>=.995) && NoProgressSeconds>.9 && !FreshWristObstacle &&
+        !LeadEndpoint && (!InsideGuide || GuideFraction>=.995) && NoProgressSeconds>.9 && !FreshWristObstacle &&
         (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.5);
-    if(SeatReplan || ((MissedCorridor || StalledLeadIn) && Clock-LastReplanClock>.35))
+    const bool ResumeTransfer=bReplanAfterPause && (FrontSeatTransit || (FrontRail && FollowingGuide));
+    bReplanAfterPause=false;
+    if(SeatReplan || ResumeTransfer || ((MissedCorridor || StalledLeadIn) && Clock-LastReplanClock>.35))
     {
         if(FreshWristObstacle || (Part.Rigid->LastContactTimeSeconds>=0. && SinceLoadHit<.2))
             return Fail(TEXT("좌석 반입 중 실측 접촉 · ")+ContactDetails()+TEXT(" · ")+ToolContactDetails());
@@ -3342,23 +3732,72 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
             // One fixed load hold owns the wrist from braking through validation.
             // Do not re-anchor the spring to a drifting wrist on every survey.
             SetLoadVelocityServo(true);RouteFeedCmS=0.;
-            const int32 End=MissedKnot?SeatWaypoint+1:SeatWaypoint;
-            SeatReplan=MakeShared<FFactorySeatReplan>(Part,Tool.Get(),Target,IngressInVehicle[End]*CameraVehicle,LoadedTCP,CameraVehicle,StalledLeadIn?.1:.8);
+            if(!FrontSeatTransit)LoadPositionIntegral=LoadAngleIntegral=FVector::ZeroVector;
+            // A guide inside the aperture is optional only if the replacement
+            // path passes the loaded-body and arm sweeps to the next guide.
+            const bool RejoinNext=MissedKnot || (AtRepairedStart && LeadStalled && CanSkipKnot);
+            const int32 End=RejoinNext && !ResumeTransfer?SeatWaypoint+1:SeatWaypoint;
+            SeatReplan=MakeShared<FFactorySeatReplan>(Part,Tool.Get(),Target,IngressInVehicle[End]*CameraVehicle,LoadedTCP,CameraVehicle,
+                (StalledLeadIn || (ResumeTransfer && FrontRail))?.1:.8);
             SeatReplan->GoalIndex=End;
-            UE_LOG(LogTemp,Display,TEXT("SEAT_REPLAN_START part=%s waypoint=%d fraction=%.4f tracking_mm=%.2f lead_stalled=%d"),
-                *PartId,SeatWaypoint,GuideFraction,10.*GuideTrackingCm,LeadStalled);
+            UE_LOG(LogTemp,Display,TEXT("SEAT_REPLAN_START part=%s waypoint=%d fraction=%.4f tracking_mm=%.2f lead_stalled=%d angle_deg=%.3f swept_error_mm=%.2f drift_mm=%.2f budget_mm=%.2f"),
+                *PartId,SeatWaypoint,GuideFraction,10.*GuideTrackingCm,LeadStalled,GuideTrackingDeg,
+                10.*CorridorDeviation,10.*SampleDrift,10.*AvailableSweepCm);
         }
         auto& Repair=*SeatReplan;
         DriveLoadVelocity(Part,Repair.HoldPose,Dt);
-        Repair.HoldSeconds+=Dt;
         Status=PartId+TEXT(" · 현재 자세에서 남은 반입 경로 재계산");
-        const double EdgeSpeed=Part.Rigid->Body->GetPhysicsLinearVelocity().Size()+
-            RadiusCm*Part.Rigid->Body->GetPhysicsAngularVelocityInRadians().Size();
-        if(Repair.HoldSeconds>7.)
-            return Fail(FString::Printf(TEXT("좌석 재계획 정지 자세 유지 실패 · 경유점 %d · 외곽 속도 %.2f cm/s · %s"),
-                SeatWaypoint,EdgeSpeed,*ContactDetails()));
+        const FVector MeasuredCentreVelocity=Part.Rigid->Body->GetPhysicsLinearVelocityAtPoint(Part.Measured.TransformPosition(PartCenter));
+        const FVector MeasuredOmega=Part.Rigid->Body->GetPhysicsAngularVelocityInRadians();
+        const double EdgeSpeed=MeasuredCentreVelocity.Size()+RadiusCm*MeasuredOmega.Size();
+        const double Horizon=Dt+FMath::Max(0.,Clock-Part.SampleTime);
         if(!Repair.bSampledStart)
         {
+            // Only sample a new origin when the real gripped load can hold
+            // it within the allowed gap. The bounded 19-candidate search has
+            // its own progress and must not consume the actuator settling clock.
+            bool BrakePathClear=EdgeSpeed*Horizon<=.20*Repair.MinimumGap;
+            if(!BrakePathClear)
+            {
+                const double Mass=FMath::Max(1.,Part.Rigid->MassKg+Tool->MassKg);
+                const double Brake=FMath::Max(.01,FMath::Min3(80.,40.*SeatAxisLimitN/Mass,3500.*SeatTorqueLimitNm/(Mass*RadiusCm)));
+                const double StopTime=Horizon+(FrontSeatTransit?Dt:0.)+EdgeSpeed/(2.*Brake);
+                const double CachedGap=TransitGapsCm.IsValidIndex(SeatWaypoint)?TransitGapsCm[SeatWaypoint]:0.;
+                const double BrakeTravel=EdgeSpeed*StopTime;
+                // Unmeasured terminal spans have a zero cache slot. Obtain the
+                // needed margin from the current stock and its actual stopping sweep.
+                const double CheckGap=CachedGap>0. && BrakeTravel<=.65*CachedGap?
+                    Repair.MinimumGap:FMath::Max(Repair.MinimumGap,BrakeTravel/.65);
+                FTransform Stopped=RotateAtCenter(Part.Measured,PartCenter,SmallRotationQuat(MeasuredOmega*StopTime));
+                Stopped.AddToTranslation(MeasuredCentreVelocity*StopTime);
+                // A compliant gripper need not have zero velocity to be observed.
+                // Check the whole measured braking sweep against this actual car,
+                // then check the loaded links before accepting a moving sample.
+                BrakePathClear=Repair.Scene.HasTransitGap(Part.Measured,Stopped,PartCenter,CheckGap,Obstacle) &&
+                    Arm->LoadPathClear(LoadedTCP*Stopped,Tool.Get(),Obstacle,Part.Rigid.Get(),&Stopped);
+            }
+            if(!BrakePathClear)
+            {
+                Repair.ClearBrakeSeconds=0.;
+                Repair.LastBrakeSample=-1.;
+                Repair.UnsettledSeconds+=Dt;
+                if(Repair.UnsettledSeconds>7.)return Fail(FString::Printf(
+                    TEXT("좌석 제동 공간 부족 · 경유점 %d · 외곽 속도 %.2f cm/s · 제동 경로 %s · 접촉 %s"),SeatWaypoint,EdgeSpeed,*Obstacle,*ContactDetails()));
+                return EFactoryModuleStep::Running;
+            }
+            Repair.UnsettledSeconds=0.;
+            if(FrontSeatTransit)
+            {
+                // A finite-force grip can move slightly while braking. The swept
+                // stopping path above measures the clearance on this vehicle.
+                if(Part.SampleTime>Repair.LastBrakeSample)
+                {
+                    const double Interval=Repair.LastBrakeSample<0.?0.:Part.SampleTime-Repair.LastBrakeSample;
+                    Repair.ClearBrakeSeconds=Interval<=MaxAge?Repair.ClearBrakeSeconds+Interval:0.;
+                    Repair.LastBrakeSample=Part.SampleTime;
+                }
+                if(Repair.ClearBrakeSeconds<.12)return EFactoryModuleStep::Running;
+            }
             Repair.From=Part.Measured;
             Repair.bSampledStart=true;
         }
@@ -3382,11 +3821,22 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
         // A compliant load can oscillate at a stationary wrist. Check its
         // actual drift plus motion to the next sample against the clearance
         // this candidate measured, including the small bridge from the load.
-        const double BridgeBudget=Drift+EdgeSpeed*(Dt+FMath::Max(0.,Clock-Part.SampleTime));
-        if(BridgeBudget>.65*Repair.Gaps[0] ||
-            !Repair.Scene.HasTransitGap(Part.Measured,Repair.From,PartCenter,Repair.Gaps[0]-BridgeBudget,Obstacle) ||
-            !Arm->LoadPathClear(LoadedTCP*Part.Measured,Tool.Get(),Obstacle,Part.Rigid.Get(),&Part.Measured))
+        const double BridgeBudget=Drift+EdgeSpeed*Horizon;
+        Arm->SetTrackingLeg(100+Repair.GoalIndex);
+        const bool LinkClear=Arm->LoadPathClear(LoadedTCP*Part.Measured,Tool.Get(),Obstacle,Part.Rigid.Get(),&Part.Measured);
+        Arm->SetTrackingLeg(100+SeatWaypoint);
+        if(BridgeBudget>.65*Repair.Gaps[0] || !LinkClear ||
+            !Repair.Scene.HasTransitGap(Part.Measured,Repair.From,PartCenter,Repair.MinimumGap,Obstacle))
         {
+            if(++Repair.MeasuredRestarts>4)
+            {
+                if(Repair.GoalIndex==SeatWaypoint)return Fail(FString::Printf(
+                    TEXT("재계획한 경로의 시작 여유 부족 · 경유점 %d · 변위 %.2f mm · 여유 %.2f mm · %s"),
+                    SeatWaypoint,10.*BridgeBudget,10.*Repair.Gaps[0],*Obstacle));
+                Repair.To=IngressInVehicle[SeatWaypoint]*CameraVehicle;
+                Repair.GoalIndex=SeatWaypoint;
+                Repair.MeasuredRestarts=0;
+            }
             Repair.Resample();
             return EFactoryModuleStep::Running;
         }
@@ -3396,11 +3846,23 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
         if(SeatWaypoint!=SeatReplan->GoalIndex)ReplansAtKnot=0;
         SeatWaypoint=SeatReplan->GoalIndex;
         TransitGapsCm[SeatWaypoint]=SeatReplan->Gaps[0];
-        RecheckedWaypoint=SeatWaypoint;MeasuredGuideStartInVehicle=SeatReplan->From.GetRelativeTransform(Vehicle.VisualPose());
-        UE_LOG(LogTemp,Display,TEXT("SEAT_LOCAL_REPLAN part=%s waypoint=%d candidate=%d gap_cm=%.2f"),*PartId,SeatWaypoint,SeatReplan->Candidate,SeatReplan->Gaps[0]);
-        PreviousRejoinRemainingCm=FVector::Dist(Part.Measured.GetLocation(),GuidedPartGoal.GetLocation());
-        SeatReplan.Reset();LastReplanClock=Clock;GuideFraction=NoProgressSeconds=Stable=0.;
-        if(CertifiedFrontGuide && bTimedSeatRoute)SetLoadVelocityServo(false);
+        RecheckedWaypoint=SeatWaypoint;MeasuredGuideStartInVehicle=SeatReplan->From.GetRelativeTransform(CameraVehicle);
+        UE_LOG(LogTemp,Display,TEXT("SEAT_LOCAL_REPLAN part=%s waypoint=%d candidate=%d gap_cm=%.2f previous_leg_s=%.3f"),*PartId,SeatWaypoint,SeatReplan->Candidate,SeatReplan->Gaps[0],Elapsed);
+        const FTransform& RejoinGoal=SeatReplan->Via.IsSet()?SeatReplan->Via.GetValue():SeatReplan->To;
+        PreviousRejoinRemainingCm=FVector::Dist(Part.Measured.TransformPosition(PartCenter),RejoinGoal.TransformPosition(PartCenter))+
+            RadiusCm*Part.Measured.GetRotation().AngularDistance(RejoinGoal.GetRotation());
+        // This certified stroke starts at the measured load. Its clock starts at
+        // dispatch, just like a normal waypoint. Failed surveys keep their deadline.
+        const FSeatRouteSpan Accepted(SeatReplan->From,RejoinGoal,Part.Measured,PartCenter,RadiusCm);
+        GuideFraction=FrontSeatTransit?Accepted.MeasuredFraction:0.;
+        SeatReplan.Reset();LastReplanClock=Clock;MeasuredSeatQuarter=0;LastSeatQuarterSeconds=0.;
+        RouteFeedCmS=Elapsed=NoProgressSeconds=Stable=0.;
+        // A repaired front-seat span starts at the measured load. Keep its
+        // load feedback until the next knot instead of returning immediately
+        // to the wrist-only drive that triggered this repair.
+        // Carry the measured static load correction across the handoff.
+        if(!FrontSeatTransit)LoadPositionIntegral=LoadAngleIntegral=FVector::ZeroVector;
+        if(CertifiedFrontGuide && bTimedSeatRoute && !FrontSeatTransit)SetLoadVelocityServo(false);
         BestGoalDistanceCm=TNumericLimits<double>::Max();DockPositionIntegralCm=DockRotationIntegralRad=FVector::ZeroVector;
         Status=PartId+TEXT(" · 재계획한 반입 경로 이동");
         return EFactoryModuleStep::Running;
@@ -3446,8 +3908,8 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
         {
             TransitGapsCm[SeatWaypoint]=FMath::Min(Sections);
             SeatSectionGapsCm[SeatWaypoint]=MoveTemp(Sections);
-            MeasuredGuideStartInVehicle=Part.Measured.GetRelativeTransform(Vehicle.VisualPose());
-            GuideFraction=0.;NoProgressSeconds=0.;BestGoalDistanceCm=TNumericLimits<double>::Max();
+            MeasuredGuideStartInVehicle=Part.Measured.GetRelativeTransform(CameraVehicle);
+            MeasuredSeatQuarter=0;LastSeatQuarterSeconds=0.;GuideFraction=RouteFeedCmS=Elapsed=NoProgressSeconds=Stable=0.;BestGoalDistanceCm=TNumericLimits<double>::Max();
             DockPositionIntegralCm=DockRotationIntegralRad=FVector::ZeroVector;
             UE_LOG(LogTemp,Display,TEXT("SEAT_MEASURED_REJOIN %s waypoint=%d centre_mm=%.3f angle_deg=%.4f"),
                 *PartId,SeatWaypoint,GuideTrackingCm*10.,GuideTrackingDeg);
@@ -3550,6 +4012,16 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
                 FMath::RadiansToDegrees(WorldToGrip.GetRotation().AngularDistance(ToolInPart.GetRotation())),
                 LinearDemand.GetAbsMax(),AngularDemand.Size());
         }
+        if(FrontTracking && FollowingGuide && Phase==EPhase::Traverse)
+        {
+            const auto& End=GuidedPartGoal;
+            UE_LOG(LogTemp,Warning,TEXT("SEAT_KNOT_HOLD waypoint=%d fraction=%.9f load_cm=%.5f wrist_cm=%.5f wrist_deg=%.5f speed_cm_s=%.5f spin_rad_s=%.6f radius_cm=%.3f current_gap=%.4f next_gap=%.4f tail=%d depth_hold=%d dwell_s=%.3f edge_mm_s=%.3f substep_mm=%.3f"),
+                SeatWaypoint,GuideFraction,FVector::Dist(Part.Measured.TransformPosition(PartCenter),End.TransformPosition(PartCenter)),
+                FVector::Dist(Actual.GetLocation(),Goal.GetLocation()),FMath::RadiansToDegrees(Actual.GetRotation().AngularDistance(Goal.GetRotation())),
+                Part.Rigid->Body->GetPhysicsLinearVelocity().Size(),Part.Rigid->Body->GetPhysicsAngularVelocityInRadians().Size(),RadiusCm,
+                FrontGap,TransitGapsCm.IsValidIndex(SeatWaypoint+1)?TransitGapsCm[SeatWaypoint+1]:0.,CertifiedTail,DepthHoldStarted>=0.,
+                RailDwell.Duration,10.*RailDwell.ObservedEdgeCmS,10.*RailDwell.UnobservedCm);
+        }
         return Fail(FString::Printf(TEXT("%s · 경유점 %d · 제어 잔차 %.1f mm · 부품 %.1f mm%s · 보정 한도 %.0f N/축, %.1f Nm · 파지 최대 충격량 %.2f N·s/%.2f N·m·s · 접촉 %s / %s"),
             bSeatServo?TEXT("저하중 안착 중 정지"):TEXT("수렴 정지"),SeatWaypoint,GoalDistance*10.,Part.ErrorMm,*Alignment,
             SeatAxisLimitN,SeatTorqueLimitNm,PeakGripLinearImpulseNs,PeakGripAngularImpulseNms,
@@ -3559,10 +4031,15 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     TOptional<FTransform> FeedFrom,FeedTo;
     double KnotSpeedCmS=0.;
     const bool ClearingCabin=Phase==EPhase::Retreat && RetreatWaypoint>0;
-    const bool TimedEmpty=bTimedSeatRoute && (ClearingCabin || Phase==EPhase::CrossAisle || Phase==EPhase::RaiseEmpty ||
-        Phase==EPhase::Park || (Phase==EPhase::RackStandoff && !bBackingAwayFromPad));
-    const bool EmptyStroke=PlanSeatLinks(PartId) && (Phase==EPhase::RaiseEmpty || Phase==EPhase::CrossAisle ||
-        Phase==EPhase::Retreat || Phase==EPhase::Park || TimedEmpty);
+    // The glazing arm also has long unloaded strokes. Use a measured
+    // acceleration/braking profile for its approach and return. The pad
+    // contact, release and initial lift off the glass retain their drives.
+    const bool Overhead=Phase==EPhase::CrossAisle || Phase==EPhase::RaiseEmpty ||
+        Phase==EPhase::Park || (Phase==EPhase::RackStandoff && !bBackingAwayFromPad);
+    const bool PaneTravel=Glass && Overhead && !Held && !Part.bInterrupted;
+    const bool TimedEmpty=PaneTravel || (bTimedSeatRoute && (ClearingCabin || Overhead));
+    const bool EmptyStroke=PaneTravel || (PlanSeatLinks(PartId) && (Phase==EPhase::RaiseEmpty || Phase==EPhase::CrossAisle ||
+        Phase==EPhase::Retreat || Phase==EPhase::Park || TimedEmpty));
     if(EmptyStroke)
     {
         if(!bEmptyStrokeStarted){EmptyStrokeStart=Actual;bEmptyStrokeStarted=true;}
@@ -3581,10 +4058,39 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
                 WristRadiusCm*Near.GetRotation().AngularDistance(Actual.GetRotation());
             if(!FreshWristObstacle && Across<.8)
             {
-                const double Next=Span.Advance(EmptyStrokeFraction,Dt,(ClearingCabin?60.:200.)*PhaseRate,
-                    (ClearingCabin?26.:100.)*PhaseRate,(ClearingCabin?90.:300.)*PhaseRate,ClearingCabin?1.2:5.,RouteFeedCmS);
+                // Make the empty wrist's lead time-based in the checked
+                // overhead corridor. Keep the narrow withdrawal and docking
+                // envelope and check the candidate wrist before committing.
+                const bool FastOverhead=(Part.Verified.IsValid() || (FastCycle && !Held && bSetupCompleted && !HomeWaypoints.IsEmpty())) &&
+                    (OpenStroke || Phase==EPhase::Park || Phase==EPhase::CrossAisle) && !Part.bInterrupted &&
+                    Part.Settings.FastParts.Contains(Part.Id) && !FreshHit(*Tool.Get()) && Across<.35 &&
+                    (1.-EmptyStrokeFraction)*Span.Length>35.;
+                // After decoupling, use a larger advance only in the middle
+                // of a clean return. Check the intermediate pose as well as
+                // the endpoint so the distance between samples never grows.
+                const bool FreeExit=ClearingCabin && bTimedSeatRoute && !Part.bInterrupted && !Held &&
+                    !FreshHit(*Tool.Get()) && Across<.25 && EmptyStrokeFraction*Span.Length>6. &&
+                    (1.-EmptyStrokeFraction)*Span.Length>12. && Span.TurnRadians<.15;
+                const double ExitLead=FreeExit?(FastCycle && Across<.15?2.8:QuickPart || Across<.15?2.2:1.85):1.2;
+                const bool OpenPane=FastCycle && PaneTravel && Overhead && Phase!=EPhase::RackStandoff &&
+                    !FreshHit(*Tool.Get()) && Across<.25 && (1.-EmptyStrokeFraction)*Span.Length>35.;
+                const double EmptyLead=ClearingCabin?ExitLead:PaneTravel?(Phase==EPhase::RackStandoff?2.5:OpenPane?6.:4.):
+                    FastOverhead?FMath::Clamp(155.*Dt,5.,9.):5.;
+                const double Next=Span.Advance(EmptyStrokeFraction,Dt,(ClearingCabin?(FastCycle && FreeExit?80.:60.):PaneTravel?(FastCycle?125.:95.):200.)*PhaseRate,
+                    (ClearingCabin?26.:PaneTravel?(OpenPane?80.:55.):100.)*PhaseRate,
+                    (ClearingCabin?90.:PaneTravel?(OpenPane?225.:165.):300.)*PhaseRate,EmptyLead,RouteFeedCmS);
                 FTransform Preview;
                 Preview.Blend(EmptyStrokeStart,Goal,Next);
+                const double Reach=FMath::Abs(Span.MeasuredFraction-Next)*Span.Length;
+                const bool CheckMiddle=FreeExit || ((FastOverhead || PaneTravel) && Reach>1.);
+                const int32 Steps=OpenPane?FMath::Max(CheckMiddle?2:1,FMath::CeilToInt(Reach/2.)):CheckMiddle?2:1;
+                for(int32 Sample=1;Sample<Steps;++Sample)
+                {
+                    FTransform Check;
+                    Check.Blend(EmptyStrokeStart,Goal,FMath::Lerp(Span.MeasuredFraction,Next,double(Sample)/Steps));
+                    if(!Arm->LoadPathClear(Check,Tool.Get(),Obstacle))
+                        return Fail(TEXT("빈 공구 이동 중 로봇 링크 간섭 · ")+Obstacle);
+                }
                 if(!Arm->LoadPathClear(Preview,Tool.Get(),Obstacle))
                     return Fail(TEXT("공급대 이동 중 로봇 링크 간섭 · ")+Obstacle);
                 EmptyStrokeFraction=Next;
@@ -3611,10 +4117,41 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     }
     if(FollowingGuide)
     {
-        if(TimedCarry)
+        if(ProfilePane)
+        {
+            // Bound advance along the swept path independently of normal
+            // tracking. Do not carry speed into the next pane alignment.
+            const auto& Span=GuideSpan.GetValue();
+            const double MovingKg=FMath::Max(1.,Tool->MassKg+Part.Rigid->MassKg);
+            const double Brake=FMath::Min3(35.,40.*SeatAxisLimitN/MovingKg,3500.*SeatTorqueLimitNm/(MovingKg*RadiusCm));
+            const double Room=PaneRoom*.7-CorridorCentreCm-Chord(CorridorAngleDeg);
+            const double Delay=Dt+FMath::Max(0.,Clock-Part.SampleTime);
+            double AdvanceRoom=Room;
+            if(FastCycle && Room>.45*PaneRoom && Span.Length>1. && Brake>0. &&
+                Phase==EPhase::Traverse && SeatWaypoint+1<RearPaneApproach.Num() &&
+                (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.25))
+            {
+                const FVector V=Part.Rigid->Body->GetPhysicsLinearVelocityAtPoint(Part.Measured.TransformPosition(PartCenter));
+                const FVector W=RadiusCm*Part.Rigid->Body->GetPhysicsAngularVelocityInRadians();
+                const double Scale=Span.LinearPerCm.SizeSquared()+Span.TurnEdgePerCm.SizeSquared();
+                const double Along=(V.Dot(Span.LinearPerCm)+W.Dot(Span.TurnEdgePerCm))/FMath::Max(UE_SMALL_NUMBER,Scale);
+                const double Across=(V-Along*Span.LinearPerCm).Size()+(W-Along*Span.TurnEdgePerCm).Size();
+                const double Left=(1.-FMath::Max(Span.MeasuredFraction,GuideFraction))*Span.Length;
+                const double StopDelay=Delay+Dt;
+                if(Along>=0. && Along*(StopDelay+Along/(2.*Brake))<.35*Left &&
+                    Across*(StopDelay+Across/(2.*Brake))<.20*Room)
+                    AdvanceRoom=FMath::Max(Room,FMath::Min(2.*Room,.30*Left));
+            }
+            const double Limit=TravelSpeedBeforeStop(AdvanceRoom,Brake,Delay);
+            if(InsideGuide && Limit>0.)
+                GuideFraction=Span.Advance(GuideFraction,Dt,FMath::Min((FastCycle?5.:3.)*PhaseRate,Limit),(FastCycle?2.:1.2)*PhaseRate,
+                    Brake,FMath::Min(FastCycle?.16:.09,.5*AdvanceRoom),RouteFeedCmS);
+            else RouteFeedCmS=0.;
+        }
+        else if(TimedCarry)
         {
             const auto& Span=GuideSpan.GetValue();
-            const double Reserve=AvailableSweepCm-CorridorCentreCm-Chord(CorridorAngleDeg);
+            const double Reserve=AvailableSweepCm-CorridorDeviation-CrossTrackStoppingCm;
             const double Age=FMath::Max(0.,Clock-Part.SampleTime);
             const double Horizon=FMath::Max(.04,Age+2.*Dt);
             const double MassKg=FMath::Max(1.,Part.Rigid->MassKg+Tool->MassKg);
@@ -3623,16 +4160,31 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
             const double Accel=FMath::Min3(235.,70.*SeatAxisLimitN/MassKg,
                 6500.*SeatTorqueLimitNm/(MassKg*FMath::Max(1.,RadiusCm)));
             const double RoomCm=FMath::Max(0.,Reserve);
-            const double BrakeAccel=.65*Accel,ReactionSpeed=BrakeAccel*Horizon;
-            const double StopSpeed=FMath::Sqrt(ReactionSpeed*ReactionSpeed+2.*BrakeAccel*RoomCm)-ReactionSpeed;
-            const double Cruise=FMath::Min3(125.*PhaseRate,.80*RoomCm/Horizon,StopSpeed);
+            const double BrakeAccel=.65*Accel;
+            const double ForwardRoom=FMath::Max(RoomCm,CertifiedForwardRoom);
+            const double StopSpeed=TravelSpeedBeforeStop(ForwardRoom,BrakeAccel,Horizon);
+            const double SweepCruise=FMath::Min3(125.*PhaseRate,.80*ForwardRoom/Horizon,StopSpeed);
+            // Keep the additional feed within one measured servo advance.
+            // Do not reduce an already safe ordinary cruise in open space.
+            const double BaseStop=TravelSpeedBeforeStop(RoomCm,BrakeAccel,Horizon);
+            const double BaseCruise=FMath::Min(.80*RoomCm/Horizon,BaseStop);
+            // A measured forward component is already inside the swept
+            // volume. Budget the new lead relative to the moving workpiece.
+            // The span still caps the absolute command and terminal braking.
+            const double Follow=FreeCarry && CertifiedForwardRoom>RoomCm && VerifiedLead>0.?
+                FMath::Clamp(RouteFeedCmS*.75,0.,.65*SweepCruise):0.;
+            const double Cruise=CertifiedForwardRoom>RoomCm?
+                FMath::Min(SweepCruise,FMath::Max(BaseCruise,Follow+VerifiedLead/FMath::Max(.001,Dt))):SweepCruise;
             // Bound the angle the farthest point can sweep over sensor latency
             // plus braking. Treat the entire load as a mass at its outer radius.
             const double AngularBrake=.40*SeatTorqueLimitNm/(MassKg*FMath::Square(.01*RadiusCm));
-            const double AngularReaction=AngularBrake*(Horizon+Dt);
-            const double SafeTurn=FMath::Sqrt(AngularReaction*AngularReaction+2.*AngularBrake*.60*RoomCm/RadiusCm)-AngularReaction;
+            // Project only the rotational component of the proven interval
+            // into angular braking room. Keep lateral stop and tracking tests.
+            const double ArcRoom=FMath::Max(RoomCm,CertifiedForwardRoom*Span.TurnEdgePerCm.Size());
+            const double SafeTurn=TravelSpeedBeforeStop(.60*ArcRoom/RadiusCm,AngularBrake,Horizon+Dt);
             const double TurnLimit=FMath::Min(60.*PhaseRate,FMath::RadiansToDegrees(SafeTurn));
-            if(SeatWaypoint+1<IngressCount-3 && TransitGapsCm.IsValidIndex(SeatWaypoint+1) && Span.Length>1.)
+            if(SeatWaypoint+1!=FrontStopBefore && SeatWaypoint+1<IngressCount-3 &&
+                TransitGapsCm.IsValidIndex(SeatWaypoint+1) && Span.Length>1.)
             {
                 const FTransform Next=SeatTarget(SeatWaypoint+1);
                 const FSeatRouteSpan Outgoing(GuidedPartGoal,Next,GuidedPartGoal,PartCenter,RadiusCm);
@@ -3642,15 +4194,30 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
                 {
                     // Use only a third of the smaller certified clearance to
                     // coast and brake even if the next control sample is lost.
-                    const double Room=FMath::Min3(FrontGap,TransitGapsCm[SeatWaypoint+1],FMath::Max(0.,Reserve))*.33;
-                    const double Brake=.45*Accel,Reaction=Brake*Horizon;
-                    KnotSpeedCmS=FMath::Min(Cruise,(FMath::Sqrt(Reaction*Reaction+2.*Brake*Room)-Reaction)/(1.+Change));
+                    const double Room=FMath::Min3(FrontGap,TransitGapsCm[SeatWaypoint+1],RoomCm)*.33;
+                    const double Brake=.45*Accel;
+                    KnotSpeedCmS=FMath::Min(Cruise,TravelSpeedBeforeStop(Room,Brake,Horizon)/(1.+Change));
+                    if(CurrentSweep && Change<(FreeCarry?.60:.45) && Outgoing.Length>2. && TransitGapsCm[SeatWaypoint+1]>=.8)
+                    {
+                        // A continuous tangent may cross a guide under power.
+                        // Reserve room to stop in either corridor and cap
+                        // the change in direction by one motor update.
+                        const double Shared=FMath::Min3(RoomCm,TransitGapsCm[SeatWaypoint+1],Outgoing.Length*.5);
+                        const double TurnSpeed=Brake*Dt/FMath::Max(.001,Change);
+                        const double Corner=FMath::Min3(Cruise,TurnSpeed,TravelSpeedBeforeStop(.44*Shared,Brake,Horizon));
+                        KnotSpeedCmS=FMath::Max(KnotSpeedCmS,Corner);
+                    }
                 }
             }
             if(InsideGuide && !FreshWristObstacle && (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.2))
             {
-                GuideFraction=Span.Advance(GuideFraction,Dt,Cruise,TurnLimit,Accel,FMath::Min(1.5,.4*FrontGap),
-                    RouteFeedCmS,KnotSpeedCmS);
+                const double MaxLead=FMath::Max(VerifiedLead,FMath::Min(1.5,.4*FrontGap));
+                const double Lead=FMath::Min(MaxLead+Follow*Dt,FMath::Max(MaxLead,
+                    (FreeCarry && VerifiedLead>0.?.84:.63)*FrontGap));
+                const bool Recovered=FreeCarry && VerifiedLead>0. && CertifiedForwardRoom>RoomCm &&
+                    CorridorDeviation+CrossTrackStoppingCm<.32*FrontGap;
+                GuideFraction=Span.Advance(GuideFraction,Dt,bLoadVelocityServo?FMath::Min(Recovered?15.:8.,Cruise):Cruise,
+                    bLoadVelocityServo?FMath::Min(Recovered?7.:4.,TurnLimit):TurnLimit,Accel,Lead,RouteFeedCmS,KnotSpeedCmS);
             }
             else RouteFeedCmS=0.;
             FeedFrom=LoadedTCP*GuideTarget;
@@ -3667,11 +4234,36 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
             const bool OpenTurn=CertifiedBackGuide && SeatWaypoint<IngressCount-3;
             const double RailCm=bTimedSeatRoute?FMath::Max(RailGuideStepCm,DatumBudgetCm):RailGuideStepCm;
             const double RailDeg=bTimedSeatRoute?FMath::Max(RailGuideStepDeg,FMath::RadiansToDegrees(.8*DatumBudgetCm/RadiusCm)):RailGuideStepDeg;
-            const double LinearLeadCm=MovingFront?(FrontDocking?RailCm:.12):OpenTurn?.08:PrecisionSeat?FMath::Min(.02*BolsterFeed,.22*GapCm):.02;
-            const double AngleLeadDeg=MovingFront?(FrontDocking?RailDeg:.10):OpenTurn?.10:PrecisionSeat?FMath::Min(.015*BolsterFeed,FMath::RadiansToDegrees(.16*GapCm/RadiusCm)):.015;
+            // Damping can last a complete span. Once the measured load has
+            // recovered, increase the guide increment gradually while leaving
+            // the velocity servo engaged. Re-check the free side margin every
+            // sample. Keep the original profile at the rail, on a rejoin or
+            // immediately after contact. The total rim step is also capped below.
+            const bool CleanStroke=Part.Verified.IsValid() && Part.Settings.FastParts.Contains(Part.Id) &&
+                !Part.bInterrupted && !Rejoined && !FreshWristObstacle && Clock-Part.SampleTime<=MaxAge &&
+                (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.25);
+            const bool DampedTransfer=CurrentSweep && bLoadVelocityServo && !FrontDocking;
+            const double Spare=AvailableSweepCm-CorridorDeviation-CrossTrackStoppingCm-SampleDrift;
+            const double Blend=DampedTransfer?FMath::Clamp((Spare/AvailableSweepCm-.42)/.36,0.,1.):0.;
+            const bool PaneFeed=RearPane && CleanStroke && Phase==EPhase::Traverse && SeatWaypoint>0 &&
+                SeatWaypoint<RearPaneApproach.Num()-1 && GuideTrackingCm<.018 && GuideTrackingDeg<.025;
+            const double ToGo=(1.-GuideFraction)*(Cm+RadiusCm*FMath::DegreesToRadians(Degrees));
+            const bool FastRail=FastCycle && FrontTracking && bTimedSeatRoute && !Rejoined &&
+                !bBackingOff && (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.25) &&
+                (Phase==EPhase::Seat || FrontDocking) && ToGo>.40;
+            // Slow to the original incremental feed before touching the
+            // receiver. The four rail feet are inspected at the same tolerance.
+            const bool FinePane=FastCycle && RearPane && !Rejoined && !bBackingOff &&
+                (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.25) && ToGo>.14;
+            const double Ramp=FastRail?1.35*FMath::Clamp((ToGo-.4)/.60,0.,1.):0.;
+            const double FineStep=FinePane?FMath::Min(.075,.15*ToGo):PaneFeed?.024:.02;
+            const double LinearLeadCm=MovingFront?(FrontDocking?RailCm+.09*Ramp:.12+(FreeCarry?.17:.10)*Blend):
+                OpenTurn?.08:PrecisionSeat?FMath::Min(.02*BolsterFeed,.22*GapCm):FastRail?.02+.09*Ramp:FineStep;
+            const double AngleLeadDeg=MovingFront?(FrontDocking?RailDeg+.045*Ramp:.10+(FreeCarry?.095:.07)*Blend):
+                OpenTurn?.10:PrecisionSeat?FMath::Min(.015*BolsterFeed,FMath::RadiansToDegrees(.16*GapCm/RadiusCm)):FinePane?.035:.015;
             // During a loaded turn the far seat edge moves faster than its
             // centre. Leave clearance for the finite wrist to arrest the roll.
-            double RollRate=(MovingFront||OpenTurn)?4.:.8*BolsterFeed;
+            double RollRate=(MovingFront||OpenTurn)?4.+(FreeCarry?2.*Blend:0.):.8*BolsterFeed;
             if(MovingFront && TransferClearance && Degrees>2.)
             {
                 const double Used=(GuideTrackingCm+Chord(GuideTrackingDeg)+SampleDrift)/AvailableSweepCm;
@@ -3679,12 +4271,18 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
                 const double SafeRate=FMath::Clamp(FMath::RadiansToDegrees(.5*FrontGap/(RadiusCm*.40)),.6,4.);
                 RollRate=FMath::Lerp(RollRate,SafeRate,Braking);
             }
-            const double Segments=FMath::Max(Cm/FMath::Min(Dt*PhaseRate*(MovingFront?8.:OpenTurn?4.:BolsterFeed),LinearLeadCm),
+            const double Segments=FMath::Max(Cm/FMath::Min(Dt*PhaseRate*(MovingFront?8.+(FreeCarry?4.*Blend:0.):OpenTurn?4.:FastRail?3.:FinePane?1.5:BolsterFeed),LinearLeadCm),
                 Degrees/FMath::Min(Dt*PhaseRate*RollRate,AngleLeadDeg));
             double Advance=1./FMath::Max(1.,Segments);
+            if(Blend>0.)
+            {
+                const double RimStep=Cm+RadiusCm*FMath::DegreesToRadians(Degrees);
+                Advance=FMath::Min(Advance,FMath::Min(FreeCarry?.43:.32,.5*Spare)/FMath::Max(UE_SMALL_NUMBER,RimStep));
+            }
             if(BolsterGuide)
                 Advance=FMath::Min(Advance,1./SeatSectionGapsCm[SeatWaypoint].Num());
-            if(UseSweepBudget)
+            if(MeasuredStepEnd>GuideFraction)Advance=FMath::Min(Advance,MeasuredStepEnd-GuideFraction);
+            else if(UseSweepBudget)
             {
                 const double Room=AvailableSweepCm-CorridorCentreCm-Chord(CorridorAngleDeg)-SampleDrift;
                 Advance=FMath::Min(Advance,FMath::Max(0.,Room)/FMath::Max(UE_SMALL_NUMBER,Cm+RadiusCm*FMath::DegreesToRadians(Degrees)));
@@ -3692,14 +4290,24 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
             GuideFraction=FMath::Max(GuideFraction,FMath::Min(LeadFractionLimit,GuideFraction+Advance));
         }
         Command=LoadedTCP*BlendAtCenter(GuideStart,GuidedPartGoal,PartCenter,GuideFraction);
-        if(bTimedSeatRoute && !bLoadVelocityServo)
+        // Feed the changing pane guide into the existing bounded wrist
+        // drive. Never feed forward through final glass contact or rework.
+        const bool GlassGuide=RearPane && Phase==EPhase::Traverse && SeatWaypoint>0 &&
+            SeatWaypoint<RearPaneApproach.Num()-1 && Part.Settings.FastParts.Contains(Part.Id) &&
+            (Part.Verified.IsValid() || ProfilePane) && !Part.bInterrupted && !FreshWristObstacle && ContactRetries==0 &&
+            (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.25);
+        if((bTimedSeatRoute || GlassGuide || ProfilePane) && !bLoadVelocityServo)
         {
             FeedFrom=LoadedTCP*GuideTarget;
             FeedTo=Command;
         }
     }
     const bool CarryingSeat=!Glass && Held && Phase>=EPhase::Entry && Phase<=EPhase::Upright && !PrecisionBolster && !GuidedPath;
-    const bool GlassTransfer=Glass && (Phase==EPhase::Lift || Phase==EPhase::Entry);
+    // Carry to the 8 cm pre-alignment plane with a ramp instead of
+    // driving a slow constant positional step along the entire normal.
+    const bool PaneTransit=Glass && Phase==EPhase::Traverse && (!RearPane || SeatWaypoint==0) &&
+        !Part.bInterrupted && ContactRetries==0;
+    const bool GlassTransfer=Glass && (Phase==EPhase::Lift || Phase==EPhase::Entry || PaneTransit);
     const bool TimedTransfer=(bTimedSeatRoute && LoadedSeatTransfer) || GlassTransfer;
     if(TimedTransfer)
     {
@@ -3721,9 +4329,20 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
         const double Accel=GlassTransfer&&Lift?FMath::Min3(25.,50.*SeatAxisLimitN/LoadKg,5000.*SeatTorqueLimitNm/(LoadKg*Radius)):
             FMath::Min3(Lift?35.:140.,60.*SeatAxisLimitN/LoadKg,6000.*SeatTorqueLimitNm/(LoadKg*Radius));
         FeedFrom=PoseAt(EmptyStrokeFraction);
-        const double Lead=Lift?.8:3.;
-        const double Cruise=Lift?(GlassTransfer?16.:20.):GlassTransfer?50.:95.;
-        EmptyStrokeFraction=Span.Advance(EmptyStrokeFraction,Dt,Cruise*PhaseRate,(GlassTransfer?28.:45.)*PhaseRate,Accel,Lead,RouteFeedCmS);
+        // A validated preset entry is a usable program too. bReusedEntry
+        // alone is only set on the automatic planner branch.
+        const bool VerifiedGlass=GlassTransfer && (bReusedEntry ||
+            (!Part.AutomaticPath.Get(false) && Part.Verified.IsValid()));
+        const bool FastOpen=Part.Settings.FastParts.Contains(Part.Id) && !Part.bInterrupted && !Lift &&
+            Clock-Part.SampleTime<=MaxAge && (VerifiedGlass || (LoadedSeatTransfer && Part.bUsedSeatRoute)) &&
+            !FreshHit(*Tool.Get()) && !FreshHit(*Part.Rigid.Get()) && CapacityN>1.5*LoadKg*.01*FMath::Abs(Owner->GetWorld()->GetGravityZ()) &&
+            (1.-EmptyStrokeFraction)*Span.Length>35.;
+        const double Lead=Lift?.8:PaneTransit?1.35:FastOpen?5.:3.;
+        // Leave margin below the .85 m/s disturbance threshold even on a
+        // high-refresh workstation. The finite grip still governs the ramp.
+        const double Cruise=Lift?(GlassTransfer?16.:20.):PaneTransit?23.:FastOpen?(GlassTransfer?80.:110.):(GlassTransfer?50.:95.);
+        EmptyStrokeFraction=Span.Advance(EmptyStrokeFraction,Dt,Cruise*PhaseRate,(GlassTransfer?28.:45.)*PhaseRate,
+            PaneTransit?FMath::Min(55.,Accel):Accel,Lead,RouteFeedCmS);
         Command=PoseAt(EmptyStrokeFraction);
         FeedTo=Command;
     }
@@ -3750,8 +4369,17 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
         // loop on the sensed PART, keeping the same force/torque/command caps.
         FTransform CommandedPart=LoadedTCP.Inverse()*Command;
         const FVector WantedCenter=CommandedPart.TransformPosition(PartCenter);
-        const FVector PositionError=WantedCenter-Part.Measured.TransformPosition(PartCenter);
-        const FVector RotVector=SmallRotationVector(CommandedPart.GetRotation()*Part.Measured.GetRotation().Inverse());
+        // Nominal advance is already present in FeedTo. During a clean
+        // transfer, integrate the error at the previous sample, not the
+        // next step. Otherwise the integral stores a false forward bias
+        // that the controller must remove at every change of direction.
+        const bool TrackingGuide=FeedFrom.IsSet() && FeedTo.IsSet() && GuideFraction<1. &&
+            ((TimedCarry && CurrentSweep && GuideTrackingCm+Chord(GuideTrackingDeg)<.45*FrontGap) ||
+             (ProfilePane && InsideGuide && GuideTrackingCm+Chord(GuideTrackingDeg)<.7*PaneRoom));
+        const FVector Expected=TrackingGuide?GuideTarget.TransformPosition(PartCenter):WantedCenter;
+        const FQuat DesiredAngle=TrackingGuide?GuideTarget.GetRotation():CommandedPart.GetRotation();
+        const FVector PositionError=Expected-Part.Measured.TransformPosition(PartCenter);
+        const FVector RotVector=SmallRotationVector(DesiredAngle*Part.Measured.GetRotation().Inverse());
         const double Angle=RotVector.Size();
         if(PositionError.Size()<=.8 && Angle<=FMath::DegreesToRadians(1.5))
         {
@@ -3881,9 +4509,10 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     }
     // Intermediate measured path points need continuity. The next guide
     // starts at this same pose and waits for fresh feedback before advancing.
-    const bool PassThrough=FollowingGuide && Phase==EPhase::Traverse && SeatWaypoint+1<IngressCount &&
+    const bool StopAtGate=Phase==EPhase::Traverse && SeatWaypoint+1==FrontStopBefore;
+    const bool PassThrough=!StopAtGate && FollowingGuide && Phase==EPhase::Traverse && SeatWaypoint+1<IngressCount &&
         !RearPane && !FreshWristObstacle && (Part.Rigid->LastContactTimeSeconds<0. || SinceLoadHit>.2);
-    const bool Arrived = Close(Actual,Goal,.55,1.) && (PassThrough || Stationary(*Tool.Get(),1.5));
+    const bool Arrived = Close(Actual,Goal,.55,1.) && (PassThrough || Stationary(*Tool.Get(),1.5) || ObservedRest);
     bool Ready = Arrived && (!EmptyStroke || EmptyStrokeFraction>=1.);
     if(FrontDocking)
     {
@@ -3891,14 +4520,14 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
         // Keep the existing TCP gate and also settle the load before descent.
         Ready &= FVector::Dist(Part.Measured.TransformPosition(PartCenter),GuidedPartGoal.TransformPosition(PartCenter))<=.15
             && Part.Measured.GetRotation().AngularDistance(GuidedPartGoal.GetRotation())<=FMath::DegreesToRadians(.25)
-            && (PassThrough || Stationary(*Part.Rigid.Get(),.3));
+            && (PassThrough || Stationary(*Part.Rigid.Get(),.3) || ObservedRest);
     }
     if(GuidedPath)
     {
         const double CenterErrorCm=FVector::Distance(Part.Measured.TransformPosition(PartCenter),GuidedPartGoal.TransformPosition(PartCenter));
-        Ready &= (!FollowingGuide || GuideFraction>=1.) && WithinGuide(CenterErrorCm,
-            FMath::RadiansToDegrees(Part.Measured.GetRotation().AngularDistance(GuidedPartGoal.GetRotation())))
-            && (PassThrough || Stationary(*Part.Rigid.Get(),.3));
+        const double EndAngleDeg=FMath::RadiansToDegrees(Part.Measured.GetRotation().AngularDistance(GuidedPartGoal.GetRotation()));
+        Ready &= (!FollowingGuide || GuideFraction>=1. || (LeadEndpoint && ObservedRest)) && WithinGuide(CenterErrorCm,EndAngleDeg)
+            && (PassThrough || Stationary(*Part.Rigid.Get(),.3) || ObservedRest);
         if(PassThrough)
         {
             // Bound motion until the next two 60 Hz samples, even if the next
@@ -3909,8 +4538,17 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
                 RadiusCm*Part.Rigid->Body->GetPhysicsAngularVelocityInRadians().Size());
             const double LimitCm=PrecisionSeat?.20*GapCm:FrontDocking?DatumBudgetCm:FMath::Max(.15,KnotSpeedCmS*Horizon);
             Ready &= Drift<=LimitCm;
-            if(!Ready && CertifiedFrontGuide && bTimedSeatRoute && CanSkipKnot && GuideFraction>=1. &&
-               NoProgressSeconds>.20 && TransitGapsCm.IsValidIndex(SeatWaypoint+1))
+            // Near the rails the next knot can still be a transit target several
+            // centimetres above the mounts. Resolve at the measured endpoint
+            // against both swept intervals, including the stopping distance.
+            const bool TailHandoff=CertifiedTail && FrontTracking && !DetourInVehicle.IsSet() &&
+                CenterErrorCm<=.015 && EndAngleDeg<=.025 && Close(Actual,Goal,.05,.05) &&
+                FVector::Dist(GuideTarget.TransformPosition(PartCenter),GuidedPartGoal.TransformPosition(PartCenter))+
+                    RadiusCm*GuideTarget.GetRotation().AngularDistance(GuidedPartGoal.GetRotation())<=.01;
+            if(!Ready && bTimedSeatRoute && ((CertifiedFrontGuide && CanSkipKnot && GuideFraction>=1.) || TailHandoff) &&
+               (NoProgressSeconds>.20 || (CurrentSweep && !TailHandoff &&
+                    (KnotSpeedCmS>0. || (FreeCarry && CenterErrorCm+Chord(EndAngleDeg)<.25*FrontGap)))) &&
+               TransitGapsCm.IsValidIndex(SeatWaypoint+1))
             {
                 // Two successive swept corridors meet here. Use the smaller
                 // clearance to bound off-path displacement, sensor latency
@@ -3919,25 +4557,32 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
                 const double Mass=Tool->MassKg+Part.Rigid->MassKg;
                 const double Brake=FMath::Min3(80.,40.*SeatAxisLimitN/Mass,
                     3500.*SeatTorqueLimitNm/(Mass*RadiusCm));
-                const double LoadOffsetCm=CenterErrorCm+Chord(GuideTrackingDeg);
+                const double LoadOffsetCm=CenterErrorCm+Chord(EndAngleDeg);
                 const double Reserve=.65*FMath::Min(TransitGapsCm[SeatWaypoint],TransitGapsCm[SeatWaypoint+1]);
-                if(LoadOffsetCm+Drift+V*V/(2.*Brake)<Reserve)
+                const double BrakeTravel=Drift+V*V/(2.*Brake);
+                if(LoadOffsetCm+BrakeTravel<Reserve)
                 {
                     const FTransform Next=SeatTarget(SeatWaypoint+1);
                     const FSeatRouteSpan Span(GuidedPartGoal,Next,Part.Measured,PartCenter,RadiusCm);
-                    const double Fraction=FMath::Min(1.,FMath::Max(.3,Drift)/FMath::Max(.01,Span.Length));
+                    const double Fraction=FMath::Min(1.,FMath::Max(.3,TailHandoff?BrakeTravel:Drift)/FMath::Max(.01,Span.Length));
                     const FTransform Join=BlendAtCenter(GuidedPartGoal,Next,PartCenter,Fraction);
-                    Arm->SetTrackingLeg(101+SeatWaypoint);
                     Ready=true;
+                    if(TailHandoff)
+                    {
+                        FFactorySeatClearance Scene(*Part.Rigid.Get(),Tool.Get(),Part.MeasuredTarget);
+                        Ready=Scene.HasTransitGap(Part.Measured,Join,PartCenter,Reserve,Obstacle);
+                    }
+                    Arm->SetTrackingLeg(101+SeatWaypoint);
                     for(double Sample:{0.,.5,1.})
                     {
+                        if(!Ready)break;
                         const FTransform Check=BlendAtCenter(Part.Measured,Join,PartCenter,Sample);
                         if(!Arm->LoadPathClear(LoadedTCP*Check,Tool.Get(),Obstacle,Part.Rigid.Get(),&Check))
                         {Ready=false;break;}
                     }
                     Arm->SetTrackingLeg(100+SeatWaypoint);
-                    if(Ready)UE_LOG(LogTemp,Display,TEXT("SEAT_CONTINUOUS_JOIN part=%s waypoint=%d error_mm=%.2f reserve_mm=%.2f"),
-                        *PartId,SeatWaypoint,10.*LoadOffsetCm,10.*Reserve);
+                    if(Ready)UE_LOG(LogTemp,Display,TEXT("SEAT_CONTINUOUS_JOIN part=%s waypoint=%d error_mm=%.2f reserve_mm=%.2f braking_mm=%.2f rail_approach=%d"),
+                        *PartId,SeatWaypoint,10.*LoadOffsetCm,10.*Reserve,10.*BrakeTravel,TailHandoff);
                 }
             }
         }
@@ -3953,6 +4598,9 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
         // at every point of the installed bolster, including its upper edge.
         Ready &= CenterDelta.Size()+Chord(AttitudeDeg)<=.015;
     }
+    const double RailFitMm=FMath::Min(Part.Settings.PositionMm,FFactorySeatDatumInspection::LimitMm);
+    const bool ObservedRailFit=ObservedRest && Datums.Count==4 && Datums.Passed() &&
+        Datums.Points[Datums.Worst].ErrorMm()+10.*RailDwell.UnobservedCm<=RailFitMm;
     const bool AtMountPlane=Phase==EPhase::Upright || (GuideFraction>=1. && Part.ErrorMm<=1.5) || SupportingFoot!=INDEX_NONE;
     if(RailServo && AtMountPlane && Datums.Count==4 && Datums.Passed() && !FreshWristObstacle && Arrived)
     {
@@ -3962,7 +4610,7 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
         if(Datums.Points[Datums.Worst].ErrorMm()<=.9*FitMm &&
             Close(Part.Measured,Part.MeasuredTarget,FitMm*.1,Part.Settings.AngleDeg) &&
             Part.Rigid->InCaptureRegion(FTransform::Identity,Part.MountInVehicle*Vehicle.VisualPose(),FitMm*.1,Part.Settings.AngleDeg) &&
-            Stationary(*Part.Rigid.Get(),.3) && Stationary(*Tool.Get(),.5) &&
+            ((Stationary(*Part.Rigid.Get(),.3) && Stationary(*Tool.Get(),.5)) || ObservedRailFit) &&
             (!Part.FoldingSeat.IsValid() || Part.FoldingSeat->AlignedToJig(Part)))
             Ready=true;
     }
@@ -3978,19 +4626,27 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     if (Phase >= EPhase::Seat && Phase <= EPhase::Park)
     {
         if(SupportingFoot!=INDEX_NONE || CushionSupported)
-            Ready=Stationary(*Part.Rigid.Get(),.3) && Stationary(*Tool.Get(),.5);
+            Ready=(Stationary(*Part.Rigid.Get(),.3) && Stationary(*Tool.Get(),.5)) || ObservedRailFit;
         if(CushionSeating)Ready &= CushionSupported;
         const bool Fit = Part.ErrorMm <= Part.Settings.PositionMm && Close(Part.Measured,Target,Part.Settings.PositionMm*.1,Part.Settings.AngleDeg)
             && Part.Rigid->InCaptureRegion(FTransform::Identity,Part.MountInVehicle*Vehicle.VisualPose(),Part.Settings.PositionMm*.1,Part.Settings.AngleDeg);
         Ready &= Fit && Part.SpeedMps <= .01;
-        if (Phase >= EPhase::Retain && !Fit && Elapsed>.4) return Fail(TEXT("해제 후 장착 자세 이탈"));
+        if(Phase>=EPhase::Retain)
+        {
+            const bool OutOfFit=!Fit || (Datums.bValid && Datums.Count>0 && !Datums.Passed());
+            // Time consecutive failed observations, not time since the arm
+            // started retreating. Every invalid observation resets the good dwell.
+            const bool Consecutive=OutOfFit && MountDeviationSeconds>0.;
+            MountDeviationSeconds=OutOfFit?MountDeviationSeconds+Dt:0.;
+            if(Consecutive && MountDeviationSeconds>.4)
+                return Fail(!Fit?FString(TEXT("해제 후 장착 자세 이탈")):Datums.Failure());
+        }
         if(Datums.Count>0)
         {
             if(!Datums.bValid)return Fail(Datums.Failure());
             Ready &= Datums.Passed();
             if(Datums.Count==2)
                 CushionAnchorErrorMm=FVector2D(Datums.Points[0].SensedMm,Datums.Points[1].SensedMm);
-            if(Phase>=EPhase::Retain&&!Datums.Passed()&&Elapsed>.4)return Fail(Datums.Failure());
             if(Datums.Count==4&&Ready&&Stable+Dt>=(Phase==EPhase::Retain?.5:.20))
                 UE_LOG(LogTemp,Display,TEXT("MODULE_FRONT_RAIL_FIT part=%s stage=%d feet=4 worst_set=%d worst_mm=%.4f support_set=%d"),
                     *PartId,int32(Phase),Datums.Points[Datums.Worst].RigidSet,Datums.Points[Datums.Worst].ErrorMm(),SupportingFoot);
@@ -3998,6 +4654,22 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     }
     Stable = Ready ? Stable+Dt : 0.;
     if (Stable < (PassThrough?Dt:Phase==EPhase::Retain?.5:.20)) return EFactoryModuleStep::Running;
+    // Continue sensing, grip forces, PID and collision checks at the gate.
+    // Only the transition to the next swept segment is reserved.
+    if(StopAtGate)
+    {
+        if(!bFrontWaiting)UE_LOG(LogTemp,Display,TEXT("FRONT_PAIR_WAIT part=%s before=%d"),*PartId,FrontStopBefore);
+        bFrontWaiting=true;RouteFeedCmS=0.;Elapsed=NoProgressSeconds=0.;
+        return EFactoryModuleStep::Running;
+    }
+    if(bFrontWaiting)
+    {
+        bFrontWaiting=false;
+        UE_LOG(LogTemp,Display,TEXT("FRONT_PAIR_RELEASE part=%s after=%d"),*PartId,SeatWaypoint);
+    }
+    if(ObservedRest && (LeadEndpoint||ObservedRailFit) && !Stationary(*Part.Rigid.Get(),.3))
+        UE_LOG(LogTemp,Display,TEXT("SEAT_MEASURED_DWELL part=%s stage=%d waypoint=%d window_s=%.3f edge_mm_s=%.3f substep_mm=%.3f"),
+            *PartId,int32(Phase),SeatWaypoint,RailDwell.Duration,10.*RailDwell.ObservedEdgeCmS,10.*RailDwell.UnobservedCm);
     if(Phase==EPhase::RackStandoff && bBackingAwayFromPad)
     {
         bBackingAwayFromPad=false;
@@ -4094,7 +4766,7 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
     {
         MeasuredGuideStartInVehicle=DetourInVehicle;DetourInVehicle.Reset();
         TransitGapsCm[SeatWaypoint]=DetourExitGapCm;LastReplanClock=Clock;
-        GuideFraction=RouteFeedCmS=Elapsed=Stable=NoProgressSeconds=0.;
+        MeasuredSeatQuarter=0;LastSeatQuarterSeconds=0.;GuideFraction=RouteFeedCmS=Elapsed=Stable=NoProgressSeconds=0.;
         BestGoalDistanceCm=TNumericLimits<double>::Max();return EFactoryModuleStep::Running;
     }
     if (Phase==EPhase::Traverse && ((!Glass && SeatWaypoint+1<IngressCount) || (RearPane && SeatWaypoint+1<RearPaneApproach.Num())))
@@ -4103,6 +4775,7 @@ EFactoryModuleStep FFactoryModuleStation::Step(AActor* Owner, AFactoryPhysicsBod
         // travel drive on the next certified transfer after the load catches up.
         if(CertifiedFrontGuide && bTimedSeatRoute && bLoadVelocityServo)SetLoadVelocityServo(false);
         ++SeatWaypoint;
+        MeasuredSeatQuarter=0;LastSeatQuarterSeconds=0.;
         ReplansAtKnot=0;
         GuideFraction=0.;
         RouteFeedCmS=FMath::Min(KnotSpeedCmS,Part.Rigid->Body->GetPhysicsLinearVelocity().Size()+

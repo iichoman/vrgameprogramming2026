@@ -45,6 +45,7 @@ public:
     const TArray<FElbowSample>& GetElbowRoute() const {return ElbowRoute;}
     bool ValidateRoute(const TArray<FElbowSample>& Samples,const FFactorySeatClearance& Scene,FString& Obstacle) const;
 private:
+    friend struct FFactoryFrontSeatPair;
     mutable TArray<TWeakObjectPtr<AFactoryCabinArm>> Peers;
     mutable bool bPeersCaptured=false;
     TOptional<FTransform> InitialParkInBase;

@@ -1,4 +1,5 @@
 #include "RobotArm.h"
+#include "Async/ParallelFor.h"
 #include "FactoryWristCamera.h"
 #include "RobotChaosPhysics.h"
 #include "FactoryPhysicsBody.h"
@@ -242,7 +243,8 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
     if(bMotionBlocked)return false;
     SceneAge+=Dt;
     if(SceneAge>=.1){MotionScene.Capture(*this,MotionPart.Get(),bMotionHolding);if(bWheelTool)MotionScene.AddJawEnvelope(*this,!bMotionHolding);SceneAge=0;}
-    const bool SceneChanged=MotionScene.RefreshTransforms() || SceneAge==0.;
+    // Capture already took every world transform this tick.
+    const bool SceneChanged=SceneAge==0. || MotionScene.RefreshTransforms();
     SinceGeometry+=Dt;
     // Cold CAD acceleration structures are built off-thread before planning.
     // Hold the current pose until ready, rather than counting asset preparation
@@ -252,16 +254,61 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
     if(PendingMotion&&!AdvanceMotionPlanning())return false;
     const auto PreviousAngles=Angles;const auto PreviousControllers=Controllers;
     TArray<double> Reference=Targets,Feed;Feed.Init(0,Targets.Num());
-    double CommandStep=Dt;
+    bool HoldForTracking=false;
+    if(ChaosPhysics && ChaosPhysics->Active() && ActiveTrajectory.bLinear)
+    {
+        const FTransform Actual=GetTCPWorld();
+        if(!Actual.IsValid()){Halt();bMotionBlocked=true;LastStatus=TEXT("TCP 실측 자세 무효");return false;}
+        // A vacuum pad peeling off an already retained door can relax on
+        // its spring. Budget translation AND rotation of the outermost cup
+        // inside the existing 5 mm pad window. This never authorizes a
+        // loaded approach, a wheel motion or the long open-ended retreat.
+        bool OnLine=ActiveTrajectory.InCorridor(Actual);
+        const FVector Stroke=ActiveTrajectory.GoalTCP.GetLocation()-ActiveTrajectory.StartTCP.GetLocation();
+        if(!OnLine && ActiveTrajectory.bMeasuredRetreat && !ActiveTrajectory.bOpenWithdrawalEnd &&
+            !bWheelTool && !bMotionHolding && MotionPart.IsValid() && Stroke.SizeSquared()<=3.*3. && !Stroke.IsNearlyZero())
+        {
+            const FVector Delta=Actual.GetLocation()-ActiveTrajectory.StartTCP.GetLocation();
+            const double Fraction=Delta.Dot(Stroke)/Stroke.SizeSquared();
+            const double Across=(Delta-Stroke*Fraction).Size();
+            const double Turn=Actual.GetRotation().AngularDistance(ActiveTrajectory.GoalTCP.GetRotation());
+            const double Radius=FMath::Sqrt(2.)*DoorGripperGeometry::PadOffsetCm+DoorGripperGeometry::PadRadiusCm;
+            OnLine=Fraction>=0. && Fraction<=1. && Turn<=FMath::DegreesToRadians(.5) &&
+                Across+2.*Radius*FMath::Sin(.5*Turn)<=.5;
+        }
+        if(!OnLine)
+        {
+            const FVector Nearest=FMath::ClosestPointOnSegment(Actual.GetLocation(),ActiveTrajectory.StartTCP.GetLocation(),ActiveTrajectory.GoalTCP.GetLocation());
+            const double ErrorMm=10.*FVector::Distance(Actual.GetLocation(),Nearest);
+            const double AngleDeg=FMath::RadiansToDegrees(Actual.GetRotation().AngularDistance(ActiveTrajectory.GoalTCP.GetRotation()));
+            // Keep the reference still on a small tracking excursion. Gross
+            // error stops on the first sample; persistent error enters recovery.
+            TrackingDeviationSeconds=TrackingDeviationSeconds<0.?0.:TrackingDeviationSeconds+Dt;
+            if(ErrorMm>5. || AngleDeg>2. || TrackingDeviationSeconds>=.15)
+            {
+                Feedback.bTrackingDeviation=true;Feedback.LateralErrorMm=ErrorMm;Feedback.AngleErrorDegrees=AngleDeg;
+                const FString Detail=FString::Printf(TEXT("실제 TCP 직선 이동 이탈 · %.2f mm / %.3f도 · 연속 %.3f초"),ErrorMm,AngleDeg,TrackingDeviationSeconds);
+                UE_LOG(LogTemp,Warning,TEXT("MOTION_PHYSICS_STOP %s elapsed=%.4f duration=%.4f actual=%s start=%s goal=%s %s"),*GetName(),SegmentElapsed,SegmentDuration,*Actual.ToString(),*ActiveTrajectory.StartTCP.ToString(),*ActiveTrajectory.GoalTCP.ToString(),*Detail);
+                Halt();bMotionBlocked=true;LastStatus=Detail;return false;
+            }
+            HoldForTracking=true;
+        }
+        else TrackingDeviationSeconds=-1.;
+    }
+    double CommandStep=HoldForTracking?0.:Dt;
     if(ActiveTrajectory.Samples.Num()>1)
     {
-        ActiveTrajectory.Reference(SegmentElapsed+Dt,Reference,Feed);
-        if(ChaosPhysics && ChaosPhysics->Active() && bMotionHolding && !bWheelTool && SegmentElapsed<SegmentDuration)
+        ActiveTrajectory.Reference(SegmentElapsed+CommandStep,Reference,Feed);
+        if(HoldForTracking)Feed.Init(0.,Reference.Num());
+        if(ChaosPhysics && ChaosPhysics->Active() && bMotionHolding && !bWheelTool && !HoldForTracking && SegmentElapsed<SegmentDuration)
         {
             // Limit the sampled advance of the OUTERMOST vacuum pad, including wrist
             // rotation. On a slow frame the solver still gets the full physics step.
             // Reserve half of the 2 cm grip separation limit for tracking dynamics.
-            constexpr double MaxPadStepCm=1.;
+            // A constant distance per render tick made the commanded
+            // pad velocity jump as the opposite arm entered/exited planning.
+            // Bound the physical rate as well, including wrist rotation.
+            const double MaxPadStepCm=FMath::Min(1.,Dt*22.);
             const double Radius=FMath::Sqrt(2.)*DoorGripperGeometry::PadOffsetCm+DoorGripperGeometry::PadRadiusCm;
             TArray<double> Prior,Ignored;
             ActiveTrajectory.Reference(SegmentElapsed,Prior,Ignored);
@@ -293,18 +340,6 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
     PeakCommandedJointSpeedDegPerSec=FMath::Max(PeakCommandedJointSpeedDegPerSec,CommandedJointSpeedDegPerSec);
 	if(ChaosPhysics&&ChaosPhysics->Active())
     {
-        if(!ActiveTrajectory.InCorridor(GetTCPWorld()))
-        {
-            const FTransform Actual=GetTCPWorld();
-            const double ErrorMm=10*FVector::Distance(Actual.GetLocation(),FMath::ClosestPointOnSegment(Actual.GetLocation(),ActiveTrajectory.StartTCP.GetLocation(),ActiveTrajectory.GoalTCP.GetLocation()));
-            const double ErrorDegrees=FMath::RadiansToDegrees(Actual.GetRotation().AngularDistance(ActiveTrajectory.GoalTCP.GetRotation()));
-            Feedback.bTrackingDeviation=true;Feedback.LateralErrorMm=ErrorMm;Feedback.AngleErrorDegrees=ErrorDegrees;
-            const FString Detail=FString::Printf(TEXT("실제 TCP 직선 이동 이탈 · %.2f mm / %.3f도 (허용 2 mm / 0.5도)"),ErrorMm,ErrorDegrees);
-            UE_LOG(LogTemp,Warning,TEXT("MOTION_PHYSICS_STOP %s elapsed=%.4f duration=%.4f actual=%s start=%s goal=%s %s"),*GetName(),SegmentElapsed,SegmentDuration,*Actual.ToString(),*ActiveTrajectory.StartTCP.ToString(),*ActiveTrajectory.GoalTCP.ToString(),*Detail);
-            Halt();bMotionBlocked=true;
-            LastStatus=Detail+TEXT(" · 구동 정지");
-            return false;
-        }
         if(ActiveTrajectory.bMeasuredRetreat)
         {
             // The unloaded arm bends as its pad unloads. Correct measured
@@ -335,7 +370,7 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
                 if(Nearby)Reference=MoveTemp(Sol.JointRadians);
             }
         }
-        if((bFollowingTaughtRoute || ActiveTrajectory.bMeasuredRetreat || ActiveTrajectory.bAssemblyPath) && ActiveTrajectory.Samples.Num()>1 && !PendingMotion)
+        if((HoldForTracking || bFollowingTaughtRoute || ActiveTrajectory.bMeasuredRetreat || ActiveTrajectory.bAssemblyPath) && ActiveTrajectory.Samples.Num()>1 && !PendingMotion)
         {
             FString Contact;
             bool Reuse=bVerifiedTransit && !SceneChanged && SinceGeometry<1./30. &&
@@ -352,7 +387,10 @@ bool ARobotArm::StepControlWithFeedback(double Dt,FRobotControlFeedback& Feedbac
             }
             if(Reuse)++DuplicateChecksSkipped;
             else {CheckedCommand=Reference;CheckedActual=Angles;SinceGeometry=0.;}
-            if(!Reuse && (!MotionScene.Clear(*this,Reference,Contact)||(ActiveTrajectory.bAssemblyPath&&!MotionScene.Clear(*this,Angles,Contact))))
+            // Keep measured geometry every step, including on fast programs.
+            // A controller hold can set the command to the exact measured pose.
+            const bool Same=Reference==Angles;
+            if(!Reuse && (!MotionScene.Clear(*this,Reference,Contact)||(!Same && (HoldForTracking||ActiveTrajectory.bMeasuredRetreat||ActiveTrajectory.bAssemblyPath)&&!MotionScene.Clear(*this,Angles,Contact))))
             {
                 Halt();bMotionBlocked=true;LastStatus=TEXT("동작 중 경로 간섭 · ")+Contact;return false;
             }

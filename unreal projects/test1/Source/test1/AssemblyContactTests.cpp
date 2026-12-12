@@ -8,15 +8,15 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssemblyContactTests,"DigitalTwin.Assembly.Con
 bool FAssemblyContactTests::RunTest(const FString&)
 {
     FWheelContactGrip Normal,Weak,Heavy;FTransform A,B,H;
-    double PeakCapacity=0;
-    for(int I=0;I<600;++I){Normal.Step(FTransform::Identity,18,.65,1./120,A);Weak.Step(FTransform::Identity,18,.08,1./120,B);
+    FWheelContactProperties Recipe;FWheelJawSettings Tool;double PeakCapacity=0;
+    for(int I=0;I<600;++I){Normal.Step(FTransform::Identity,Recipe,Tool,1./120,A);Weak.Step(FTransform::Identity,Recipe.MassKg,.08,1./120,B);
         Heavy.Step(FTransform::Identity,90,.65,1./120,H);PeakCapacity=FMath::Max(PeakCapacity,Heavy.Body.GripFrictionCapacityN);}
     TestTrue(TEXT("finite pads support normal wheel"),Normal.Body.GripContacts>0&&FMath::Abs(A.GetLocation().Z)<2);
     TestTrue(TEXT("low friction leaves finite pad and falls without release command"),Weak.Body.GripContacts==0&&B.GetLocation().Z<-100);
     TestTrue(TEXT("wheel has positive angular inertia"),Normal.Body.Inertia.GetMin()>0);
     TestTrue(TEXT("force controlled jaws cannot exceed actuator friction capacity"),PeakCapacity<=1200*.65+.001);
     TestTrue(TEXT("overweight wheel naturally leaves finite pads"),Heavy.Body.GripContacts==0&&H.GetLocation().Z<-100);
-    FWheelContactGrip Placed;FWheelContactProperties Recipe;FWheelJawSettings Tool;
+    FWheelContactGrip Placed;
     const FTransform Station(FRotator(0,180,0),FVector(600,700,100));FTransform PlacedPose;
     for(int I=0;I<600;++I)Placed.Step(Station,Recipe,Tool,1./120,PlacedPose);
     TestTrue(TEXT("same tool and part recipe is invariant under station yaw and translation"),PlacedPose.GetRelativeTransform(Station).Equals(A,.001));

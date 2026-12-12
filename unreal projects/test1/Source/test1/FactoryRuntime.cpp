@@ -1,4 +1,5 @@
 #include "FactoryRuntime.h"
+#include "FactoryP2Line.h"
 #include "RobotArm.h"
 #include "FactoryWristCamera.h"
 #include "CamryAssembly.h"
@@ -119,7 +120,7 @@ void AFactoryRuntime::ApplyPlaybackRate(int32 Rate)
     PlaybackRate=Rate;
     Settings->SetTimeDilation(OriginalDilation*Rate);
     Settings->MaxUndilatedFrameTime=OriginalMaxFrameTime;
-    if(Rate>1)
+    if(bAssembleRearSeatAsRow || Rate>1)
     {
         // The controller and the physics scene must advance the same duration;
         // expensive frames slow playback rather than skipping solver time.
@@ -175,6 +176,27 @@ void AFactoryRuntime::BuildTransportTrack()
     };
     Add(Carrier,Deck.GetLocation(),DeckSize,FLinearColor(.34,.38,.40))->ComponentTags.Add(TEXT("VehiclePallet"));
     const FVector Relative=Deck.GetLocation()-Car->GetActorLocation();
+    if(Layout.P2PitchCm>0.)
+    {
+        const FVector Wheel=L->WheelStationPose().GetLocation()+Relative;
+        const FVector Entry=Wheel+L->WheelStationPose().TransformVectorNoScale(Cell->TransportStartOffsetCm);
+        const FVector Exit=Wheel+L->DoorStationOffsetCm+Axis*FactoryP2Line::ExitTravelCm;
+        if(FactoryP2Line::FitTraverse(*Carrier,Deck,DeckSize,Entry,Exit))
+        {
+            // Low outer guards and two end caps replace the second rail set.
+            // The original guide shoes, belts, slide and drive remain visible.
+            const FVector Mid=(Entry+Exit)*.5;
+            const double HalfSpan=FVector::Distance(Entry,Exit)*.5+DeckSize.X*.5+98.;
+            const FVector Foot(Mid.X,Mid.Y,2.);
+            const FLinearColor Channel(.19f,.25f,.28f),End(.80f,.45f,.09f);
+            for(double S:{-1.,1.})
+            {
+                Add(this,Foot+Q.GetAxisY()*(S*36.5),FVector(2*HalfSpan,3.5,4.),Channel);
+                Add(this,Foot+Axis*(S*HalfSpan),FVector(3.,76.5,4.),End);
+            }
+            return;
+        }
+    }
     FVector From=Deck.GetLocation()-Axis*(Extent.X*.75);
     FVector To=L->WheelStationPose().GetLocation()+L->DoorStationOffsetCm+Axis*(300.+Extent.X*.75)+Relative;
     To.Z=From.Z;From.Z-=9.;To.Z-=9.;
@@ -208,7 +230,22 @@ bool AFactoryRuntime::RefreshAssemblyHardware()
         Arm->SetActorLabel(Item.NameKo);
 #endif
     }
-    BuildTransportTrack();InitialLayoutJson=Layout.ToJson();return true;
+    if(Layout.P2PitchCm>0.)
+    {
+        // Editor refresh only. Replace our old hall geometry, never user actors.
+        if(IsValid(HallRoot))
+        {
+            TArray<USceneComponent*> Old;
+            HallRoot->GetChildrenComponents(true,Old);Old.Insert(HallRoot.Get(),0);
+            for(int32 I=Old.Num()-1;I>=0;--I)
+                if(IsValid(Old[I]) && Old[I]->GetOwner()==this && GeneratedComponents.Contains(Old[I]))
+                {
+                    GeneratedComponents.Remove(Old[I]);RemoveInstanceComponent(Old[I]);Old[I]->DestroyComponent();
+                }
+        }
+        BuildShell();BuildProductionFloor();
+    }
+    BuildTransportTrack();InitialLayoutJson=Layout.ToJson();return !InitialLayoutJson.IsEmpty();
 }
 FString AFactoryRuntime::DepthMonitor() const
 {
@@ -233,6 +270,30 @@ void AFactoryRuntime::BuildProductionFloor()
         C->ComponentTags.Add(TEXT("MotionIgnore"));Color(C,T);
     };
     const double L=Layout.LengthCm,Half=Layout.WidthCm*.5;
+    if(Layout.P2PitchCm>0. && TestAssemblyLine)
+    {
+        // Uncluttered P2. The two logistics lanes are clear of the gantry
+        // posts. Each pair of corner marks is centred on an actual stop.
+        const double X0=TestAssemblyLine->WheelStationPose().GetLocation().X-Layout.HallOrigin.X;
+        const FLinearColor Lane(.095f,.18f,.19f),Edge(.78f,.57f,.16f),Mark(.56f,.66f,.68f);
+        for(double S:{-1.,1.})
+        {
+            const double Y=S*(Half-144.);
+            Paint(L*.5,Y,L-80.,155.,Lane);
+            Paint(L*.5,Y-S*82.,L-80.,5.,Edge);
+            for(int32 Bay=0;Bay<=FactoryP2Line::Door;++Bay)
+            {
+                const double X=X0+Layout.P2PitchCm*Bay;
+                for(double E:{-1.,1.})
+                {
+                    Paint(X+E*261.,S*139.,5.,64.,Mark);
+                    Paint(X+E*227.,S*168.5,63.,5.,Mark);
+                }
+                Paint(X,S*154.,54.,7.,Edge);
+            }
+        }
+        return;
+    }
     auto Fixture=[&](FVector P,FVector Size,FLinearColor Finish){
         P+=FVector(Layout.HallOrigin,0);
         auto* C=MakeMesh(HallRoot,Cube,FTransform(FQuat::Identity,P,Size/100.));
@@ -344,14 +405,52 @@ void AFactoryRuntime::BeginPlay()
     Super::BeginPlay();
     OriginalMaxFrameTime=GetWorld()->GetWorldSettings()->MaxUndilatedFrameTime;
     OriginalDilation=GetWorld()->GetWorldSettings()->TimeDilation;
+    if(bAssembleRearSeatAsRow)ApplyPlaybackRate(PlaybackRate);
     if(ChaosSimulation)ChaosSimulation->PrimaryComponentTick.AddPrerequisite(this,PrimaryActorTick);
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosTest"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosCycleTest"))
         ||FParse::Param(FCommandLine::Get(),TEXT("FactoryModuleStationTest"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryDoorStationTest")))
-    {double Hz=120;FParse::Value(FCommandLine::Get(),TEXT("FactoryChaosHz="),Hz);FApp::SetUseFixedTimeStep(true);FApp::SetFixedDeltaTime(1./FMath::Clamp(Hz,15.,240.));}
+    {
+        const bool RealtimeStation=FParse::Param(FCommandLine::Get(),TEXT("FactoryModuleStationTest")) &&
+            FParse::Param(FCommandLine::Get(),TEXT("FactoryRealtimeStation"));
+        const bool RealtimeLine=FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosCycleTest")) &&
+            FParse::Param(FCommandLine::Get(),TEXT("FactoryRealtimeLine"));
+        if(!RealtimeStation && !RealtimeLine)
+        {
+            double Hz=120;
+            FParse::Value(FCommandLine::Get(),TEXT("FactoryChaosHz="),Hz);
+            FApp::SetUseFixedTimeStep(true);
+            FApp::SetFixedDeltaTime(1./FMath::Clamp(Hz,15.,240.));
+        }
+        // Keep cooked LODs and the full physics world available for unattended runs.
+        if(FParse::Param(FCommandLine::Get(),TEXT("FactoryNoView")))
+            if(auto* Viewport=GetWorld()->GetGameViewport())Viewport->bDisableWorldRendering=true;
+    }
     if(TestAssemblyLine)TestAssemblyLine->SetActorTickEnabled(false);
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryRuntimeAutoTest")))
     { bUseAssemblyIntegration=false; InitialLayoutJson=FFactoryLayout::Default().ToJson(); }
     LoadViewSettings();BuildPreview();
+    // Explicit P2 performance launch only. No slot is written, no production
+    // is queued and all per-part switches remain editable in the normal UI.
+    if(bAssembleRearSeatAsRow && FixedProduction() && FParse::Param(FCommandLine::Get(),TEXT("FactoryP2Performance")))
+    {
+        SetAutoPathPlanningEnabled(false);
+        int32 Count=0;
+        for(auto& Item:Layout.Items)
+        {
+            if(Item.Kind!=EFactoryItemKind::ArticulatedRobot)continue;
+            if(AFactoryCabinArm::IsHandler(Item.TypeId))
+            {
+                const auto Ports=Item.Robot.CabinPorts.IsSet()?Item.Robot.CabinPorts.GetValue():CabinPortsFor(Item.TypeId);
+                for(const auto& Id:Ports)Item.Robot.FastParts.Add(Id);
+            }
+            else for(const auto& Task:Layout.Tasks)if(Task.RobotId==Item.Id)
+                Item.Robot.FastParts.Add(Task.PartId.IsEmpty()?TEXT("part_")+Task.Id:Task.PartId);
+            Count+=Item.Robot.FastParts.Num();
+        }
+        ApplyPlaybackRate(4);
+        Status=TEXT("고속 실행 · 4배속 · 기본 경로 우선 · 로봇별 설정 변경 가능");
+        UE_LOG(LogTemp,Display,TEXT("P2_PERFORMANCE fast_parts=%d rate=%d auto=%d"),Count,PlaybackRate,IsAutoPathPlanningEnabled());
+    }
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryProductionFloorTest")))
     {
         const bool Rig=IsValid(SeatArm)&&IsValid(GlassArm)&&SeatArm!=GlassArm &&
@@ -368,7 +467,8 @@ void AFactoryRuntime::BeginPlay()
         Speed &= PlaybackRate==4 && FMath::IsNearlyEqual(Settings->TimeDilation,OriginalDilation*4)
             && Settings->MaxUndilatedFrameTime*Settings->GetEffectiveTimeDilation()<=UPhysicsSettings::Get()->MaxPhysicsDeltaTime+.00001;
         CyclePlaybackRate();
-        Speed &= PlaybackRate==1 && Settings->MaxUndilatedFrameTime==OriginalMaxFrameTime;
+        Speed &= PlaybackRate==1 && Settings->MaxUndilatedFrameTime<=OriginalMaxFrameTime &&
+            Settings->MaxUndilatedFrameTime*Settings->GetEffectiveTimeDilation()<=UPhysicsSettings::Get()->MaxPhysicsDeltaTime+.00001;
         const bool Ok=Rig&&Saved&&Speed&&ValidateAssemblyBindings(Reason);
         UE_LOG(LogTemp,Display,TEXT("FACTORY_FLOOR_TEST passed=%d robots=%d layout=%d playback=%d detail=%s"),Ok,Rig,Saved,Speed,*Reason);
         FPlatformMisc::RequestExitWithStatus(false,Ok?0:1);
@@ -383,7 +483,7 @@ void AFactoryRuntime::BeginPlay()
     if(FParse::Param(FCommandLine::Get(),TEXT("FactoryAssemblyAutoTest")))
     { const bool Ok=RunAssemblyIntegrationChecks(); FPlatformMisc::RequestExitWithStatus(false,Ok?0:1); return; }
     const bool bTest=FParse::Param(FCommandLine::Get(),TEXT("FactoryRuntimeAutoTest"));
-    bCapturing=FParse::Param(FCommandLine::Get(),TEXT("FactoryRuntimeCapture"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryInspectionCapture"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryRobotSpeedCapture"));
+    bCapturing=FParse::Param(FCommandLine::Get(),TEXT("FactoryLineOverviewCapture"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryRuntimeCapture"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryInspectionCapture"))||FParse::Param(FCommandLine::Get(),TEXT("FactoryRobotSpeedCapture"));
     if(bTest){RunChecks();return;}
     if(!bUseAssemblyIntegration)Status=TEXT("편집 모드: 설비를 드래그하거나 속성 값을 변경하세요. 배치는 A/B 슬롯에 따로 저장됩니다.");
     if(!bCapturing && !bUseAssemblyIntegration && (IFileManager::Get().FileExists(*SlotPath(TEXT("A")))
@@ -401,7 +501,12 @@ void AFactoryRuntime::BeginPlay()
 void AFactoryRuntime::EndPlay(const EEndPlayReason::Type Reason)
 {
     if(GEngine && GEngine->GameViewport && Panel.IsValid())GEngine->GameViewport->RemoveViewportWidgetContent(Panel.ToSharedRef());
-    if(PlaybackRate!=1)ApplyPlaybackRate(1);
+    if(PlaybackRate!=1 || bAssembleRearSeatAsRow)
+    {
+        auto* Settings=GetWorld()->GetWorldSettings();
+        Settings->SetTimeDilation(OriginalDilation);
+        Settings->MaxUndilatedFrameTime=OriginalMaxFrameTime;
+    }
     Panel.Reset();PanelScroll.Reset();
     WheelCloseupBrush.Reset();
     WheelCloseupDragHandle.Reset();
@@ -652,7 +757,35 @@ void AFactoryRuntime::UpdateCamera()
     ViewCamera->SetActorLocation(P);ViewCamera->SetActorRotation(ViewRotation);
 }
 void AFactoryRuntime::FitView(){CameraWidth=FMath::Max(Layout.LengthCm*1.5,Layout.WidthCm*2.4);CameraCentre=Layout.HallOrigin+FVector2D(Layout.LengthCm*.5-CameraWidth*.1,0);CameraYaw=-90;bTopView=true;UpdateCamera();}
-void AFactoryRuntime::FocusWorkcell(){if(bUseAssemblyIntegration){CameraCentre=FVector2D(200,-120);CameraWidth=3200;CameraYaw=90;CameraPitch=-40;bTopView=false;UpdateCamera();return;}auto* S=Layout.Find(Layout.StationId);CameraCentre=S?S->Position+FVector2D(100,-180):FVector2D(Layout.LengthCm*.5,0);CameraWidth=1800;CameraYaw=90;CameraPitch=-46;bTopView=false;UpdateCamera();}
+void AFactoryRuntime::FocusWorkcell()
+{
+    if(bUseAssemblyIntegration)
+    {
+        CameraCentre=FVector2D(200,-120);CameraWidth=3200;CameraYaw=90;CameraPitch=-40;
+        if(Layout.P2PitchCm>0. && TestAssemblyLine && TestAssemblyLine->WheelCell)
+        {
+            // Keep the entire feed-to-exit run to the right of the controls.
+            // At yaw +90 screen-right is -X. Allow space for both end drives.
+            const auto Wheel=TestAssemblyLine->WheelStationPose();
+            const auto Entry=Wheel.TransformPositionNoScale(TestAssemblyLine->WheelCell->TransportStartOffsetCm);
+            const auto Exit=Wheel.GetLocation()+TestAssemblyLine->DoorStationOffsetCm+FVector::ForwardVector*FactoryP2Line::ExitTravelCm;
+            FVector2D View(1280.,720.);
+            if(auto* Viewport=GetWorld()->GetGameViewport())Viewport->GetViewportSize(View);
+            const double PanelFraction=FMath::Clamp(285./FMath::Max(1280.,View.X),.15,.21);
+            const double Span=(FVector::Distance(Entry,Exit)+1080.)/(1.-PanelFraction);
+            CameraWidth=Span/(1.8*FMath::Tan(FMath::DegreesToRadians(30.)));
+            CameraCentre=FVector2D((Entry+Exit)*.5)+FVector2D(.5*PanelFraction*Span,90.);
+            CameraPitch=-48.;
+        }
+    }
+    else
+    {
+        auto* S=Layout.Find(Layout.StationId);
+        CameraCentre=S?S->Position+FVector2D(100,-180):FVector2D(Layout.LengthCm*.5,0);
+        CameraWidth=1800;CameraYaw=90;CameraPitch=-46;
+    }
+    bTopView=false;UpdateCamera();
+}
 void AFactoryRuntime::ToggleView(){bTopView=!bTopView;UpdateCamera();}
 void AFactoryRuntime::ZoomIn(){CameraWidth=FMath::Max(250.,CameraWidth*.85);UpdateCamera();}
 void AFactoryRuntime::ZoomOut(){CameraWidth=FMath::Min(30000.,CameraWidth/ .85);UpdateCamera();}
@@ -697,7 +830,11 @@ void AFactoryRuntime::RequestVehicle(int32 Count)
 {
     if(bDoorOnlyPreview)return;
     if(!FixedProduction()||Count<=0||RunState==EFactoryRunState::Fault||RunState==EFactoryRunState::Stopped)return;
-    if(!SupplyEnabled){SupplyEnabled=true;NextSupply=SupplyClock+SupplyPeriod;}
+    if(!SupplyEnabled)
+    {
+        SupplyEnabled=true;NextSupply=SupplyClock+SupplyPeriod;
+        UE_LOG(LogTemp,Display,TEXT("P2_LINE_ORDER count=%d"),Count);
+    }
     PendingVehicles+=FMath::Min(Count,1024-PendingVehicles);
     bNeedsPanel=true;
 }

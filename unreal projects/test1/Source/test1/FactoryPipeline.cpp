@@ -75,8 +75,9 @@ void FFactoryPipeline::Capture(UFactoryChaosSimulation& First)
     // Project both bumpers and the carrier onto the calibrated rail. Include
     // braking and sampling clearance before reserving a downstream dock.
     RequiredPitch=Nose-Tail+8.;
-    UE_LOG(LogTemp,Display,TEXT("P2_LINE_READY stock=%d pitch_cm=%.2f wheel=%s seat=%s door=%s"),
-        Stock.Num(),RequiredPitch,*Wheel.GetLocation().ToString(),*Cabin.GetLocation().ToString(),*Door.GetLocation().ToString());
+    UE_LOG(LogTemp,Display,TEXT("P2_LINE_READY stock=%d pitch_cm=%.2f wheel=%s seat=%s glass=%s door=%s"),
+        Stock.Num(),RequiredPitch,*Wheel.GetLocation().ToString(),*Cabin.GetLocation().ToString(),
+        *First.GlassDock.GetLocation().ToString(),*Door.GetLocation().ToString());
 }
 
 AFactoryPhysicsBody* FFactoryPipeline::MakeBody(UFactoryChaosSimulation& P,const FStockBody& S)
@@ -116,8 +117,16 @@ AFactoryPhysicsBody* FFactoryPipeline::MakeBody(UFactoryChaosSimulation& P,const
     Body->PartId=S.Id;Body->Visual=Visual->GetRootComponent();Body->ShapeInVisual=S.Shape;
     Body->ConfigureBox(S.Shape*S.Inlet,S.Extent,S.Mass,false);
     ApplyFactoryContactMaterial(*Body,P.ContactFriction,P.ContactRestitution);
+    // Select the per-vehicle filter while the shape is still a single box.
+    // Avoid a second filter rebuild over the entire cooked hull collection.
+    if(P.bUsesMountedChannel && (S.Kind==EStock::Chassis || S.Kind==EStock::Installed))
+    {
+        Body->Body->SetCollisionObjectType(P.MountedChannel);
+        Body->Body->SetCollisionResponseToChannel(P.MountedChannel,ECR_Ignore);
+    }
+    if(Body->Body->BodyInstance.bUseCCD!=S.CCD)Body->Body->SetUseCCD(S.CCD);
     if(S.Geometry.IsValid())CastChecked<UFactoryCollisionShape>(Body->Body)->UseCookedProductShape(S.Geometry.Get());
-    Body->Body->SetUseCCD(S.CCD);Body->Body->SetMassOverrideInKg(NAME_None,S.Mass,true);
+    Body->Body->SetMassOverrideInKg(NAME_None,S.Mass,true);
     Body->EnableDynamics(true);P.TotalMassKg+=S.Mass;
     if(P.Vehicle.IsValid())Body->PrimaryActorTick.AddPrerequisite(P.Vehicle.Get(),P.Vehicle->PrimaryActorTick);
     return Body;
@@ -162,7 +171,7 @@ bool FFactoryPipeline::Admit(UFactoryChaosSimulation& P)
     const double Start=FPlatformTime::Seconds();
     auto* Root=P.LineRoot();
     P.ProductId=FGuid::NewGuid();P.LineNumber=NextNumber++;P.AdmittedAt=P.Runtime()->SupplyClock;
-    P.WheelStation=Wheel;P.CabinDock=Cabin;P.DoorStation=Door;P.RailAxis=Axis;
+    P.WheelStation=Wheel;P.CabinDock=Cabin;P.GlassDock=Root->GlassDock;P.DoorStation=Door;P.RailAxis=Axis;
     P.Robots=Root->Robots;P.ModuleSequence=Modules;
     for(const ECollisionChannel Channel:{ECC_GameTraceChannel2,ECC_GameTraceChannel3,ECC_GameTraceChannel4})
     {
@@ -233,6 +242,13 @@ void UFactoryChaosSimulation::BeginLineIfEnabled()
         TEXT("FactoryChaosWheelsOnly"),TEXT("FactoryNoGripTest"),TEXT("FactoryChaosRecoveryTest"),TEXT("FactoryChaosBreakGripTest")})
         if(FParse::Param(FCommandLine::Get(),Test))return;
     Pipeline=MakeShared<FFactoryPipeline>();Pipeline->Capture(*this);
+    const auto* R=Runtime();
+    const bool Pace=R->Layout.P2PitchCm<=0. && FParse::Param(FCommandLine::Get(),TEXT("FactoryP2Performance")) &&
+        !FParse::Param(FCommandLine::Get(),TEXT("FactoryImmediateSupply"));
+    Pipeline->bPaceBatch=Pace && R->SupplyMode==AFactoryRuntime::ESupplyMode::Manual && R->PendingVehicles==2;
+    Pipeline->bPaceContinuous=Pace && R->SupplyMode==AFactoryRuntime::ESupplyMode::WhenWheelFree;
+    if(Pipeline->bPaceBatch || Pipeline->bPaceContinuous)
+        UE_LOG(LogTemp,Display,TEXT("P2_PACED_INFEED release=glass_dock order=%d"),R->PendingVehicles);
     LineNumber=Runtime()->ExitedVehicles+1;Pipeline->NextNumber=LineNumber+1;AdmittedAt=Runtime()->SupplyClock;
     UE_LOG(LogTemp,Display,TEXT("P2_LINE_INFEED number=%d product=%s line_s=%.3f"),LineNumber,*ProductId.ToString(EGuidFormats::Digits),AdmittedAt);
 }
@@ -240,6 +256,24 @@ void UFactoryChaosSimulation::BeginLineIfEnabled()
 bool UFactoryChaosSimulation::TryAdmitQueuedVehicle()
 {
     if(!Pipeline || !HasActiveLine() || !Pipeline->ClearToDock(*this,Pipeline->NextNumber,WheelStation.GetLocation()))return false;
+    const auto* R=Runtime();
+    const bool Batch=Pipeline->bPaceBatch && R->SupplyMode==AFactoryRuntime::ESupplyMode::Manual && R->PendingVehicles==1;
+    const bool Continuous=Pipeline->bPaceContinuous && R->SupplyMode==AFactoryRuntime::ESupplyMode::WhenWheelFree && R->PendingVehicles==0;
+    if(Batch || Continuous)
+    {
+        // Pull from the real predecessor, never a timer. The glass operations
+        // leave the wheel pair time to finish before the next cabin handoff.
+        // An absent glazing station or a different line program must not stall.
+        const auto* Previous=Following.IsEmpty()?this:Following.Last().Get();
+        if(Previous && Previous->bRunning && Previous->ModuleSequence.IsValidIndex(Previous->ModuleIndex))
+        {
+            const int32 Glass=Previous->ModuleSequence.IndexOfByKey(TEXT("module:Windshield"));
+            const int32 Rear=Previous->ModuleSequence.IndexOfByKey(TEXT("module:RearGlass"));
+            if(Glass>0 && Rear>Glass && Previous->ModuleIndex<Glass &&
+                (Previous->LineStage==ELineStage::DockCabin || Previous->LineStage==ELineStage::Cabin))return false;
+        }
+    }
+    Pipeline->bPaceBatch=false;
     auto* Other=NewObject<UFactoryChaosSimulation>(GetOwner(),NAME_None,RF_Transient);
     GetOwner()->AddInstanceComponent(Other);Other->LineOwner=this;
     Other->PrimaryComponentTick.bStartWithTickEnabled=false;Other->RegisterComponent();Other->SetComponentTickEnabled(false);
@@ -276,14 +310,22 @@ FString UFactoryChaosSimulation::LineWorkText() const
         Lines+=FString::Printf(TEXT("%d호차 · %s · %d/%d"),P.LineNumber,*Stage,P.CompletedTasks,P.OperationCount());
     };
     Add(*this);for(const UFactoryChaosSimulation* P:Following)Add(*P);
+    if(Pipeline && (Pipeline->bPaceBatch || Pipeline->bPaceContinuous) && HasActiveLine())
+    {
+        const auto* Previous=Following.IsEmpty()?this:Following.Last().Get();
+        if(Previous && Previous->bRunning && Previous->ModuleSequence.IsValidIndex(Previous->ModuleIndex) &&
+            Previous->ModuleSequence.IndexOfByKey(TEXT("module:Windshield"))>Previous->ModuleIndex &&
+            (Previous->LineStage==ELineStage::Cabin || Previous->LineStage==ELineStage::DockCabin))
+            Lines+=TEXT("\n다음 차체 · 앞차 시트 공정 완료 후 투입");
+    }
     return Lines;
 }
 
 void FFactoryPipeline::Outfeed(UFactoryChaosSimulation& P)
 {
     P.bShipped=true;
-    // The batch check and UI need only the last two outfeeds.
-    if(Shipments.Num()>=2)Shipments.RemoveAt(0);
+    // Retain a full line of receipts, including the separate glazing bay.
+    if(Shipments.Num()>=4)Shipments.RemoveAt(0);
     auto& Record=Shipments.AddDefaulted_GetRef();Record.Id=P.ProductId;Record.Entry=P.AdmittedAt;Record.Exit=P.Runtime()->SupplyClock;
     UE_LOG(LogTemp,Display,TEXT("P2_LINE_OUTFEED number=%d product=%s line_s=%.3f tasks=%d"),P.LineNumber,*P.ProductId.ToString(EGuidFormats::Digits),Record.Exit,P.CompletedTasks);
 }

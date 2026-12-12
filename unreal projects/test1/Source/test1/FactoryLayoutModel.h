@@ -53,6 +53,7 @@ struct FFactoryLayout
     bool bTasksInitialized=false;
     int32 LayoutVersion=5;
     bool bCabinCellsInitialized=false;
+    double P2PitchCm=0.; // zero identifies the original non-uniform P2 template
     TMap<FString,FVector> PartOffsetsCm; // Supply offsets in world axes; editable only while stopped.
     TArray<FFactoryTask> Tasks;
     static FFactoryLayout Default();

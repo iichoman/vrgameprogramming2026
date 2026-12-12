@@ -88,6 +88,10 @@ void UFactoryChaosSimulation::TickDoorCheck(double)
         Factory->TestAssemblyLine->ConfigureIncidentDemo(0);
         Factory->ResetCycle();
         if(FParse::Param(FCommandLine::Get(),TEXT("FactoryAutoWheelCycle")))Factory->SetAutoPathPlanningEnabled(true);
+        if(FParse::Param(FCommandLine::Get(),TEXT("FactoryBatchFast")))
+            for(const auto& Task:Factory->Layout.Tasks)
+                if(Task.PartType==TEXT("door"))
+                    if(auto* Item=Factory->Layout.Find(Task.RobotId))Item->Robot.FastParts.Add(Task.PartId);
         TestPhase=1;
         if(Start()&&InstallStationTestFixture(ModuleSequence))
         {
@@ -204,7 +208,18 @@ void UFactoryChaosSimulation::TickDoorCheck(double)
         }
         Rows.Add(MakeShared<FJsonValueObject>(Row));
     }
-    const bool End=LineStage==ELineStage::Inspection||!bRunning||Clock>650;
+    // Four doors run on two shared arms. Measure real stage changes, including
+    // empty-tool clearance and verified home, rather than aborting a moving arm
+    // on an elapsed time inherited from the separate door-only preview.
+    for(const auto& Job:Jobs)if(Job.Task.PartType==TEXT("door"))
+    {
+        const double Stage=Job.bComplete?100.:double(Job.Stage)+(Job.PadClearanceEndInVehicle.IsSet()?.25:0.);
+        const FString Key=TEXT("door_fixture_phase.")+Job.Task.Id;
+        if(!TestValues.Contains(Key) || TestValues.FindRef(Key)!=Stage)
+        {TestValues.Add(Key,Stage);TestValues.Add(TEXT("door_fixture_last_progress"),Clock);}
+    }
+    const bool Stalled=Clock-TestValues.FindRef(TEXT("door_fixture_last_progress"))>180.;
+    const bool End=LineStage==ELineStage::Inspection || !bRunning || Stalled || Clock>1200.;
     if(!End)return;
     TArray<FString> InputIds;
     for(const auto& Pair:Parts)if(TestValues.Contains(TEXT("fixture_input.")+Pair.Key))InputIds.Add(Pair.Key);

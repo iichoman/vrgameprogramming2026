@@ -52,6 +52,7 @@ bool FRobotSceneTests::RunTest(const FString&)
     auto* Floor=Box(FVector(0,0,-5),FVector(10,10,.1));
     auto* Obstacle=Box(FVector(70,70,50),FVector(.15,.15,1));
     FRobotMotionScene Scene;Scene.Capture(*Arm,nullptr,false);FString Reason;
+    TestTrue(TEXT("initial scene geometry is ready"), Scene.PrepareGeometry(true));
     const auto Start=Arm->GetAnglesRadians();auto Goal=Start;Goal[0]=PI/2;
     auto Clear=[&](const auto& Q){return Scene.Clear(*Arm,Q,Reason);};
     TestTrue(TEXT("floor below arm permits start"),Clear(Start));
@@ -73,7 +74,16 @@ bool FRobotSceneTests::RunTest(const FString&)
     const auto Before=Arm->CurrentAnglesDegrees;
     TestTrue(TEXT("command queues without synchronous search"),Arm->CommandJointDegrees({20,0,0,0,0,0}));
     TestTrue(TEXT("pending plan cannot report arrival"),Arm->IsMotionPlanning()&&!Arm->IsAtJointTarget());
-    TestFalse(TEXT("blocked start rejected by planning/execution guard"),Arm->StepControl(1./120));
+    // Requests may spend several control slices preparing and checking geometry.
+    // No slice may advance a joint through the obstacle, including the final one.
+    bool Rejected=false, StayedAtStart=true;
+    for(int I=0;I<5000 && !Rejected && Arm->IsMotionPlanning();++I)
+    {
+        Rejected=!Arm->StepControl(1./120);
+        StayedAtStart &= (Before==Arm->CurrentAnglesDegrees);
+    }
+    TestTrue(TEXT("blocked start rejected by planning/execution guard"), Rejected && Arm->bMotionBlocked);
+    TestTrue(TEXT("arm stays still throughout guarded planning"), StayedAtStart);
     TestTrue(TEXT("rejection never teleports the arm"),Before==Arm->CurrentAnglesDegrees);
     Obstacle->SetActorLocation(FVector(500,500,50));Obstacle->SetActorScale3D(FVector(.15));
     TestTrue(TEXT("new clear request can be planned"),Arm->CommandJointDegrees({20,0,0,0,0,0}));
@@ -105,7 +115,10 @@ bool FRobotSceneTests::RunTest(const FString&)
     Arm->MeshBindings[0].RelativePoseCm=FTransform(FRotator(0,0,90),FVector(100,0,50),FVector(.66,.66,.16));
     Arm->InitializeArm();Obstacle->SetActorLocation(FVector(130,0,80));Obstacle->SetActorScale3D(FVector(.04));
     Scene.Capture(*Arm,nullptr,false);
-    TestTrue(TEXT("wheel bounding-box corner does not falsely collide outside tire surface"),Clear(Start));
+    TestTrue(TEXT("replacement cylinder geometry is ready before contact measurement"), Scene.PrepareGeometry(true));
+    const bool WheelClear=Clear(Start);
+    if(!WheelClear) AddInfo(Reason);
+    TestTrue(TEXT("wheel bounding-box corner does not falsely collide outside tire surface"),WheelClear);
     Obstacle->SetActorLocation(FVector(500,500,50));Floor->SetActorScale3D(FVector(40,20,.3));Floor->SetActorLocation(FVector(0,0,-15));
     Arm->MeshBindings[0].RelativePoseCm.SetLocation(FVector(100,0,33.7));Arm->InitializeArm();Scene.Capture(*Arm,nullptr,false);
     TestTrue(TEXT("nonuniform floor and rotated wheel preserve real clearance"),Clear(Start));
@@ -139,6 +152,14 @@ bool FRobotInsertionReferenceTests::RunTest(const FString&)
     TestFalse(TEXT("lateral insertion deviation blocked"),T.InCorridor(Bad));
     Bad=Middle;Bad.SetRotation(FQuat(FVector::RightVector,FMath::DegreesToRadians(2.))*Bad.GetRotation());
     TestFalse(TEXT("mid-insertion tilt blocked"),T.InCorridor(Bad));
+    auto Beyond=T.GoalTCP;
+    Beyond.AddToTranslation((T.GoalTCP.GetLocation()-T.StartTCP.GetLocation()).GetSafeNormal()*2.);
+    TestFalse(TEXT("loaded insertion still rejects axial overtravel"),T.InCorridor(Beyond));
+    T.bOpenWithdrawalEnd=true;
+    TestTrue(TEXT("empty tool may clear its exit plane by 20 mm"),T.InCorridor(Beyond));
+    TestFalse(TEXT("before clearance a tilted tool is still detected"),T.InCorridor(Bad));
+    T.bOpenWithdrawalEnd=false;
+    TestFalse(TEXT("near-panel pad release retains its bounded stroke"),T.InCorridor(Beyond));
     TestTrue(TEXT("checking a path does not change the requested mounting pose"),T.GoalTCP.GetLocation().Equals(FVector(92,104,50)));
     return true;
 }

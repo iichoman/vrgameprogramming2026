@@ -212,6 +212,25 @@ bool AFactoryFoldingBench::AlignedToJig(const FFactoryChaosPart& Part) const
         if(FVector::Dist(Base.TransformPosition(Point.Position),Receiver.TransformPosition(Point.Position))>LimitCm)return false;
     return true;
 }
+bool AFactoryFoldingBench::PrepareDeploymentShapes(const FFactoryChaosPart& Part)
+{
+    if (!BackVisual || !Part.Rigid.IsValid()) return false;
+    FActorSpawnParameters Spawn;
+    Spawn.Owner = this;
+    Spawn.ObjectFlags |= RF_Transient;
+    Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    auto* Probe = GetWorld()->SpawnActor<AFactoryPhysicsBody>(Spawn);
+    if (!Probe) return false;
+    auto* Shape = CastChecked<UFactoryCollisionShape>(Probe->Body);
+    const FBox Bounds = AFactoryPhysicsBody::VisibleBounds(BackVisual);
+    const FVector Origin = Part.Rigid->ShapeInVisual.GetLocation();
+    // Only direct mesh children belong to the base. The non-mesh backrest
+    // hinge and its children are a separate body when the locking pin opens.
+    const bool Ready = Shape->UseComponentHulls(BackVisual, Bounds)
+        && Shape->UseComponentHulls(GetRootComponent(), FBox(Origin - FVector(1.), Origin + FVector(1.)));
+    Probe->Destroy();
+    return Ready;
+}
 bool AFactoryFoldingBench::StartHinge(FFactoryChaosPart& Part)
 {
     if(!Part.bMounted || UFactoryPhysicsConstraint::Broken(Part.Mount) || IsValid(Part.Grip) || Pickups!=1 || !BackVisual)return false;

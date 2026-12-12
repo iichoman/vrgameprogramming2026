@@ -169,7 +169,25 @@ bool AFactoryPhysicsBody::Configure(USceneComponent* Root,const FString& Id,doub
 FTransform AFactoryPhysicsBody::VisualPose() const {return ShapeInVisual.Inverse()*Body->GetComponentTransform();}
 void AFactoryPhysicsBody::SyncVisual()
 {
-    if(Visual.IsValid())Visual->SetWorldTransform(VisualPose(),false,nullptr,ETeleportType::TeleportPhysics);
+    if(!Visual.IsValid())return;
+    const auto Pose=VisualPose();
+    // Compare against the last published pose, never against the last tick.
+    // Bound the displacement of every render vertex, including rotation
+    // about a remote CAD origin. Physics, contacts and sensors still sample
+    // the actual body. Avoid touching the whole hierarchy for solver noise.
+    const FTransform& Last=Visual->GetComponentTransform();
+    if(Last.Equals(Pose,0.))return;
+    constexpr double MaxVisualTravelCm=.0001;
+    const double Travel=FVector::Dist(Last.GetLocation(),Pose.GetLocation());
+    if(Travel<MaxVisualTravelCm && Last.GetScale3D().Equals(Pose.GetScale3D(),0.))
+    {
+        const FQuat& A=Last.GetRotation();
+        const FQuat& B=Pose.GetRotation();
+        const double Radius=ShapeInVisual.GetLocation().Size()+Body->GetScaledBoxExtent().Size();
+        const double RotationChord=FMath::Min((A-B).Size(),(A+B).Size());
+        if(Travel+2.*Radius*RotationChord<MaxVisualTravelCm)return;
+    }
+    Visual->SetWorldTransform(Pose,false,nullptr,ETeleportType::TeleportPhysics);
 }
 void AFactoryPhysicsBody::EnableDynamics(bool Enable)
 {Body->SetSimulatePhysics(Enable);if(Enable){Body->WakeAllRigidBodies();Body->SetEnableGravity(true);}}

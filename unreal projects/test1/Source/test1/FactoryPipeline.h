@@ -41,6 +41,8 @@ struct FFactoryPipeline
     FVector Axis;
     double RequiredPitch=0.,MinPitch=TNumericLimits<double>::Max(),WorkOverlap=0.;
     int32 PeakInLine=1,NextNumber=2;
+    // Delay building an entire idle chassis until the previous product frees the cabin.
+    bool bPaceBatch=false, bPaceContinuous=false;
     void Capture(UFactoryChaosSimulation& First);
     bool Admit(UFactoryChaosSimulation& Product);
     bool Supply(UFactoryChaosSimulation& Product,EStock Kind);

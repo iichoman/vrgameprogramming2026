@@ -10,6 +10,7 @@
 #include "Chaos/Convex.h"
 #include "Chaos/GJK.h"
 #include "Algo/Sort.h"
+#include <algorithm>
 
 FFactorySeatClearance::FFactorySeatClearance(const AFactoryPhysicsBody& Part,const AActor* Tool,const FTransform& Mounted,bool ProvenLinkProgram)
     : Rack(Part.VisualPose()),MountCenter(Mounted.TransformPosition(Part.ShapeInVisual.GetLocation())),bProvenLinkProgram(ProvenLinkProgram)
@@ -142,8 +143,12 @@ int32 FFactorySeatClearance::FCad::BuildNode(int32 First,int32 Count)
     {
         const FVector Size=N.Bounds.GetSize();
         const int32 Axis=Size.X>=Size.Y && Size.X>=Size.Z?0:Size.Y>=Size.Z?1:2;
-        Algo::Sort(MakeArrayView(Indices).Slice(First,Count),[&](int32 A,int32 B)
-            {return Hulls[A].Bounds.GetCenter()[Axis]<Hulls[B].Bounds.GetCenter()[Axis];});
+        auto* Start=Indices.GetData()+First;
+        std::nth_element(Start,Start+Count/2,Start+Count,[&](int32 A,int32 B)
+        {
+            const auto& X=Hulls[A].Bounds;const auto& Y=Hulls[B].Bounds;
+            return X.Min[Axis]+X.Max[Axis]<Y.Min[Axis]+Y.Max[Axis];
+        });
         const int32 Left=BuildNode(First,Count/2);
         const int32 Right=BuildNode(First+Count/2,Count-Count/2);
         Tree[Index].Left=Left;
@@ -251,28 +256,31 @@ bool FFactorySeatClearance::FBody::IntersectsBody(const FBody& Moving,const FTra
         return Component->ComponentOverlapComponent(Moving.Component,MovedFrame.GetLocation(),MovedFrame.GetRotation(),FCollisionQueryParams::DefaultQueryParam);
     }
     const Chaos::FRigidTransform3 Pose(Relative.GetLocation(),Relative.GetRotation());
-    TArray<FIntPoint,TInlineAllocator<64>> Pending;
-    Pending.Add(FIntPoint(0,0));
+    const FMatrix MovingToFixed = Relative.ToMatrixWithScale();
+    struct FPair { int32 Fixed, Moving; FBox Bounds; };
+    TArray<FPair,TInlineAllocator<64>> Pending;
+    auto MovedBounds = [&](const FBox& Box) { return Box.TransformBy(MovingToFixed).ExpandBy(ClearanceCm); };
+    Pending.Add({0,0,MovedBounds(Moving.Geometry->Tree[0].Bounds)});
     while(!Pending.IsEmpty())
     {
         const auto Pair=Pending.Pop(EAllowShrinking::No);
-        const auto& Fixed=Geometry->Tree[Pair.X];
-        const auto& Load=Moving.Geometry->Tree[Pair.Y];
-        if(!Fixed.Bounds.Intersect(Load.Bounds.TransformBy(Relative).ExpandBy(ClearanceCm)))continue;
+        const auto& Fixed=Geometry->Tree[Pair.Fixed];
+        const auto& Load=Moving.Geometry->Tree[Pair.Moving];
+        if(!Fixed.Bounds.Intersect(Pair.Bounds))continue;
         if(Fixed.Left!=INDEX_NONE && (Load.Left==INDEX_NONE || Fixed.Count>=Load.Count))
         {
-            Pending.Emplace(Fixed.Left,Pair.Y);
-            Pending.Emplace(Fixed.Right,Pair.Y);
+            Pending.Add({Fixed.Left,Pair.Moving,Pair.Bounds});
+            Pending.Add({Fixed.Right,Pair.Moving,Pair.Bounds});
         }
         else if(Load.Left!=INDEX_NONE)
         {
-            Pending.Emplace(Pair.X,Load.Left);
-            Pending.Emplace(Pair.X,Load.Right);
+            Pending.Add({Pair.Fixed,Load.Left,MovedBounds(Moving.Geometry->Tree[Load.Left].Bounds)});
+            Pending.Add({Pair.Fixed,Load.Right,MovedBounds(Moving.Geometry->Tree[Load.Right].Bounds)});
         }
         else for(int32 M=Load.First;M<Load.First+Load.Count;++M)
         {
             const auto& MobileHull=Moving.Geometry->Hulls[Moving.Geometry->Indices[M]];
-            const auto Bounds=MobileHull.Bounds.TransformBy(Relative).ExpandBy(ClearanceCm);
+            const auto Bounds=MovedBounds(MobileHull.Bounds);
             for(int32 F=Fixed.First;F<Fixed.First+Fixed.Count;++F)
             {
                 const auto& FixedHull=Geometry->Hulls[Geometry->Indices[F]];

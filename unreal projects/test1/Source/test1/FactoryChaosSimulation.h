@@ -4,6 +4,7 @@
 #include "FactoryLayoutModel.h"
 #include "FactoryTaskModel.h"
 #include "FactoryModuleStation.h"
+#include "FactoryFrontSeatPair.h"
 #include "FactoryRearSeatParts.h"
 #include "FactoryFrontSeatAttachments.h"
 #include "FactorySeatRow.h"
@@ -11,6 +12,7 @@
 #include "FactoryAssemblyPathPlanner.h"
 #include "FactoryWristCamera.h"
 #include "FactoryCycleProgram.h"
+#include "FactoryTransportGrip.h"
 #include "FactoryChaosSimulation.generated.h"
 class AFactoryPhysicsBody;
 class AFactoryRuntime;
@@ -54,6 +56,10 @@ struct FFactoryChaosPart
     FTransform DoorHingeInPart=FTransform::Identity;
     UPhysicsConstraintComponent* Supply=nullptr;
     UPhysicsConstraintComponent* Grip=nullptr;
+    TWeakObjectPtr<UPhysicsConstraintComponent> LastVacuumJoint;
+    double LastVacuumLimitN=-1.;
+    FFactoryTransportGrip TransportGrip;
+    double LastFastGripUse=-1.;
     UPhysicsConstraintComponent* Mount=nullptr;
     FTransform Measured,MeasuredTarget;
     double SampleTime=-1,SpeedMps=0,ErrorMm=0,ObservationConfidence=0;
@@ -371,7 +377,7 @@ private:
     enum class ELineStage : uint8 { DockWheels, Wheels, DockCabin, Cabin, DockDoors, Doors, Inspection, Outfeed };
     ELineStage LineStage = ELineStage::DockWheels;
     ELineStage WaitingStage = ELineStage::DockWheels;
-    FTransform WheelStation,CabinDock,DoorStation;
+    FTransform WheelStation,CabinDock,GlassDock,DoorStation;
     // This component owns one product's parts, jobs and station progress.
     // IDs in Parts are local to this vehicle.
     FGuid ProductId;
@@ -383,9 +389,7 @@ private:
     const FFactoryModuleStation& Handler(const FString& Id) const {auto* Root=LineRoot();return FFactoryModuleStation::UsesGlassArm(Id)?Root->GlassHandler:(Id==TEXT("module:Seat_Front_R")&&Root->bSplitSeatHandlers?Root->RightSeatHandler:Root->SeatHandler);}
     FTransform ModuleDock(const FString& Id) const
     {
-        FTransform Dock=CabinDock;
-        if(FFactoryModuleStation::UsesGlassArm(Id))Dock.AddToTranslation((DoorStation.GetLocation()-WheelStation.GetLocation())*.23);
-        return Dock;
+        return FFactoryModuleStation::UsesGlassArm(Id)?GlassDock:CabinDock;
     }
     TMap<FString,double> GroupStart,GroupEnd;
     FFactoryRearSeatParts RearSeatParts;
@@ -397,7 +401,17 @@ private:
     }
     FFactoryFrontSeatAttachments FrontSeatAttachments;
     TArray<FString> ModuleSequence;
+    // A paired step owns two wrists until both mounts and both returns pass.
+    // ModuleIndex remains the start of that step for downstream occupancy.
     int32 ModuleIndex = 0;
+    FFactoryFrontSeatPair FrontSeats;
+    bool IsCurrentModule(int32 Index) const
+    {
+        return LineStage==ELineStage::Cabin && ModuleSequence.IsValidIndex(Index) &&
+            (FrontSeats.Active()?FrontSeats.Pending(Index-ModuleIndex):Index==ModuleIndex);
+    }
+    void StepCabin(double Dt);
+    bool StepCabinPart(FFactoryChaosPart& Part,double Dt,bool PrepareOnly=false);
     void TransferTo(const FTransform& Destination, ELineStage DockStage);
     bool InspectProduct(FString& Detail) const;
     void WriteProductResult(bool Passed);
@@ -405,7 +419,7 @@ private:
     FTransform TestRackPose=FTransform::Identity;
     void RecordPartMeasurements(FJsonObject& Row,const FFactoryChaosPart& Part) const;
     FTransform MeasuredVehicle,MeasuredCarriage;
-    bool ConfirmVehicleDock(const FTransform& Dock,bool CarriageSettled);
+    bool ConfirmVehicleDock(const FTransform& Dock,bool CarriageSettled,bool ExitPlane=false);
     FVector MeasuredCarriageVelocity=FVector::ZeroVector;
     FVector CarriageTarget;
     FVector RailAxis=FVector::ForwardVector;
@@ -445,7 +459,7 @@ private:
     bool RecordWheelCase(FJsonObject& Report) const;
     bool BeginRecovery(FFactoryChaosJob& Job,const FRobotControlFeedback& Feedback);
     void Sample();
-    bool DriveCarriage(double Dt);
+    bool DriveCarriage(double Dt,double AttachedMassKg=-1.);
     int TestPhase=0;
     double TestTime=0;
     TArray<TWeakObjectPtr<AFactoryPhysicsBody>> TestBodies;

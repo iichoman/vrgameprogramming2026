@@ -1,4 +1,5 @@
 #include "FactoryRuntime.h"
+#include "FactoryP2Line.h"
 #include "FactoryChaosSimulation.h"
 #include "FactoryAssemblyEquipment.h"
 #include "FactoryCabinArm.h"
@@ -25,6 +26,18 @@ void AFactoryRuntime::EnsureRightDoor()
     if(!RightDoorCell)
     {
         FActorSpawnParameters P;P.Owner=this;P.Template=D;
+        if(FactoryP2Line::IsMap(GetWorld()))
+        {
+            // Both pointers to the mirror cell are transient. Older editor
+            // refreshes persisted the actor but lost those pointers on reload.
+            TArray<ADoorAssemblyCell*> Stale;
+            for(TActorIterator<ADoorAssemblyCell> It(GetWorld());It;++It)
+                if(*It!=D && It->GetOwner()==this && It->Assembly==Car && It->bRightDoor &&
+                    It->bExternallyDriven && !It->bAutoStart && It->FindComponentByClass<UDoorInspectionComponent>())
+                    Stale.Add(*It);
+            for(auto* Mirror:Stale)Mirror->Destroy();
+            P.ObjectFlags|=RF_Transient;
+        }
         RightDoorCell=GetWorld()->SpawnActor<ADoorAssemblyCell>(ADoorAssemblyCell::StaticClass(),FTransform::Identity,P);
         if(!RightDoorCell)return;
         auto* R=RightDoorCell.Get();R->bRightDoor=true;R->bExternallyDriven=true;R->bAutoStart=false;R->SetActorTickEnabled(false);R->Assembly=Car;

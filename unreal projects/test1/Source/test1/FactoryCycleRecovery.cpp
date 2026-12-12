@@ -128,7 +128,7 @@ bool UFactoryChaosSimulation::ReplaceFeedPart(FFactoryChaosPart& P,FString& Reas
     Fresh.FeedAxis=P.FeedAxis;Fresh.FeedGoal=P.FeedGoal;Fresh.SupplyDatum=P.SupplyDatum;
     Fresh.Replacements=P.Replacements+1;Fresh.bInterrupted=true;
     if(!ConnectFeedRail(Fresh)){New->Destroy();Reason=TEXT("교체 공급 레일 구속 생성 실패");return false;}
-    if(LineStage==ELineStage::Cabin && FFactoryModuleStation::Handles(P.Id) && ModuleSequence.IsValidIndex(ModuleIndex) && ModuleSequence[ModuleIndex]==P.Id &&
+    if(FFactoryModuleStation::Handles(P.Id) && IsCurrentModule(ModuleSequence.IndexOfByKey(P.Id)) &&
         !Handler(P.Id).ResumeCheckpoint(true,Reason))
     {AFactoryPhysicsBody::Release(Fresh.Supply);New->Destroy();return false;}
     for(auto& J:Jobs)if(J.Task.PartId==P.Id)
@@ -163,8 +163,9 @@ bool UFactoryChaosSimulation::ResumeProduction(bool ReplacePart)
     FString Why;
     for(auto* Product:Products)
     {
-        if(Product->LineStage==ELineStage::Cabin && Product->ModuleSequence.IsValidIndex(Product->ModuleIndex) &&
-            !Product->Handler(Product->ModuleSequence[Product->ModuleIndex]).CanResumeCheckpoint(Why))return Refuse(Why);
+        for(int32 I=Product->ModuleIndex;I<=Product->ModuleIndex+1;++I)
+            if(Product->IsCurrentModule(I) &&
+                !Product->Handler(Product->ModuleSequence[I]).CanResumeCheckpoint(Why))return Refuse(Why);
         if(!Product->Vehicle.IsValid() || !Product->Carriage.IsValid() || !Product->bPublishMeasurements ||
             UFactoryPhysicsConstraint::Broken(Product->ChassisClamp.Get()))return Refuse(TEXT("차체 센서 또는 고정 구속을 확인하세요."));
         for(auto* Link:Product->Connections)if(UFactoryPhysicsConstraint::Broken(Link))return Refuse(TEXT("운반대 구속이 풀려 있습니다."));
@@ -193,9 +194,9 @@ bool UFactoryChaosSimulation::ResumeProduction(bool ReplacePart)
     if(ReplacePart && !Failed->ReplaceFeedPart(*Target,Why))return Refuse(Why);
     for(auto* Product:Products)
     {
-        if(Product->LineStage==ELineStage::Cabin && Product->ModuleSequence.IsValidIndex(Product->ModuleIndex) &&
-            !Product->Handler(Product->ModuleSequence[Product->ModuleIndex]).ResumeCheckpoint(false,Why))
-            return Refuse(Why);
+        for(int32 I=Product->ModuleIndex;I<=Product->ModuleIndex+1;++I)
+            if(Product->IsCurrentModule(I) &&
+                !Product->Handler(Product->ModuleSequence[I]).ResumeCheckpoint(false,Why))return Refuse(Why);
     }
     for(auto* Product:Products)
     {
@@ -222,7 +223,13 @@ bool UFactoryChaosSimulation::ResumeProduction(bool ReplacePart)
         for(auto& J:Product->Jobs)if(!J.bComplete)
         {
             J.bCommanded=false;J.Stable=J.Elapsed=0.;
-            if(!J.WithdrawalEndInVehicle.IsSet())J.AssemblyPath.Reset();
+            J.SensorHoldAt=-1.;J.AvoidanceAttempts=0;
+            if(J.Stage==8)J.bHaltedAtWithdrawalEnd=false;
+            J.PendingAssembly.Reset();
+            // Loaded and installed stages already own a complete part-specific
+            // plan. The new command reconnects from measured joints and checks
+            // the remaining stroke. A new pickup plan starts only at the rack.
+            if(J.Stage==0){J.AssemblyPath.Reset();J.PathInput=FAssemblyPathInput();J.HomePath={};}
             J.ForbiddenContacts=0;J.ForbiddenPair.Reset();
             if(J.Robot.IsValid())J.Robot->bMotionBlocked=false;
             auto* P=Product->Parts.Find(J.Task.PartId);

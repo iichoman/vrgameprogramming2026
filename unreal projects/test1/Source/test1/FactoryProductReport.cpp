@@ -91,6 +91,11 @@ void UFactoryChaosSimulation::RecordPartMeasurements(FJsonObject& Row,const FFac
     Row.SetNumberField(TEXT("safety_resumes"),Part.SafetyResumes);
     Row.SetNumberField(TEXT("safety_hold_s"),Part.SafetyHoldSeconds);
     Row.SetBoolField(TEXT("fast_mode_requested"),Part.Settings.FastParts.Contains(Part.Id));
+    if(Part.LastFastGripUse>=0.)
+    {
+        Row.SetNumberField(TEXT("fast_grip_contact_points"),4);
+        Row.SetNumberField(TEXT("static_grip_load_fraction"),Part.LastFastGripUse);
+    }
     Row.SetNumberField(TEXT("verified_motion_replays"),Part.ReplayedLegs);
     Row.SetNumberField(TEXT("duplicate_link_checks_skipped"),Part.SkippedDuplicateChecks);
     Row.SetNumberField(TEXT("replacement_count"),Part.Replacements);
@@ -174,6 +179,21 @@ void UFactoryChaosSimulation::WriteProductResult(bool Passed)
     RecordExperimentSettings(*Report);
     const FString Id=ProductId.ToString(EGuidFormats::Digits);
     Report->SetStringField(TEXT("product_id"),Id);
+    if(FrontSeats.bConsidered)
+    {
+        auto Pair=MakeShared<FJsonObject>();
+        Pair->SetBoolField(TEXT("parallel"),FrontSeats.bParallel);
+        Pair->SetStringField(TEXT("decision"),FrontSeats.Decision);
+        Pair->SetNumberField(TEXT("plan_wall_s"),FrontSeats.PlanSeconds);
+        Pair->SetNumberField(TEXT("right_wait_before"),FrontSeats.Gate);
+        Pair->SetNumberField(TEXT("left_release_after"),FrontSeats.ReleaseAfter);
+        Pair->SetNumberField(TEXT("wait_s"),FrontSeats.WaitSeconds);
+        Pair->SetNumberField(TEXT("both_held_s"),FrontSeats.HeldTogether);
+        Pair->SetNumberField(TEXT("both_inserting_s"),FrontSeats.InsideTogether);
+        Pair->SetNumberField(TEXT("left_home_s"),FrontSeats.HomeAt[0]);
+        Pair->SetNumberField(TEXT("right_home_s"),FrontSeats.HomeAt[1]);
+        Report->SetObjectField(TEXT("front_seat_pair"),Pair);
+    }
     if(LineNumber>0)
     {
         Report->SetNumberField(TEXT("line_number"),LineNumber);

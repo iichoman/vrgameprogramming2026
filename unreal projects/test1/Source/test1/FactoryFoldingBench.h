@@ -30,6 +30,7 @@ public:
     static void AppendDatums(TArray<FFactorySeatMountPoint>& Out);
     void BindJig(AFactoryPhysicsBody* Body,UPhysicsConstraintComponent* CarMount);
     AFactoryPhysicsBody* DockSupport(const AFactoryPhysicsBody* Car) const;
+    bool PrepareDeploymentShapes(const FFactoryChaosPart& Part);
     bool AlignedToJig(const FFactoryChaosPart& Part) const;
     EFactoryModuleStep Deploy(FFactoryChaosPart& Part,double Dt,FString& Status);
     bool IsLatched() const;

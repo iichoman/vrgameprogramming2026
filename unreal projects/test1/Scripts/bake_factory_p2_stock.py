@@ -109,7 +109,49 @@ def run():
     for robot in ("default_seat_robot", "default_seat_robot_right", "default_glazing_robot"):
         assert arm_ids.count(robot) == 1, arm_ids
     track = [c for c in factory.get_components_by_class(unreal.StaticMeshComponent) if c.component_has_tag("FactorySkidTrack")]
-    assert len(track) > 10
+    # The four fixed guard pieces surround the actual Traverse187 CAD.
+    # Count guides and verify their coverage instead of counting decorative ties.
+    layout = json.loads(factory.get_editor_property("initial_layout_json"))
+    pitch = layout["p2_pitch_cm"]
+    assert len(track) == 4 and pitch > 0, (len(track), pitch)
+    centres = {i["id"]: i["position_cm"] for i in layout["items"]}
+    wheel = centres["default_assembly_wheel_left"][0]
+    line, = [a for a in inventory if isinstance(a, unreal.AutonomousAssemblyLine)]
+    assert abs(line.get_editor_property("door_station_offset_cm").x - 3*pitch) < .01
+    for arm in arms:
+        target = centres[str(arm.get_editor_property("item_id"))]
+        pos = arm.get_actor_location()
+        assert math.dist(target, (pos.x, pos.y)) < .02, (target, pos)
+    for key, row in stock.items():
+        if key in ("carriage", "vehicle_1"):
+            continue
+        bay = (0 if "wheel" in key else 3 if "door" in key else
+               2 if "Glass" in key or "Windshield" in key else 1)
+        assert abs(row["position_cm"][0] - (wheel + bay*pitch)) < pitch/2, (key, row["position_cm"])
+    guides, plates, belts, uniform = [], [], [], 0
+    for actor in inventory:
+        if not actor.actor_has_tag("WheelTransport187") or not actor.get_attach_parent_actor():
+            continue
+        mesh = actor.get_component_by_class(unreal.StaticMeshComponent).get_editor_property("static_mesh")
+        if not mesh:
+            continue
+        scale = actor.get_actor_transform().scale3d
+        if mesh.get_name().startswith("0187_201_"):
+            plates.append(actor)
+            assert abs(scale.x - scale.z) < .0001
+        elif abs(mesh.get_bounds().box_extent.x - 56) < .01:
+            guides.append(actor)
+            assert abs(scale.y - scale.z) < .0001
+        else:
+            assert max(abs(scale.x - scale.z), abs(scale.y - scale.z)) < .0001, (actor.get_name(), scale)
+            uniform += 1
+        belts.extend(actor.get_components_by_class(unreal.ProceduralMeshComponent))
+    assert len(plates) == 1 and len(guides) == 2 and len(belts) == 2, (len(plates), len(guides), len(belts))
+    for guide in guides:
+        centre, extent = guide.get_actor_bounds(False, False)
+        assert centre.x - extent.x < stock["vehicle_1"]["position_cm"][0] - 145.
+        assert centre.x + extent.x > wheel + 3*pitch + 300. + 145.
+    unreal.log("P2_TRACK_OK pitch_cm=%g uniform=%d guide_cm=%.1f" % (pitch, uniform, extent.x*2))
     by_name = {a.get_name(): a for a in inventory}
     # Move the carrier/chassis first. Some of the original visible modules are their children.
     for key in ["carriage", "vehicle_1", *items]:

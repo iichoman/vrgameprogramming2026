@@ -1,9 +1,13 @@
 #include "FactoryChaosSimulation.h"
+#include "FactoryBakedCollision.h"
+#include "FactoryCollisionShape.h"
+#include "FactoryCabinArm.h"
 #include "FactoryPipeline.h"
 #include "FactoryPhysicsBody.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
 #include "FactoryPhysicsConstraint.h"
 #include "FactoryRuntime.h"
+#include "FactoryFastCycle.h"
 #include "AutonomousAssemblyLine.h"
 #include "RobotArm.h"
 #include "RobotChaosPhysics.h"
@@ -18,6 +22,7 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Engine/World.h"
+#include "Engine/GameViewportClient.h"
 #include "EngineUtils.h"
 
 namespace
@@ -100,7 +105,12 @@ bool UFactoryChaosSimulation::TickCycleCheck()
     };
     if(TestPhase==0)
     {
-        TestPhase=1;R->TestAssemblyLine->ConfigureIncidentDemo(0);R->ResetCycle();
+        TestPhase=1;R->TestAssemblyLine->ConfigureIncidentDemo(0);
+        // A fresh ordinary batch uses the stock that the editor/player already staged.
+        // Dedicated shifted-supply and recovery experiments retain their full reset.
+        const bool ReadyBatch=bStockStaged && R->CanEdit() && !Pipeline &&
+            FParse::Param(FCommandLine::Get(),TEXT("FactoryTwoProducts")) && !bRunning;
+        if(!ReadyBatch)R->ResetCycle();
         FParse::Value(FCommandLine::Get(),TEXT("FactoryWheelCase="),SingleWheelCase);
         if(FParse::Param(FCommandLine::Get(),TEXT("FactoryAutoWheelCycle")))R->SetAutoPathPlanningEnabled(true);
         if(!SingleWheelCase.IsEmpty())
@@ -127,7 +137,30 @@ bool UFactoryChaosSimulation::TickCycleCheck()
             const auto* Task=R->Layout.Tasks.FindByPredicate([](const FFactoryTask& T){return T.Id==TEXT("wheel_fl");});
             if(auto* Robot=Task?R->Layout.Find(Task->RobotId):nullptr){Robot->Robot.GripN=80.;Robot->Robot.Friction=.15;}
         }
-        if(FParse::Param(FCommandLine::Get(),TEXT("FactoryTwoProducts")))R->StartTwoVehicleBatch();
+        if(FParse::Param(FCommandLine::Get(),TEXT("FactoryBatchFast")))
+        {
+            const auto Selection=FactoryFastCycle::Assigned(*R,true);
+            UE_LOG(LogTemp,Display,TEXT("P2_FAST_SELECTION enabled=%d assigned=%d"),Selection.Enabled,Selection.Total);
+        }
+        if(FParse::Param(FCommandLine::Get(),TEXT("FactoryTwoProducts")))
+        {
+            if(FParse::Param(FCommandLine::Get(),TEXT("FactoryBatchPreset")))R->SetAutoPathPlanningEnabled(false);
+            if(FParse::Param(FCommandLine::Get(),TEXT("FactoryBatchRobotEdit")))
+            {
+                const auto* Task=R->Layout.Tasks.FindByPredicate([](const FFactoryTask& T){return T.Id==TEXT("wheel_fl");});
+                if(Task && R->SetExperimentRobotValue(Task->RobotId,&FFactoryRobotSettings::Travel,.85,.1,1.))
+                    TestValues.Add(TEXT("edit_applied"),.85);
+            }
+            int32 BatchCount=2;
+            FParse::Value(FCommandLine::Get(),TEXT("FactoryBatchCount="),BatchCount);
+            BatchCount=FMath::Clamp(BatchCount,2,3);
+            TestValues.Add(TEXT("batch_count"),BatchCount);
+            int32 BatchRate=1;
+            FParse::Value(FCommandLine::Get(),TEXT("FactoryBatchPlayback="),BatchRate);
+            if(BatchRate==2 || BatchRate==4)TestValues.Add(TEXT("batch_playback"),BatchRate);
+            R->StartTwoVehicleBatch();
+            if(BatchCount>2)R->RequestVehicle(BatchCount-2);
+        }
         else if(!Start()){Failure=R->Status;R->RunState=EFactoryRunState::Fault;}
         else if(!SingleWheelCase.IsEmpty())
         {
@@ -139,7 +172,6 @@ bool UFactoryChaosSimulation::TickCycleCheck()
         return true;
     }
     if(TestPhase==99)return true;
-    if(Pipeline && FParse::Param(FCommandLine::Get(),TEXT("FactoryTwoProducts")))return CheckPipelineBatch();
     const bool SwitchAfterGrip=!SingleWheelCase.IsEmpty()&&FParse::Param(FCommandLine::Get(),TEXT("FactorySwitchWheelModeAfterGrip"));
     if(SwitchAfterGrip&&Jobs.Num()==1&&Jobs[0].Stage==2&&!TestValues.Contains(TEXT("mode_switched")))
     {
@@ -159,14 +191,45 @@ bool UFactoryChaosSimulation::TickCycleCheck()
         if(const AActor* Arm=FindSafetyVisitArm(Target))
         {
             const FFactoryChaosPart* Work=nullptr;
-            if(LineStage==ELineStage::Cabin && ModuleSequence.IsValidIndex(ModuleIndex))Work=Parts.Find(ModuleSequence[ModuleIndex]);
-            else for(const auto& Job:Jobs)if(Job.Robot.Get()==Arm && Job.bCommanded && !Job.bComplete){Work=Parts.Find(Job.Task.PartId);break;}
+            if(Target && Target->LineStage==ELineStage::Cabin && Target->ModuleSequence.IsValidIndex(Target->ModuleIndex))Work=Target->Parts.Find(Target->ModuleSequence[Target->ModuleIndex]);
+            else if(Target)for(const auto& Job:Target->Jobs)if(Job.Robot.Get()==Arm && Job.bCommanded && !Job.bComplete){Work=Target->Parts.Find(Job.Task.PartId);break;}
             if(Work && Work->Grip && !Work->Supply)
             {
                 const FString Key=TEXT("worker_called_")+SafetyGroup(*Work);
                 if(!TestValues.Contains(Key) && CallSafetyWorker())TestValues.Add(Key,Clock);
             }
         }
+    }
+    if(Pipeline && FParse::Param(FCommandLine::Get(),TEXT("FactoryTwoProducts")))
+    {
+        if(FParse::Param(FCommandLine::Get(),TEXT("FactoryPauseLoadedFollower")) &&
+            !TestValues.Contains(TEXT("loaded_follower_resumed")) && R->RunState!=EFactoryRunState::Fault)
+        {
+            if(const double* At=TestValues.Find(TEXT("loaded_follower_paused")))
+            {
+                if(GetWorld()->GetTimeSeconds()-*At>=.5)
+                {
+                    if(ResumeProduction(false))TestValues.Add(TEXT("loaded_follower_resumed"),1.);
+                    else Fault(TEXT("후속 차량 파지 중 재개 검증 실패 · ")+R->Status);
+                }
+            }
+            else for(UFactoryChaosSimulation* Product:Following)
+            {
+                const bool Loaded=Product && Product->Jobs.ContainsByPredicate([Product](const FFactoryChaosJob& J)
+                {
+                    const auto* P=Product->Parts.Find(J.Task.PartId);
+                    return J.Task.PartType==TEXT("wheel") && (J.Stage==3 || J.Stage==4) && J.bCommanded &&
+                        P && P->Grip && !P->Supply && !P->bSafetyHeld && !UFactoryPhysicsConstraint::Broken(P->Grip);
+                });
+                if(Loaded)
+                {
+                    Stop();
+                    TestValues.Add(TEXT("loaded_follower_paused"),GetWorld()->GetTimeSeconds());
+                    break;
+                }
+            }
+        }
+        return CheckPipelineBatch();
     }
     const bool RecoveryTest=FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosRecoveryTest"));
     const bool BreakTest=FParse::Param(FCommandLine::Get(),TEXT("FactoryChaosBreakGripTest"));
@@ -378,13 +441,57 @@ bool UFactoryChaosSimulation::TickCycleCheck()
 bool UFactoryChaosSimulation::CheckPipelineBatch()
 {
     auto* R=Runtime();
-    if(R->RunState!=EFactoryRunState::Fault && Pipeline->Shipments.Num()<2)return false;
+    const int32 Expected=FMath::RoundToInt(TestValues.FindChecked(TEXT("batch_count")));
     const auto& Exits=Pipeline->Shipments;
-    const bool OK=R->RunState!=EFactoryRunState::Fault && Exits.Num()==2 && Exits[0].Id!=Exits[1].Id &&
-        Exits[1].Entry<Exits[0].Exit && Exits[0].Exit<Exits[1].Exit && Pipeline->PeakInLine>=2 &&
-        Pipeline->WorkOverlap>0. && Pipeline->MinPitch>=Pipeline->RequiredPitch-2. && R->ExitedVehicles==2;
+    if(const double* BatchRate=TestValues.Find(TEXT("batch_playback")))
+    {
+        // Reproduce the reported follower seat at the ordinary playback rate
+        // while allowing the other production stages to use the normal UI speed control.
+        const bool FollowerSeat=Following.ContainsByPredicate([](const UFactoryChaosSimulation* Product)
+        {
+            return Product && Product->bRunning && Product->LineNumber==2 && Product->LineStage==ELineStage::Cabin &&
+                Product->ModuleSequence.IsValidIndex(Product->ModuleIndex) &&
+                Product->ModuleSequence[Product->ModuleIndex]==TEXT("module:Seat_Front_L");
+        });
+        if(FParse::Param(FCommandLine::Get(),TEXT("FactoryRenderFollowerSeat")))
+        {
+            if(auto* Viewport=GetWorld()->GetGameViewport())
+            {
+                Viewport->bDisableWorldRendering=!FollowerSeat;
+                if(FollowerSeat && !Viewport->bDisableWorldRendering)TestValues.Add(TEXT("follower_seat_rendered"),1.);
+            }
+        }
+        const int32 Rate=FollowerSeat?1:FMath::RoundToInt(*BatchRate);
+        if(R->PlaybackRate!=Rate)R->ApplyPlaybackRate(Rate);
+        if(FollowerSeat)TestValues.Add(TEXT("follower_seat_at_1x"),1.);
+    }
+    const double Dt=GetWorld()->GetDeltaSeconds();
+    if(Dt>0.)
+    {
+        double& Min=TestValues.FindOrAdd(TEXT("batch_min_step_s"));
+        Min=Min>0.?FMath::Min(Min,Dt):Dt;
+        double& Max=TestValues.FindOrAdd(TEXT("batch_max_step_s"));
+        Max=FMath::Max(Max,Dt);
+    }
+    if(R->RunState!=EFactoryRunState::Fault && R->ExitedVehicles<Expected)return false;
+    TSet<FGuid> Unique;
+    bool InOrder=true;
+    for(int32 I=0;I<Exits.Num();++I)
+    {
+        Unique.Add(Exits[I].Id);
+        if(I>0)InOrder &= Exits[I].Entry<Exits[I-1].Exit && Exits[I-1].Exit<Exits[I].Exit;
+    }
+    const bool OK=R->RunState!=EFactoryRunState::Fault && Exits.Num()==Expected && Unique.Num()==Expected && InOrder &&
+        Pipeline->PeakInLine>=Expected && Pipeline->WorkOverlap>0. && Pipeline->MinPitch>=Pipeline->RequiredPitch-2. &&
+        R->ExitedVehicles==Expected;
     auto Report=MakeShared<FJsonObject>();RecordPhysicsSettings(*Report);
-    Report->SetBoolField(TEXT("success"),OK);Report->SetStringField(TEXT("test_case"),TEXT("p2_shared_stations_two_products"));
+    Report->SetBoolField(TEXT("success"),OK);
+    Report->SetStringField(TEXT("test_case"),Expected==2?TEXT("p2_shared_stations_two_products"):TEXT("p2_shared_stations_three_products"));
+    Report->SetNumberField(TEXT("requested_vehicles"),Expected);
+    Report->SetBoolField(TEXT("follower_seat_rendered"),TestValues.Contains(TEXT("follower_seat_rendered")));
+    Report->SetBoolField(TEXT("follower_seat_at_1x"),TestValues.Contains(TEXT("follower_seat_at_1x")));
+    Report->SetNumberField(TEXT("min_world_step_s"),TestValues.FindRef(TEXT("batch_min_step_s")));
+    Report->SetNumberField(TEXT("max_world_step_s"),TestValues.FindRef(TEXT("batch_max_step_s")));
     Report->SetStringField(TEXT("status"),R->Status);Report->SetNumberField(TEXT("exited_vehicles"),R->ExitedVehicles);
     Report->SetNumberField(TEXT("cycle_interval_s"),R->CompletionInterval);
     Report->SetNumberField(TEXT("peak_vehicles_on_line"),Pipeline->PeakInLine);
@@ -400,6 +507,10 @@ bool UFactoryChaosSimulation::CheckPipelineBatch()
         T->SetNumberField(TEXT("infeed_line_s"),S.Entry);T->SetNumberField(TEXT("outfeed_line_s"),S.Exit);
         Times.Add(MakeShared<FJsonValueObject>(T));
     }
+    Report->SetBoolField(TEXT("automatic_requested"),R->IsAutoPathPlanningEnabled());
+    Report->SetBoolField(TEXT("fast_requested"),FParse::Param(FCommandLine::Get(),TEXT("FactoryBatchFast")));
+    Report->SetNumberField(TEXT("edited_travel"),TestValues.FindRef(TEXT("edit_applied")));
+    Report->SetBoolField(TEXT("loaded_follower_resumed"),TestValues.Contains(TEXT("loaded_follower_resumed")));
     Report->SetArrayField(TEXT("exited_product_ids"),Ids);Report->SetArrayField(TEXT("products_on_line"),Times);
     FString Json;FJsonSerializer::Serialize(Report,TJsonWriterFactory<>::Create(&Json));
     FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("FactoryP2PipelineReport.json")));
@@ -462,6 +573,37 @@ void UFactoryChaosSimulation::TickChecks(double Dt)
             TestValues.Add(TEXT("stock_preparation_before_order_wall_s"),PreparationWallSeconds);
             FString Json;FJsonSerializer::Serialize(Stock,TJsonWriterFactory<>::Create(&Json));
             FFileHelper::SaveStringToFile(Json,*(FPaths::ProjectSavedDir()/TEXT("FactoryP2InitialStock.json")));
+            if (FParse::Param(FCommandLine::Get(), TEXT("FactoryStockOnly")))
+            {
+                // Only survey the surfaces used by the production cameras. A live
+                // exposure still measures current visibility, occlusion and pose.
+                if(FactoryBakedCollision::IsBaking() || FParse::Param(FCommandLine::Get(),TEXT("FactoryRequireBaked")))
+                {
+                    TSet<AFactoryCabinArm*> Arms;
+                    for (const auto& Entry : Staged)
+                        if (auto* Arm = R->CabinArmFor(Entry.Key)) Arms.Add(Arm);
+                    bool ToolsReady = !Arms.IsEmpty();
+                    for (auto* Arm : Arms)
+                    {
+                        auto* Tool = FFactoryModuleStation::CreateParkedTool(R, *Arm, Arm->Home());
+                        ToolsReady &= IsValid(Tool);
+                        if (Tool) Tool->Destroy();
+                    }
+                    Check(TEXT("cabin_tool_geometry"), ToolsReady);
+                    const auto* Rear = Parts.Find(AFactoryFoldingBench::PartId);
+                    Check(TEXT("rear_bench_hinge_geometry"), Rear && FoldingBench.IsValid() && FoldingBench->PrepareDeploymentShapes(*Rear));
+                    Vehicle->OpticalLandmarks();
+                    for(const auto& Entry:Staged)if(Entry.Value.IsValid())Entry.Value->OpticalLandmarks();
+                }
+                TestValues.Add(TEXT("collision_native_loads"), FactoryBakedCollision::LoadedCount());
+                TestValues.Add(TEXT("collision_runtime_cooks"), FactoryBakedCollision::CookCount());
+                if (FParse::Param(FCommandLine::Get(), TEXT("FactoryRequireBaked")))
+                    Check(TEXT("packaged_stock_uses_only_baked_collision"), FactoryBakedCollision::LoadedCount()>0 && FactoryBakedCollision::CookCount()==0);
+                if(FParse::Param(FCommandLine::Get(),TEXT("FactoryExportMeshRevisions")))
+                    Check(TEXT("exported_authoring_geometry_revisions"),UFactoryCollisionShape::ExportMeshRevisions());
+                Finish();
+                return;
+            }
             TestTime=0.;
         }
         else R->ResetCycle();

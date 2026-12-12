@@ -1,4 +1,5 @@
 #include "FactoryModuleStation.h"
+#include "FactoryP2Line.h"
 #include "FactoryRuntime.h"
 #include "FactoryAssemblyEquipment.h"
 #include "FactoryCabinArm.h"
@@ -180,6 +181,11 @@ bool AFactoryRuntime::InitializeAssemblyCatalog()
             }
             Layout.Items.Add(MoveTemp(Right));
         }
+    }
+    if(bAssembleRearSeatAsRow && !bDoorOnlyPreview && FactoryP2Line::IsMap(GetWorld()))
+    {
+        if(!GetWorld()->IsGameWorld())L->Modify();
+        FactoryP2Line::AlignEquipment(Layout,L->DoorStationOffsetCm);
     }
     return true;
 }

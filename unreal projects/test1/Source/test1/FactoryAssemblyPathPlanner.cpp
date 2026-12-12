@@ -444,8 +444,42 @@ namespace
 {
 // The worker sleeps while a world collision query is pending. At most one
 // borrowed request exists; cancellation wakes it before the level is torn down.
+struct FCheckedPose
+{
+    const void* Snapshot=nullptr;
+    double Angles[6]{};
+    uint8 Flags=0;
+    bool operator==(const FCheckedPose& Other) const
+    { return Snapshot==Other.Snapshot && Flags==Other.Flags && FMemory::Memcmp(Angles,Other.Angles,sizeof(Angles))==0; }
+    friend uint32 GetTypeHash(const FCheckedPose& K)
+    { return HashCombineFast(PointerHash(K.Snapshot),FCrc::MemCrc32(K.Angles,sizeof(K.Angles),K.Flags)); }
+};
+
 struct FAssemblyQueries
 {
+    // Worker-owned, exact joint values from this immutable scene only. Live
+    // queries below (including dynamic obstructions) are always reacquired.
+    TMap<FCheckedPose,TPair<bool,FString>> Checked;
+    int32 Reused=0;
+    TOptional<bool> Frozen(const FRobotMotionScene& S,const FJointPose& J,FString& Why)
+    {
+        const bool Contact=!S.Contact.IsExplicitlyNull();
+        if (J.Num()!=6) return (*S.PlanningGeometry)(J,S.bGuardApproach,Contact,Why);
+        FCheckedPose K;
+        K.Snapshot=S.PlanningGeometry.Get();
+        K.Flags=uint8(S.bGuardApproach) | (uint8(Contact)<<1);
+        FMemory::Memcpy(K.Angles,J.GetData(),sizeof(K.Angles));
+        if (const auto* Hit=Checked.Find(K))
+        {
+            ++Reused;
+            if (!Hit->Key) Why=Hit->Value;
+            return Hit->Key;
+        }
+        const auto Verdict=(*S.PlanningGeometry)(J,S.bGuardApproach,Contact,Why);
+        if (Verdict.IsSet() && Checked.Num()<8192)
+            Checked.Emplace(K,TPair<bool,FString>(Verdict.GetValue(),Verdict.GetValue()?FString():Why));
+        return Verdict;
+    }
     FCriticalSection Mutex;
     FEvent* Reply=FPlatformProcess::GetSynchEventFromPool(false);
     const FRobotMotionScene* Scene=nullptr;
@@ -642,7 +676,7 @@ public:
             Scene->Arm.Clear=[Q=Queries](const FRobotMotionScene& S,const FJointPose& J,FString& Reason)
             {
                 if(Q->bCancelled.Load())return false;
-                const auto Verdict=(*S.PlanningGeometry)(J,S.bGuardApproach,!S.Contact.IsExplicitlyNull(),Reason);
+                const auto Verdict=Q->Frozen(S,J,Reason);
                 return Verdict.IsSet()?Verdict.GetValue():Q->Ask(S,J,Reason);
             };
             Scene->Arm.Now=[Q=Queries](){return FPlatformTime::Seconds()-Q->IdleSeconds;};
@@ -675,7 +709,9 @@ public:
         }
         Used+=FPlatformTime::Seconds()-Start;
         if(!Worker.IsReady())return E::Pending;
-        auto R=Worker.Consume();Why=MoveTemp(R.Why);Path=MoveTemp(R.Path);return R.bFound?E::Ready:E::Failed;
+        auto R=Worker.Consume();
+        UE_LOG(LogTemp,Verbose,TEXT("ASSEMBLY_FROZEN_QUERIES unique=%d reused=%d"),Queries->Checked.Num(),Queries->Reused);
+        Why=MoveTemp(R.Why);Path=MoveTemp(R.Path);return R.bFound?E::Ready:E::Failed;
     }
 };
 }

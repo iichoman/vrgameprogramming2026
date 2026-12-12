@@ -35,6 +35,7 @@ bool UFactoryChaosSimulation::PlanWheel(FFactoryChaosJob& J,FFactoryChaosPart& P
     if(!J.PendingAssembly)
     {
         J.PlanStartWall=FPlatformTime::Seconds();J.PlanRequestedUtc=FDateTime::UtcNow();
+        In=FAssemblyPathInput();
         In.Pickup=P.Vision.Pickup.ObjectWorld;In.Mount=Hub;In.Outward=Out.GetSafeNormal();
         In.PartCentre=P.Rigid->ShapeInVisual.GetLocation();In.RadiusM=P.WheelRadiusM;In.MassKg=P.Rigid->MassKg;
         In.Gravity=FMath::Abs(GetWorld()->GetGravityZ())*.01;

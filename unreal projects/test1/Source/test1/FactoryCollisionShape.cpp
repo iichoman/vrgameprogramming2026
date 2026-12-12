@@ -1,4 +1,6 @@
 #include "FactoryCollisionShape.h"
+#include "FactoryBakedCollision.h"
+#include "Misc/CommandLine.h"
 #include "FactoryHingeClearance.h"
 #include "FactoryRearSeatFit.h"
 #include "FactoryDoorSurfaceFit.h"
@@ -9,6 +11,7 @@
 #include "StaticMeshResources.h"
 #include "HAL/FileManager.h"
 #include "Misc/Compression.h"
+#include "Misc/FileHelper.h"
 #include "Misc/Crc.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/Paths.h"
@@ -20,6 +23,16 @@
 TRefCountPtr<const FStaticMeshLODResources> UFactoryCollisionShape::ReadableLOD0(const UStaticMesh* Mesh)
 {
     if(!Mesh||!IsInGameThread())return {};
+    if (FPlatformProperties::RequiresCookedData() && !Mesh->bAllowCPUAccess)
+    {
+        const FString Name = Mesh->GetName();
+        if ((Name == TEXT("Cube") || Name == TEXT("Cylinder") || Name == TEXT("Sphere")) &&
+            Mesh->GetOutermost()->GetName() == TEXT("/Engine/BasicShapes/") + Name)
+        {
+            const FString Path = FString::Printf(TEXT("/Game/DigitalTwin/Factory/CPUPrimitives/%s.%s"), *Name, *Name);
+            if (const auto* Copy = LoadObject<UStaticMesh>(nullptr, *Path)) Mesh = Copy;
+        }
+    }
     const auto* Data=Mesh->GetRenderData();
     if(Data&&!Data->LODResources.IsEmpty()&&Data->CurrentFirstLODIdx==0)
     {
@@ -41,13 +54,48 @@ namespace
     // Weak references let GC discard assets once the active bodies are gone.
     TMap<FString,TWeakObjectPtr<UBodySetup>> CookedGeometry;
 
+    struct FSourceRevision
+    {
+        FString Content, EditorKey, PackageHash;
+    };
+    TMap<FString,FSourceRevision> SourceRevisions;
+    bool CollectSourceRevisions()
+    {
+        static const bool Enabled=FParse::Param(FCommandLine::Get(),TEXT("FactoryExportMeshRevisions"));
+        return Enabled && !FPlatformProperties::RequiresCookedData();
+    }
+    void ReadSourceRevisions()
+    {
+        static bool Read=false;
+        if(Read)return;
+        Read=true;
+        TArray<FString> Rows;
+        FFileHelper::LoadFileToStringArray(Rows,*(FPaths::ProjectContentDir()/TEXT("DigitalTwin/Physics/MeshRevisions.tsv")));
+        for(const auto& Row:Rows)
+        {
+            TArray<FString> Fields;
+            Row.ParseIntoArray(Fields,TEXT("\t"),false);
+            if(Fields.Num()==4 && Fields[1].Len()==32 && !Fields[2].IsEmpty())
+                SourceRevisions.Add(Fields[0],{Fields[1],Fields[2],Fields[3]});
+        }
+    }
+    FString PackageHash(const UStaticMesh* Asset)
+    {
+        FString Filename;
+        if(Asset->GetOutermost()->IsDirty() || !FPackageName::DoesPackageExist(Asset->GetOutermost()->GetName(),&Filename))return {};
+        const auto Hash=FMD5Hash::HashFile(*Filename);
+        return Hash.IsValid()?BytesToHex(Hash.GetBytes(),16):FString();
+    }
     FString GeometryRevision(const UStaticMesh* Mesh)
     {
         const auto* Render=Mesh->GetRenderData();
         if(!Render||Render->LODResources.IsEmpty())return {};
+        const bool Export=CollectSourceRevisions();
 #if WITH_EDITORONLY_DATA
-        if(!Render->DerivedDataKey.IsEmpty())return Render->DerivedDataKey;
+        if(!Export && !Render->DerivedDataKey.IsEmpty())return Render->DerivedDataKey;
 #endif
+        static TMap<TWeakObjectPtr<const UStaticMesh>,FString> Digests;
+        if(const auto* Found=Digests.Find(Mesh))return *Found;
         const auto LOD=UFactoryCollisionShape::ReadableLOD0(Mesh);
         if(!LOD)return {};
         const auto& Positions=LOD->VertexBuffers.PositionVertexBuffer;
@@ -63,7 +111,23 @@ namespace
             Digest.Update(reinterpret_cast<const uint8*>(Chunk),Count*sizeof(Chunk[0]));
         }
         uint8 Hash[16];Digest.Final(Hash);
-        return BytesToHex(Hash,16);
+        FString Result=BytesToHex(Hash,16);
+        const FString Name=Mesh->GetPathName();
+#if WITH_EDITORONLY_DATA
+        if(Export && !Render->DerivedDataKey.IsEmpty())
+        {
+            SourceRevisions.Add(Name,{Result,Render->DerivedDataKey,PackageHash(Mesh)});
+            Result=Render->DerivedDataKey;
+        }
+#endif
+        if(FPlatformProperties::RequiresCookedData())
+        {
+            ReadSourceRevisions();
+            if(const auto* Source=SourceRevisions.Find(Name); Source && Source->Content==Result)
+                Result=Source->EditorKey;
+        }
+        Digests.Add(Mesh,Result);
+        return Result;
     }
 
     FMatrix MeshToFrame(const UStaticMeshComponent* Mesh,const USceneComponent* Frame,bool MountedReference=false)
@@ -376,11 +440,13 @@ namespace
             !FVector(Transform.TransformVector(FVector::ForwardVector)).Equals(FVector::ForwardVector,1.e-5)||
             !FVector(Transform.TransformVector(FVector::RightVector)).Equals(FVector::RightVector,1.e-5)||
             !FVector(Transform.TransformVector(FVector::UpVector)).Equals(FVector::UpVector,1.e-5))return false;
-        FString Filename;
-        const auto* Package=Asset->GetOutermost();
-        if(Package->IsDirty()||!FPackageName::DoesPackageExist(Package->GetName(),&Filename))return false;
-        const FMD5Hash Digest=FMD5Hash::HashFile(*Filename);
-        return Digest.IsValid()&&BytesToHex(Digest.GetBytes(),16).Equals(*Expected,ESearchCase::IgnoreCase);
+        if(FPlatformProperties::RequiresCookedData())
+        {
+            const FString Revision=GeometryRevision(Asset);
+            const auto* Source=SourceRevisions.Find(Asset->GetPathName());
+            return Source && Revision==Source->EditorKey && Source->PackageHash.Equals(*Expected,ESearchCase::IgnoreCase);
+        }
+        return PackageHash(Asset).Equals(*Expected,ESearchCase::IgnoreCase);
     }
 
     bool MatchesRearShelfSources(const TArray<UStaticMeshComponent*>& Meshes,USceneComponent* Frame,const FVector& GridOrigin)
@@ -449,7 +515,10 @@ namespace
             const FVector N=FVector::CrossProduct(Edge,P-Origin);
             if(N.SizeSquared()>Normal.SizeSquared())Normal=N;
         }
-        const double PlaneEpsilon=Normal.Size()*1.e-8; // cm; detects numerical rank only
+        // Below the clipping grid quantum, even a nonzero double-precision tetrahedron
+        // can collapse in the float Chaos hull. Merge only when an adjacent hull
+        // covers every source point to the same 0.001 cm bound.
+        const double PlaneEpsilon=Normal.Size()*0.001;
         for(const FVector& P:Points)
             if(FMath::Abs(FVector::DotProduct(Normal,P-Origin))>PlaneEpsilon)return true;
         return false;
@@ -506,7 +575,7 @@ namespace
 
     FString JoinedKey(const FString& Key)
     {
-        return FMD5::HashAnsiString(*(Key+TEXT("/joined-boundary-fragments-v1")));
+        return FMD5::HashAnsiString(*(Key+TEXT("/joined-boundary-fragments-v2")));
     }
 
     enum class ERailFit:uint8 { None,Body,Left,Right };
@@ -561,8 +630,32 @@ namespace
         if(CookedGeometry.Num()>=128)
             for(auto It=CookedGeometry.CreateIterator();It;++It)
                 if(!It.Value().IsValid())It.RemoveCurrent();
+        if (FactoryBakedCollision::IsBaking() && !FactoryBakedCollision::Write(Key, *Setup))
+            UE_LOG(LogTemp, Error, TEXT("FACTORY_COLLISION_BAKE_FAILED key=%s"), *Key);
         CookedGeometry.Add(MoveTemp(Key),Setup);
     }
+}
+
+bool UFactoryCollisionShape::ExportMeshRevisions()
+{
+    if(!CollectSourceRevisions() || SourceRevisions.IsEmpty())return false;
+    TArray<FString> Names,Rows;
+    SourceRevisions.GetKeys(Names);
+    Names.Sort();
+    for(const auto& Name:Names)
+    {
+        const auto& S=SourceRevisions.FindChecked(Name);
+        Rows.Add(Name+TEXT("\t")+S.Content+TEXT("\t")+S.EditorKey+TEXT("\t")+S.PackageHash);
+    }
+    const FString Dir=FPaths::ProjectSavedDir()/TEXT("FactoryBake/Collision");
+    return IFileManager::Get().MakeDirectory(*Dir,true) && FFileHelper::SaveStringArrayToFile(Rows,*(Dir/TEXT("MeshRevisions.tsv")),FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+}
+
+bool UFactoryCollisionShape::MatchesSourceGeometry(const FGuid& Expected,const FGuid& Stored)
+{
+    if(Expected==Stored)return true;
+    FGuid Repaired;
+    return FGuid::ParseExact(JoinedKey(Stored.ToString(EGuidFormats::Digits).ToLower()),EGuidFormats::Digits,Repaired) && Repaired==Expected;
 }
 
 bool UFactoryCollisionShape::RestoreGeometry(const FString& Key)
@@ -572,6 +665,16 @@ bool UFactoryCollisionShape::RestoreGeometry(const FString& Key)
     {
         bMeshGeometry=true;bUseArchetypeBodySetup=false;ShapeBodySetup=Cached;
         RecreatePhysicsState();return true;
+    }
+    if (!FactoryBakedCollision::IsBaking())
+    {
+        auto* Baked = NewObject<UBodySetup>(this, NAME_None, RF_Transient);
+        if (FactoryBakedCollision::Load(Key, *Baked))
+        {
+            StoreGeometry(Key, Baked);
+            UseCookedProductShape(Baked);
+            return true;
+        }
     }
     const FString Corrected=JoinedKey(Key);
     if(ReadHullFile(Corrected,ConvexHulls)&&CookGeometry(Corrected,false))
@@ -587,9 +690,10 @@ bool UFactoryCollisionShape::RestoreGeometry(const FString& Key)
 bool UFactoryCollisionShape::CookGeometry(const FString& Key,bool SaveSource)
 {
     if(ConvexHulls.IsEmpty())return false;
+    FactoryBakedCollision::RecordCook();
     const int32 Joined=JoinBoundaryFragments(ConvexHulls);
     const FString NativeKey=Joined&&!Key.IsEmpty()?JoinedKey(Key):Key;
-    if((SaveSource||Joined)&&!NativeKey.IsEmpty())WriteHullFile(NativeKey,ConvexHulls);
+    if(!FactoryBakedCollision::IsBaking() && (SaveSource||Joined) && !NativeKey.IsEmpty())WriteHullFile(NativeKey,ConvexHulls);
     if(Joined)UE_LOG(LogTemp,Display,TEXT("CHAOS_BOUNDARY_JOIN original=%s key=%s fragments=%d hulls=%d"),
         *Key,*NativeKey,Joined,ConvexHulls.Num());
     // UE's editor DDC incorporates BodySetupGuid. Newly generated transient

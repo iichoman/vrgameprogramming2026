@@ -40,11 +40,21 @@ struct FFactorySeatDatumInspection
 
 /** Cartesian handling assist with an orientable wrist. One instance belongs to
  * one work station and one workpiece at a time; the product owns the mount. */
+// Resolves a stationary carried load from a sequence of real Chaos poses.
+struct FFactorySeatDwell
+{
+    FVector PreviousCentres[2]={FVector::ZeroVector,FVector::ZeroVector};
+    FQuat PreviousRotations[2]={FQuat::Identity,FQuat::Identity};
+    double LastClock=-1.,Duration=0.,UnobservedCm=0.,ObservedEdgeCmS=0.;
+    bool Sample(const AFactoryPhysicsBody& Load,const AFactoryPhysicsBody& Tool,double Clock,double Dt,double BudgetCm);
+};
+
 struct FFactoryModuleStation
 {
     static bool UsesGlassArm(const FString& Id) {return Id.EndsWith(TEXT("Windshield"))||Id.EndsWith(TEXT("RearGlass"));}
     static const TCHAR* Group(const FString& Id) {return UsesGlassArm(Id)?TEXT("고정 유리 장착"):Id.Contains(TEXT("Seat_Front"))?TEXT("전석 조립"):TEXT("후석 조립");}
     static TArray<FString> DefaultPorts(bool Glass, bool AssembleRearSeatAsRow);
+    static AFactoryPhysicsBody* CreateParkedTool(AActor* Owner, AFactoryCabinArm& Arm, const FTransform& DriveBase);
     static bool Handles(const FString& ModuleId);
     static bool TracksRigidSeat(const FString& ModuleId);
     static void PrepareAtDock(FFactoryChaosPart& Part,const FTransform& Dock,AFactoryCabinArm& Arm,
@@ -54,9 +64,11 @@ struct FFactoryModuleStation
     static bool PrimeRepeatSeatStart(AActor* Owner,const AFactoryPhysicsBody& Vehicle,const FFactoryChaosPart& Previous,FString& Reason);
     EFactoryModuleStep Step(AActor* Owner, AFactoryPhysicsBody& Vehicle, FFactoryChaosPart& Part,
                             double Dt, double Clock, double MaxAge, double VacuumPa,
-                            const FTransform& Dock,const FTransform& CarrierEncoder);
+                            const FTransform& Dock,const FTransform& CarrierEncoder,bool PrepareOnly=false);
+    bool PreparedFor(const FString& Id) const {return bSetupCompleted && PartId==Id;}
+    bool WaitingForOtherSeat() const {return bFrontWaiting;}
     void Hold();
-    void HoldForWorker(const FFactoryChaosPart& Part);
+    void HoldWithPayload(const FFactoryChaosPart& Part);
     // Drop only the completed job. The mounted part belongs to the product,
     // while the same physical wrist and world drive continue to the next rack.
     void FinishJob();
@@ -70,6 +82,7 @@ struct FFactoryModuleStation
 
     FString Status, Error;
     uint32 ToolInstanceId() const;
+    bool IsTraversingWaypoint(int32 Index) const {return Phase==EPhase::Traverse && SeatWaypoint==Index;}
     bool SpeedTelemetry(double& Limit,double& Measured) const;
     double ActiveSpeedFraction=1.;
     double MeasuredRackTravelCm = 0.;
@@ -79,6 +92,9 @@ struct FFactoryModuleStation
     FVector2D CushionAnchorErrorMm=FVector2D(-1.,-1.);
 
 private:
+    friend struct FFactoryFrontSeatPair;
+    int32 FrontStopBefore=INDEX_NONE;
+    bool bFrontWaiting=false;
     double CommandSpeedLimitCmS=0.;
     enum class EPhase : uint8 { RaiseEmpty, CrossAisle, RackStandoff, Approach, Capture, Lift, Entry, Traverse, Upright, Seat, Retain, Retreat, Park, Done, Fault };
     EPhase Phase = EPhase::Approach;
@@ -92,7 +108,9 @@ private:
     double EmptyStrokeFraction=0.;
     bool bEmptyStrokeStarted=false;
     bool bTimedSeatRoute=false;
+    bool bReplanAfterPause=false;
     double RouteFeedCmS=0.;
+    FFactorySeatDwell RailDwell;
     TArray<FVector> RejectedSeatPads;
     TArray<FTransform> ExitInVehicle;
     TArray<FTransform> IngressInVehicle;
@@ -117,7 +135,7 @@ private:
     bool bBackingAwayFromPad=false;
     FVector PreviousToolPosition = FVector::ZeroVector;
     bool bReusingTool = false;
-    double Elapsed = 0, Stable = 0;
+    double Elapsed = 0, Stable = 0, MountDeviationSeconds = 0;
     bool bHoldingStop = false;
     bool bHoldingWorker = false;
     int32 DampingAttempts = 0;
@@ -139,12 +157,14 @@ private:
         double FineCorrection=0.);
     double BolsterDescentHeightCm = 2.;
     double GuideFraction = 0.;
+    int32 MeasuredSeatQuarter=0;
+    double LastSeatQuarterSeconds=0.;
     int32 RecheckedWaypoint=INDEX_NONE;
     double PreviousRejoinRemainingCm=0.;
     TOptional<FTransform> MeasuredGuideStartInVehicle;
     TSharedPtr<struct FFactorySeatReplan> SeatReplan;
     TOptional<FTransform> DetourInVehicle;
-    double DetourExitGapCm=0.,LastReplanClock=-10.;
+    double DetourExitGapCm=0.,LastReplanClock=-10.,LastBridgeCheckClock=-1.;
     int32 ReplansAtKnot=0;
     FVector DockPositionIntegralCm=FVector::ZeroVector;
     FVector DockRotationIntegralRad=FVector::ZeroVector;

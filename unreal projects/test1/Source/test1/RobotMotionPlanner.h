@@ -1,6 +1,7 @@
 #pragma once
 #include "CoreMinimal.h"
 #include "RobotControlMath.h"
+#include "CollisionQueryParams.h"
 
 class ARobotArm;
 class USceneComponent;
@@ -65,4 +66,5 @@ struct TEST1_API FRobotMotionScene
     bool bGuardApproach=false;
     bool bHeld = false;
     bool bHasCollisionPrimitives = false;
+    FCollisionQueryParams PrimitiveQuery;
 };

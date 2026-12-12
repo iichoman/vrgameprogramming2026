@@ -55,6 +55,8 @@ public:
     FString FactoryRouteId;
     double FactorySpeedFraction=1.;
     bool TryKnownMotion(const FRobotMotionTrajectory& Motion,const FTransform& Goal,bool Rehearsed,bool ExactJointGoal=false);
+    // Applied only to this queued, known free-space leg; reset with the request.
+    void MonitorFastTransit(const FFactoryTransportLoad& Load={});
     bool AtFactoryHome() const;
     const FRobotMotionTrajectory& CurrentMotion() const {return ActiveTrajectory;}
     // Maximum absolute joint rate across six axes, in degrees per second.
@@ -85,13 +87,15 @@ public:
     /** Accepts a queued fixed-orientation straight move; no tilt/detour fallback. */
     bool CommandLinearTCPWorld(const FTransform& TargetWorld);
     bool CommandLinearTCPWorld(const FTransform& TargetWorld,double PeakSpeedCmPerSecond);
-    bool CommandUnloadedRetreat(const FTransform& TargetWorld,double PeakSpeedCmPerSecond);
+    bool CommandUnloadedRetreat(const FTransform& TargetWorld,double PeakSpeedCmPerSecond,bool OpenEnd=false);
     TWeakObjectPtr<class AFactoryPhysicsBody> SurveyedPickup;
     FTransform SurveyedBodyFrame=FTransform::Identity;
     bool bGuardApproach=false;
     TWeakObjectPtr<UPrimitiveComponent> DepthObstacle;
     bool PreviewTCP(double Horizon,FTransform& Out) const;
-    bool CommandAssemblyTrajectory(const FRobotMotionTrajectory& Leg,const FTransform& Goal,bool UnloadedRetreat);
+    bool CommandAssemblyTrajectory(const FRobotMotionTrajectory& Leg,const FTransform& Goal,bool UnloadedRetreat,bool OpenEnd=false);
+    // Keep driving the insertion target while the station measures the actual fit.
+    void HoldInsertionTarget() { ActiveTrajectory.bLinear=false; TrackingDeviationSeconds=-1.; }
     bool IsMotionPlanning() const { return PendingMotion.IsValid()||(SegmentDuration>0&&!bMotionBlocked&&!MotionScene.IsGeometryReady()); }
     virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	/** Geometry context supplied by the task; touching a part is not a quality verdict. */
@@ -148,6 +152,7 @@ private:
 	double SceneAge=0;
     bool bVerifiedTransit=false;
     double SinceGeometry=0.;
+    double TrackingDeviationSeconds=-1.;
     TArray<double> CheckedCommand,CheckedActual;
     int32 DuplicateChecksSkipped=0;
 public:

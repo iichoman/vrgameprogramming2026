@@ -10,11 +10,28 @@
 #include "WheelAssemblyCell.h"
 #include "CamryAssembly.h"
 #include "Engine/StaticMesh.h"
+#include "PhysicsEngine/PhysicsSettings.h"
 #include "ProfilingDebugging/TraceAuxiliary.h"
 
 void UFactoryChaosSimulation::TickModuleCheck(double Dt)
 {
     if (TestPhase == 99) return;
+    static const bool PauseAtTurn=FParse::Param(FCommandLine::Get(),TEXT("FactoryPauseSeatAtTurn"));
+    static const int32 PauseWaypoint=[]()
+    {
+        int32 Value=32;
+        FParse::Value(FCommandLine::Get(),TEXT("FactorySeatPauseWaypoint="),Value);
+        return Value;
+    }();
+    if(TestPhase==2)
+    {
+        auto& MinFrame=TestValues.FindOrAdd(TEXT("min_frame_s"));
+        MinFrame=MinFrame>0.?FMath::Min(MinFrame,Dt):Dt;
+        auto& MaxFrame=TestValues.FindOrAdd(TEXT("max_frame_s"));
+        MaxFrame=FMath::Max(MaxFrame,Dt);
+    }
+    // Use the same physical clock as StepProduct on slow rendered frames.
+    Dt=FMath::Min(Dt,static_cast<double>(UPhysicsSettings::Get()->MaxPhysicsDeltaTime));
     auto Finish = [&](bool Final=true)
     {
         const int32 Expected = FMath::RoundToInt(TestValues.FindRef(TEXT("case_count")));
@@ -94,6 +111,17 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
             Report->SetBoolField(TEXT("fixture_mounts_retained"),Retained);
             Passed &= Retained && !Fixtures.IsEmpty();
         }
+        if(FParse::Param(FCommandLine::Get(),TEXT("FactoryRepeatStationStock")))
+            Report->SetBoolField(TEXT("repeat_stock_inertia_verified"),TestValues.Contains(TEXT("repeat_stock_verified")));
+        Report->SetNumberField(TEXT("min_frame_s"),TestValues.FindRef(TEXT("min_frame_s")));
+        Report->SetNumberField(TEXT("max_frame_s"),TestValues.FindRef(TEXT("max_frame_s")));
+        if(PauseAtTurn)
+        {
+            const bool Resumed=TestValues.Contains(TEXT("turn_resumed"));
+            Passed &= Resumed;
+            if(!Resumed && FirstFailure.IsEmpty())FirstFailure=TEXT("32번 경유점 정지 후 재개 기록 누락");
+            Report->SetBoolField(TEXT("loaded_turn_resumed"),Resumed);
+        }
         Report->SetBoolField(TEXT("complete"),Final);
         TArray<TSharedPtr<FJsonValue>> Selection;
         for(const FString& Id:ModuleSequence)Selection.Add(MakeShared<FJsonValueString>(Id));
@@ -129,6 +157,18 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
         TestPhase=99;
         FPlatformMisc::RequestExitWithStatus(false,Passed?0:1);
     };
+    if(PauseAtTurn && TestValues.Contains(TEXT("turn_paused_at")) && !TestValues.Contains(TEXT("turn_resumed")))
+    {
+        StepProduct(Dt);
+        const auto* Held=Parts.Find(TEXT("module:Seat_Front_L"));
+        if(!Held || UFactoryPhysicsConstraint::Broken(Held->Grip)){Failure=TEXT("정지 중 좌석 파지 소실");Finish();return;}
+        if(Clock-TestValues[TEXT("turn_paused_at")]>=5.)
+        {
+            if(!ResumeProduction()){Failure=Runtime()->Status;Finish();return;}
+            TestValues.Add(TEXT("turn_resumed"),1.);
+        }
+        return;
+    }
     if (TestPhase==0)
     {
         auto* R=Runtime();
@@ -177,6 +217,35 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
                 Selection.Add(*Found);
             }
             if(Selection.IsEmpty()){Failure=TEXT("시험 부품 목록이 비었습니다");Finish();return;}
+            if(FParse::Param(FCommandLine::Get(),TEXT("FactoryRepeatStationStock")))
+            {
+                // Reproduce a follower with the same supply constructor used
+                // between production vehicles, before its conveyor starts.
+                if(Selection.Num()!=1 || (Selection[0]!=TEXT("module:Seat_Front_L") && Selection[0]!=TEXT("module:Seat_Front_R")))
+                {Failure=TEXT("반복 공급 시험에는 단일 앞좌석이 필요합니다");Finish();return;}
+                FFactoryPipeline SupplyTemplate;
+                SupplyTemplate.Capture(*this);
+                auto& Before=Parts.FindChecked(Selection[0]);
+                auto* Old=Before.Rigid.Get();
+                auto* OldVisual=Old && Old->Visual.IsValid()?Cast<AVehicleProcessModule>(Old->Visual->GetOwner()):nullptr;
+                if(!OldVisual || !Before.Supply){Failure=TEXT("반복 시험의 원래 공급물 누락");Finish();return;}
+                const auto LocalCentre=[](const UPrimitiveComponent& Body)
+                {return Body.GetComponentTransform().InverseTransformPosition(Body.GetCenterOfMass());};
+                const double Mass=Old->Body->GetMass();
+                const FVector Centre=LocalCentre(*Old->Body),Inertia=Old->Body->GetInertiaTensor();
+                AFactoryPhysicsBody::Release(Before.Supply);Bodies.Remove(Before.Rigid);OpticalQueue.Remove(Before.Rigid);
+                TotalMassKg-=Old->MassKg;Parts.Remove(Selection[0]);
+                Old->Destroy();OldVisual->SetActorEnableCollision(false);OldVisual->SetActorHiddenInGame(true);OldVisual->VehicleFrame=nullptr;
+                if(!SupplyTemplate.Supply(*this,FFactoryPipeline::EStock::Seat))
+                {Failure=TEXT("후속 차량의 생산 공급대 복원 실패");Finish();return;}
+                const auto& New=*Parts.FindChecked(Selection[0]).Rigid->Body;
+                const double InertiaError=FVector::Dist(Inertia,New.GetInertiaTensor())/FMath::Max(1.,Inertia.Size());
+                UE_LOG(LogTemp,Display,TEXT("REPEAT_SEAT_STOCK id=%s mass_delta_kg=%.5f com_delta_cm=%.5f relative_inertia_delta=%.6f"),
+                    *Selection[0],New.GetMass()-Mass,FVector::Dist(Centre,LocalCentre(New)),InertiaError);
+                if(FMath::Abs(New.GetMass()-Mass)>.01 || FVector::Dist(Centre,LocalCentre(New))>.01 || InertiaError>.001)
+                {Failure=TEXT("후속 좌석의 질량·무게중심·관성이 원래 공급물과 다름");Finish();return;}
+                TestValues.Add(TEXT("repeat_stock_verified"),1.);
+            }
             if(FParse::Param(FCommandLine::Get(),TEXT("FactoryUpstreamFixture")))
             {
                 TArray<FString> Upstream;
@@ -291,6 +360,14 @@ void UFactoryChaosSimulation::TickModuleCheck(double Dt)
     if(!TestValues.Contains(Part.Id+TEXT(".start_s")))TestValues.Add(Part.Id+TEXT(".start_s"),Clock);
     const FString PreviousWrist=TEXT("previous_wrist/")+Part.SensorRobotId;
     if(!Part.Vision.Chassis.Valid())ReuseLockedChassisView(Part);
+    if(PauseAtTurn && !TestValues.Contains(TEXT("turn_paused_at")) && Part.Id==TEXT("module:Seat_Front_L") &&
+        ModuleStation.IsTraversingWaypoint(PauseWaypoint) && !UFactoryPhysicsConstraint::Broken(Part.Grip))
+    {
+        LineStage=ELineStage::Cabin;
+        Stop();
+        TestValues.Add(TEXT("turn_paused_at"),Clock);
+        return;
+    }
     const auto State=ModuleStation.Step(GetOwner(),*Vehicle.Get(),Part,Dt,Clock,MaxSampleAge,ActualVacuumPressurePa,ModuleDock(Part.Id),MeasuredCarriage);
     if(ModuleStation.CushionAnchorErrorMm.X>=0.)
     {

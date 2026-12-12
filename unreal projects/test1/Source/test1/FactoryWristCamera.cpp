@@ -1,4 +1,14 @@
 #include "FactoryWristCamera.h"
+#include "FactoryBakedCollision.h"
+#include "PhysicsEngine/BodySetup.h"
+#include "Misc/FileHelper.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#include "Misc/Paths.h"
+#include "Misc/SecureHash.h"
+#include "HAL/FileManager.h"
+#include "Serialization/MemoryReader.h"
+#include "Serialization/MemoryWriter.h"
 #include "RobotArm.h"
 #include "RobotChaosPhysics.h"
 #include "DrawDebugHelpers.h"
@@ -10,6 +20,64 @@
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
 #include "UObject/ConstructorHelpers.h"
+
+namespace
+{
+bool BakeLandmarks()
+{
+    static const bool OpticsOnly=FParse::Param(FCommandLine::Get(),TEXT("FactoryBakeOptics"));
+    return OpticsOnly || FactoryBakedCollision::IsBaking();
+}
+FString LandmarkFilename(const AFactoryPhysicsBody& Part, int32 HalfGrid, bool Output)
+{
+    const auto* Shape=Part.Body->GetBodySetup();
+    if(!Shape || !Shape->BodySetupGuid.IsValid() || Shape->AggGeom.ConvexElems.IsEmpty())return {};
+    // Locations are body-local. A new fixture, geometry revision, transform or
+    // scan grid invalidates the stored model, while translating the whole car does not.
+    TArray<uint8> Identity;
+    FMemoryWriter Ar(Identity);
+    FGuid Id=Shape->BodySetupGuid;
+    FVector Extent=Part.Body->GetUnscaledBoxExtent();
+    Ar<<Id<<Extent<<HalfGrid;
+    const auto Frame=Part.ShapeInVisual.ToMatrixWithScale();
+    for(int I=0;I<4;++I)for(int J=0;J<3;++J){int64 Q=FMath::RoundToInt64(Frame.M[I][J]*1e7);Ar<<Q;}
+    const FString Key=FMD5::HashBytes(Identity.GetData(),Identity.Num());
+    return (Output?FPaths::ProjectSavedDir()/TEXT("FactoryBake/Collision"):FPaths::ProjectContentDir()/TEXT("DigitalTwin/Physics"))/(Key+TEXT(".opt1"));
+}
+bool ReadLandmarks(const FString& File,int32 Max,TArray<AFactoryPhysicsBody::FOpticalLandmark>& Out)
+{
+    if(File.IsEmpty() || IFileManager::Get().FileSize(*File)>65536)return false;
+    TArray<uint8> Bytes;
+    if(!FFileHelper::LoadFileToArray(Bytes,*File,FILEREAD_Silent) || Bytes.Num()<12)return false;
+    FMemoryReader Ar(Bytes);
+    uint32 Tag=0,Checksum=0;
+    int32 Count=0;
+    Ar<<Tag<<Count<<Checksum;
+    if(Tag!=0x4c4d4b31 || Count<1 || Count>Max || Bytes.Num()-12!=Count*6*int(sizeof(double)) ||
+        FCrc::MemCrc32(Bytes.GetData()+12,Bytes.Num()-12)!=Checksum)return false;
+    TArray<AFactoryPhysicsBody::FOpticalLandmark> Points;
+    Points.SetNum(Count);
+    for(auto& P:Points){Ar<<P.Point<<P.Normal;if(P.Point.ContainsNaN() || P.Normal.ContainsNaN())return false;}
+    if(Ar.IsError() || !Ar.AtEnd())return false;
+    Out=MoveTemp(Points);return true;
+}
+void WriteLandmarks(const FString& File,const TArray<AFactoryPhysicsBody::FOpticalLandmark>& Points)
+{
+    if(File.IsEmpty() || Points.IsEmpty())return;
+    if(!IFileManager::Get().MakeDirectory(*FPaths::GetPath(File),true))
+    {UE_LOG(LogTemp,Error,TEXT("FACTORY_OPTICAL_BAKE_FAILED directory %s"),*File);return;}
+    TArray<uint8> Bytes;
+    FMemoryWriter Ar(Bytes);
+    uint32 Tag=0x4c4d4b31,Checksum=0;
+    int32 Count=Points.Num();Ar<<Tag<<Count<<Checksum;
+    for(auto P:Points)Ar<<P.Point<<P.Normal;
+    Checksum=FCrc::MemCrc32(Bytes.GetData()+12,Bytes.Num()-12);
+    Ar.Seek(8);Ar<<Checksum;
+    const FString Temp=File+TEXT(".")+FGuid::NewGuid().ToString(EGuidFormats::Digits)+TEXT(".tmp");
+    if(!FFileHelper::SaveArrayToFile(Bytes,*Temp) || !IFileManager::Get().Move(*File,*Temp,true))
+        UE_LOG(LogTemp,Error,TEXT("FACTORY_OPTICAL_BAKE_FAILED %s"),*File);
+}
+}
 
 // Commission a repeatable layout of individually identifiable surface landmarks in body
 // coordinates. Each point is on the cooked part surface, including holes in the shell.
@@ -25,6 +93,13 @@ bool AFactoryPhysicsBody::PrepareOpticalLandmarks(int32 RayBudget,double Deadlin
     const int HalfGrid=PartId.StartsWith(TEXT("vehicle_"))?4:2;
     const int Width=2*HalfGrid+1,FaceSize=Width*Width,Count=6*FaceSize;
     if(NextLandmarkRay>=Count)return true;
+    if(NextLandmarkRay==0 && !BakeLandmarks() &&
+        ReadLandmarks(LandmarkFilename(*this,HalfGrid,false),Count,Points))
+    {
+        NextLandmarkRay=Count;
+        UE_LOG(LogTemp,Display,TEXT("FACTORY_OPTICAL_LOADED part=%s landmarks=%d"),*PartId,Points.Num());
+        return true;
+    }
     const FTransform Frame=Body->GetComponentTransform();
     const FVector Extent=Body->GetUnscaledBoxExtent();
     FCollisionQueryParams Params(SCENE_QUERY_STAT(FactoryOpticalSurvey),false);
@@ -43,6 +118,8 @@ bool AFactoryPhysicsBody::PrepareOpticalLandmarks(int32 RayBudget,double Deadlin
             Points.Add({ShapeInVisual.TransformPosition(Frame.InverseTransformPosition(Hit.ImpactPoint)),
                 ShapeInVisual.TransformVectorNoScale(Frame.InverseTransformVectorNoScale(Hit.ImpactNormal))});
     }
+    if(NextLandmarkRay==Count && BakeLandmarks())
+        WriteLandmarks(LandmarkFilename(*this,HalfGrid,true),Points);
     return NextLandmarkRay==Count;
 }
 
